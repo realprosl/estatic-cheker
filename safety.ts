@@ -1272,7 +1272,12 @@ export class SafetyAnalyzer {
       const target: AstNode = this.node(module,bindingChild(n,EdgeRole.Target)); const object: number = bindingChild(target,EdgeRole.Object);
       this.expression(module,object,state,active); this.readPaths(module,object,state); this.expression(module,bindingChild(target,EdgeRole.Index),state,active); this.access(module,id,this.root(module,object),"write"); return;
     }
-    if (n.kind == NodeKind.ExpressionStatement) { this.expression(module,bindingChild(n,EdgeRole.Expression),state,active); return; }
+    if (n.kind == NodeKind.ExpressionStatement) {
+      this.expression(module,bindingChild(n,EdgeRole.Expression),state,active);
+      // #236: tras una llamada que devuelve never el flujo no sigue.
+      if (bindingChild(n,EdgeRole.Expression) >= 0 && this.result.files[module].types[bindingChild(n,EdgeRole.Expression)] == "never") state.exit = "return";
+      return;
+    }
     if (n.kind == NodeKind.ReturnStatement) { this.expression(module,bindingChild(n,EdgeRole.Value),state,active); this.fieldsInitialized(module,id,state); this.returns.push(state); state.exit = "return"; return; }
     if (n.kind == NodeKind.IfStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.expression(module,condition,state,active); const known: string = this.constant(module,condition);
@@ -1398,7 +1403,7 @@ export class SafetyAnalyzer {
       if (this.kindOf(m,body) == NodeKind.BlockStatement) {
         this.walk(m,body,state,[owner]);
         if (state.exit == "") this.fieldsInitialized(m,id,state);
-        if (this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
+        if (this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && functionReturn(this.result.files[m].types[id]) != "never" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
       } else this.expression(m,body,state,[owner]);
   }
   definitions(modules: number[], nodes: number[], begin: number, end: number): void {

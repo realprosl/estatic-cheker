@@ -253,7 +253,15 @@ export class NativeChecker {
     return "";
   }
   compatibleInner(actual: string, expected: string): boolean {
-    if (actual == "!never") return true;
+    // #236: never encaja en cualquier tipo y en never solo encaja never.
+    if (actual == "!never" || actual == "never") return true;
+    if (expected == "never") return false;
+    // #235/#238: una tupla encaja en un readonly T[] si todos sus elementos son T.
+    if (semanticTuple(memoryValue(actual)) && memoryMode(expected) == "readonly" && memoryValue(expected).endsWith("[]")) {
+      const element: string = semanticElement(memoryValue(expected)); const value: string = memoryValue(actual);
+      for (const part of splitTypes(value.slice(1,value.length-1),",")) if (!this.compatible(part.trim(),element)) return false;
+      return true;
+    }
     // T | undefined (Optional<T>) admite undefined y cualquier T, como en TypeScript.
     if (genericBase(expected) == "Optional" && actual == "undefined") return true;
     if (genericBase(expected) == "Optional" && genericBase(actual) != "Optional" && this.compatible(actual,genericArguments(expected)[0])) return true;
@@ -519,8 +527,18 @@ export class NativeChecker {
   alwaysReturns(module: number, id: number): boolean {
     if (id < 0) return false; const n: AstNode = this.node(module,id);
     if (n.kind == NodeKind.ReturnStatement) return true;
+    // #236: una llamada que devuelve never o un while (true) sin break no terminan.
+    if (n.kind == NodeKind.ExpressionStatement) { const expression: number = bindingChild(n,EdgeRole.Expression); return expression >= 0 && this.result.files[module].types[expression] == "never"; }
+    if (n.kind == NodeKind.WhileStatement) { const condition: number = bindingChild(n,EdgeRole.Condition); return condition >= 0 && this.kindOf(module,condition) == NodeKind.LiteralExpression && this.node(module,condition).get(AttributeKind.Value) == "true" && !this.containsBreak(module,bindingChild(n,EdgeRole.Body)); }
     if (n.kind == NodeKind.BlockStatement) { for (const edge of n.edges) if (edge.role == EdgeRole.Statements && this.alwaysReturns(module,edge.node)) return true; }
     if (n.kind == NodeKind.IfStatement) return this.alwaysReturns(module,bindingChild(n,EdgeRole.ThenBranch)) && this.alwaysReturns(module,bindingChild(n,EdgeRole.ElseBranch));
+    return false;
+  }
+  containsBreak(module: number, id: number): boolean {
+    if (id < 0) return false; const n: AstNode = this.node(module,id);
+    if (n.kind == NodeKind.BreakStatement) return true;
+    if (isCallableNodeKind(n.kind) || n.kind == NodeKind.WhileStatement || n.kind == NodeKind.ForStatement || n.kind == NodeKind.ForOfStatement || n.kind == NodeKind.ForInStatement || n.kind == NodeKind.SwitchStatement) return false;
+    for (const edge of n.edges) if (this.containsBreak(module,edge.node)) return true;
     return false;
   }
   affectsFacts(module: number, id: number): boolean {
@@ -542,6 +560,29 @@ export class NativeChecker {
     if (id < 0) return false; const n: AstNode = this.node(module,id);
     if (n.kind != NodeKind.IdentifierExpression || n.get(AttributeKind.Name) != "undefined") return false;
     const sid: number = this.reference(module,id); return sid >= 0 && (this.binding.symbols[sid].module) < 0;
+  }
+  // #235: "@sid" de un parámetro de tipo declarado <const T> (Readonly en su nodo).
+  constTypeParameter(text: string): boolean {
+    const sid: number = parameterToken(text,this.binding.symbols.length); if (sid < 0) return false;
+    const s: BindingSymbol = this.binding.symbols[sid];
+    return s.node >= 0 && s.kind == "TypeParameter" && this.node(s.module,s.node).get(AttributeKind.Readonly) == "true";
+  }
+  // El tipo exacto de un literal: "a", 1, true o una tupla de ellos ("" si no lo es).
+  exactLiteralType(module: number, id: number): string {
+    const n: AstNode = this.node(module,id);
+    if (n.kind == NodeKind.LiteralExpression) {
+      const kind: string = n.get(AttributeKind.LiteralType);
+      if (kind == "string") return literalTypeText("string",n.get(AttributeKind.Value));
+      if (kind == "boolean") return literalTypeText("boolean",n.get(AttributeKind.Value));
+      if (kind == "number" && nativeIntegerText(n.get(AttributeKind.Raw)) != "") return literalTypeText("number",n.get(AttributeKind.Raw));
+      return "";
+    }
+    if (n.kind == NodeKind.ArrayLiteralExpression) {
+      let parts: string[] = [];
+      for (const edge of n.edges) if (edge.role == EdgeRole.Elements) { const part: string = this.exactLiteralType(module,edge.node); if (part == "") return ""; parts.push(part); }
+      return parts.length == 0 ? "" : "[" + parts.join(",") + "]";
+    }
+    return "";
   }
   // #231: f(v) con `function f(x: …): x is T` estrecha v a T (o a lo que no es T en la rama falsa).
   narrowPredicate(module: number, id: number, truth: boolean, assertion: boolean = false): void {
@@ -681,7 +722,7 @@ export class NativeChecker {
       // #227: un alias con un tipo condicional se evalúa con los argumentos ya puestos.
       const raw: string = this.node(s.module,s.node).get(AttributeKind.Type);
       if (raw.startsWith("$mapped<")) { this.report(module,id,"Este uso del mapped type '" + s.name + "' no se pudo expandir: el argumento tiene que ser un tipo con nombre"); return "!error"; }
-      if (raw.indexOf("$cond<",0) >= 0 || raw.indexOf("$dcond<",0) >= 0 || raw.indexOf("$tpl<",0) >= 0 || raw.indexOf("Uppercase<",0) >= 0 || raw.indexOf("Lowercase<",0) >= 0 || raw.indexOf("Capitalize<",0) >= 0 || raw.indexOf("Uncapitalize<",0) >= 0) {
+      if (raw.indexOf("$cond<",0) >= 0 || raw.indexOf("$dcond<",0) >= 0 || raw.indexOf("$tpl<",0) >= 0 || raw.indexOf("Uppercase<",0) >= 0 || raw.indexOf("Lowercase<",0) >= 0 || raw.indexOf("Capitalize<",0) >= 0 || raw.indexOf("Uncapitalize<",0) >= 0 || raw.indexOf("...",0) >= 0) {
         const mark: number = this.conditionFrom.length;
         for (let i: number = 0; i < parameters.length; i = i + 1) { this.conditionFrom.push("@" + numberToString(this.binding.files[s.module].declarations[parameters[i]])); this.conditionTo.push(values[i]); }
         let evaluated: string = this.annotation(s.module,s.node,raw);
@@ -929,7 +970,17 @@ export class NativeChecker {
     }
     if (text.endsWith("[]")) return semanticArray(this.annotation(module,id,semanticElement(text)));
     if (semanticTuple(text)) {
-      let parts: string[] = []; for (const p of splitTypes(text.slice(1,text.length-1),",")) parts.push(this.annotation(module,id,p)); return "[" + parts.join(",") + "]";
+      let parts: string[] = [];
+      for (const p of splitTypes(text.slice(1,text.length-1),",")) {
+        const element: string = p.trim();
+        if (!element.startsWith("...")) { parts.push(this.annotation(module,id,element)); continue; }
+        // #233: [...A, ...B] con A y B tuplas: sus elementos, en orden.
+        const spread: string = this.bound(this.annotation(module,id,element.slice(3,element.length))); if (spread.startsWith("!")) return spread;
+        if (this.unboundParameter(spread)) { parts.push("..." + spread); continue; }
+        if (!semanticTuple(memoryValue(spread))) { this.report(module,id,"Una tupla solo puede expandir otra tupla (...[A, B]); el resto ...T[] todavía no está soportado"); return "!error"; }
+        const inner: string = memoryValue(spread); for (const item of splitTypes(inner.slice(1,inner.length-1),",")) parts.push(item.trim());
+      }
+      return "[" + parts.join(",") + "]";
     }
     if (text.startsWith("Array<") && text.endsWith(">")) return semanticArray(this.annotation(module,id,text.slice(6,text.length-1)));
     if (genericBase(text) == "keyof" && genericArguments(text).length == 1) return this.keyofType(module,id,this.annotation(module,id,genericArguments(text)[0]));
@@ -939,7 +990,7 @@ export class NativeChecker {
     if ((genericBase(text) == "$pred" || genericBase(text) == "$assert") && genericArguments(text).length == 2) { const target: string = this.annotation(module,id,genericArguments(text)[1]); return target.startsWith("!") ? target : genericBase(text) == "$pred" ? "boolean" : "void"; }
     if (["Uppercase","Lowercase","Capitalize","Uncapitalize"].includes(genericBase(text))) return this.casedType(module,id,genericBase(text),genericArguments(text));
     if ((genericBase(text) == "$cond" || genericBase(text) == "$dcond") && genericArguments(text).length == 4) return this.conditionalType(module,id,genericBase(text) == "$dcond",genericArguments(text));
-    if (text == "never") { this.report(module,id,"never solo se admite como rama de un tipo condicional (por ahora)"); return "!error"; }
+    if (text == "never") return "never";
     // #226: el cuerpo de un alias genérico con mapped type; cada uso lo expande antes de enlazar.
     if (genericBase(text) == "$mapped") return text;
     if (text.endsWith("]") && text.lastIndexOf("[") > 0) {
@@ -1708,7 +1759,7 @@ export class NativeChecker {
     if (through && [NodeKind.NewExpression,NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(n.kind)) return;
     let sid: number = this.reference(module,id);
     if (n.get(AttributeKind.Optional) == "true") this.report(module,id,"El acceso opcional no es un destino asignable");
-    if (readonlyType(this.result.files[module].types[id])) this.report(module,id,"E4300: destino readonly");
+    if (readonlyType(this.result.files[module].types[id])) this.report(module,id,"E4300: destino readonly: no se puede modificar un readonly T[], ReadonlyMap o ReadonlySet\nayuda: haz una copia si necesitas cambiarlo");
     if (n.kind == NodeKind.MemberExpression) {
       sid = this.result.files[module].members[id];
       const object: number = bindingChild(n,EdgeRole.Object);
@@ -2099,6 +2150,8 @@ export class NativeChecker {
       else if (argument.kind == NodeKind.NamedArgumentExpression) this.report(module,edge.node,"Un argumento nombrado requiere una declaración con nombres de parámetros");
       if (sid < 0 || (this.binding.symbols[sid].module) < 0 || !callableBinding(this.binding.symbols[sid].kind)) { const rest: number = restPosition(callable); if (rest >= 0 && position >= rest) position = rest; }
       let context: string = position >= 0 && position < contexts.length && contexts[position].indexOf("@",0) < 0 ? contexts[position] : "";
+      // #235: un parámetro de tipo <const T> deduce el literal exacto del argumento.
+      if (position >= 0 && position < contexts.length && this.constTypeParameter(contexts[position])) { const exact: string = this.exactLiteralType(module,edge.node); if (exact != "") context = exact; }
       context = argumentType(context,argument.kind == NodeKind.SpreadElement);
       if (sid >= 0 && this.binding.symbols[sid].module >= 0 && callableBinding(this.binding.symbols[sid].kind) && genericBase(context) == "Optional") {
         const source = this.binding.symbols[sid]; let allOptional: boolean = true; for (const declaration of source.declarations) if (!this.optionalParameter(source.module,declaration,position)) allOptional = false;
@@ -2610,7 +2663,11 @@ export class NativeChecker {
         }
       }
       if (element != "") { if (fixed >= 0 && (!knownLength || fixed != length)) this.report(module,id,"Tamaño de array fijo incorrecto o no demostrable"); return expected; }
-      if (tuple.length > 0) { if (!knownLength || tuple.length != length) this.report(module,id,"Tamaño de tupla incorrecto"); return expected; }
+      if (tuple.length > 0) {
+        // #233: pueden faltar los elementos opcionales del final ([string, number?]).
+        let required: number = tuple.length; while (required > 0 && genericBase(tuple[required-1].trim()) == "Optional") required = required - 1;
+        if (!knownLength || length > tuple.length || length < required) this.report(module,id,"Tamaño de tupla incorrecto"); return expected;
+      }
       if (items.length == 0) { this.report(module,id,"Un array vacío requiere anotación"); return "!error"; }
       let same: boolean = true; for (const item of items) if (item != items[0]) same = false;
       if (same) return semanticArray(items[0]);
@@ -2850,12 +2907,14 @@ export class NativeChecker {
       if (body >= 0) {
         if (this.kindOf(module,body) == NodeKind.BlockStatement) {
           this.statement(module,body,bodyReturns,0);
+          if (bodyReturns == "never" && !this.alwaysReturns(module,body)) this.report(module,id,"Una función que devuelve never no puede terminar\nayuda: acaba con un bucle infinito (while (true)) o llamando a otra función never, como process.exit");
 
         } else this.requireType(module,body,this.expression(module,body,bodyReturns),bodyReturns);
       } this.switches = outerSwitches; this.narrowedSymbols = symbols; this.narrowedTypes = types; return;
     }
     if (kind == NodeKind.ReturnStatement) {
       if (returns == "") this.report(module,id,"return fuera de una función");
+      if (returns == "never") { this.report(module,id,"Una función que devuelve never no puede hacer return"); return; }
       const value: number = bindingChild(n,EdgeRole.Value); this.requireType(module,value < 0 ? id : value,this.expression(module,value,returns),returns); return;
     }
     if (kind == NodeKind.DeleteStatement) {
