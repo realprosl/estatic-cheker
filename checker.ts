@@ -1517,6 +1517,22 @@ export class NativeChecker {
     const result: string = "weak<" + memoryInner(actual) + ">";
     this.result.files[module].conversions[args[0]] = result; this.result.files[module].signatures[id] = "(" + actual + ")=>" + result; return result;
   }
+  // #409: ...origen dentro de un literal: aporta los campos del destino que tiene el origen (con su tipo).
+  objectSpread(module: number, id: number, expected: string, contracts: string[], fields: ref<string[]>): void {
+    const sourceNode: number = bindingChild(this.node(module,id),EdgeRole.Expression); const source: string = memoryValue(this.expression(module,sourceNode,""));
+    if (source == "!error") return;
+    if (this.nominalSymbol(source) < 0) { this.report(module,id,"Solo se puede expandir un objeto (interfaz o clase), no '" + this.displayType(source) + "'"); return; }
+    for (const contract of contracts) {
+      const sid: number = this.nominalSymbol(contract); const owner = this.binding.symbols[sid];
+      for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.Fields) {
+        const name: string = this.attributeOf(owner.module,edge.node,AttributeKind.Name); const member: number = this.memberSymbol(source,name); if (member < 0) continue;
+        const actual: string = this.instantiateMember(source,this.symbolType(member,module,id)); const wanted: string = this.symbolType(this.binding.files[owner.module].declarations[edge.node],module,id);
+        if (this.transferType(actual)) this.report(module,id,"E4101: el spread copiaría el campo con ownership '" + name + "'\nayuda: muévelo a mano: { campo: move(origen.campo), … }");
+        if (!this.compatible(actual,wanted)) this.report(module,id,"E3001: Tipos incompatibles en el campo '" + name + "' del spread: se esperaba '" + this.displayType(wanted) + "' y se encontró '" + this.displayType(actual) + "'");
+        if (!fields.includes(name)) fields.push(name);
+      }
+    }
+  }
   bytesSignature(module: number, id: number, params: string[], result: string): string { this.result.files[module].signatures[id] = "(" + params.join(",") + ")=>" + result; return result; }
   member(module: number, id: number, input: string, name: string, query: boolean = false): string {
     const boundType: string = this.parameterBound(memoryValue(input));
@@ -2545,6 +2561,13 @@ export class NativeChecker {
       }
       return valueType;
     }
+    // #410: llamada al valor de una expresión (f()(), lista[0]()).
+    if (kind == NodeKind.CallExpression && n.get(AttributeKind.Callee) == "") {
+      const callee: number = bindingChild(n,EdgeRole.Expression); const callable: string = memoryValue(this.expression(module,callee,""));
+      if (callable == "!error") return callable;
+      if (functionClose(callable) < 0) { this.report(module,callee,"No se puede llamar a un valor de tipo '" + this.displayType(callable) + "': no es una función"); return "!error"; }
+      return this.call(module,id,callable,-1,"",expected);
+    }
     if (kind == NodeKind.CallExpression) { const sid: number = this.reference(module,id); const called: string = this.call(module,id,this.flowType(sid,module,id),sid,"",expected); this.jsonConstant(module,id,this.result.files[module].selectedModules[id]); return called; }
     if (kind == NodeKind.GenericIdentifierExpression) {
       let args: string[] = []; for (const a of n.attributes) if (a.name == AttributeKind.TypeArgument) args.push(a.value);
@@ -2913,12 +2936,20 @@ export class NativeChecker {
       // #223: sin contexto de interfaz, la interfaz sintética del literal.
       let interfaceContext: boolean = contracts.length > 0;
       for (const contract of contracts) { const sid: number = this.nominalSymbol(contract); if (sid < 0 || this.binding.symbols[sid].kind != "InterfaceDeclaration") interfaceContext = false; }
+      // #409: { ...p, y: 3 } sin contexto tiene el tipo de su primer origen.
+      if (!interfaceContext && n.get(AttributeKind.DeclaredType) == "") for (const edge of n.edges) if (edge.role == EdgeRole.Properties && this.kindOf(module,edge.node) == NodeKind.SpreadElement) {
+        const origin: string = memoryValue(this.expression(module,bindingChild(this.node(module,edge.node),EdgeRole.Expression),"")); const sid: number = this.nominalSymbol(origin);
+        if (sid >= 0 && this.binding.symbols[sid].kind == "InterfaceDeclaration") { expected = origin; contracts = [origin]; interfaceContext = true; }
+        break;
+      }
       if (!interfaceContext && n.get(AttributeKind.DeclaredType) != "" && (expected == "" || genericBase(expected) == "Optional" || this.nominalSymbol(expected) < 0)) { expected = this.literalShape(this.annotation(module,id,n.get(AttributeKind.DeclaredType))); contracts = [expected]; }
       if (contracts.length == 0) { this.report(module,id,"Un literal de objeto requiere contexto de interfaz"); return "!error"; }
       for (const contract of contracts) { const sid: number = this.nominalSymbol(contract); if (sid < 0 || this.binding.symbols[sid].kind != "InterfaceDeclaration") { this.report(module,id,"Un literal de objeto requiere contexto de interfaz"); return "!error"; } }
-      let provided: string[] = [];
+      let provided: string[] = []; let spreadFields: string[] = [];
       for (const edge of n.edges) if (edge.role == EdgeRole.Properties) {
-        const prop: AstNode = this.node(module,edge.node); const name: string = prop.get(AttributeKind.Key);
+        const prop: AstNode = this.node(module,edge.node);
+        if (prop.kind == NodeKind.SpreadElement) { this.objectSpread(module,edge.node,expected,contracts,spreadFields); continue; }
+        const name: string = prop.get(AttributeKind.Key);
         if (provided.includes(name)) this.report(module,edge.node,"Campo duplicado '" + name + "'"); provided.push(name);
         const field: number = this.memberSymbol(expected,name); const value: number = bindingChild(prop,EdgeRole.Value);
         // #232: con index signature, las claves que no son campos fijos van al diccionario #resto.
@@ -2934,7 +2965,7 @@ export class NativeChecker {
         const sid: number = this.nominalSymbol(contract); const owner = this.binding.symbols[sid]; const declaration: AstNode = this.node(owner.module,owner.node);
         for (const edge of declaration.edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) {
           const field: AstNode = this.node(owner.module,edge.node);
-          if (!provided.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") this.report(module,id,"Falta el campo '" + field.get(AttributeKind.Name) + "'");
+          if (!provided.includes(field.get(AttributeKind.Name)) && !spreadFields.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") this.report(module,id,"Falta el campo '" + field.get(AttributeKind.Name) + "'");
         }
       } return expected;
     }
