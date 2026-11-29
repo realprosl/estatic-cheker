@@ -113,8 +113,8 @@ semántica ni ejecución concurrente del checker.
 - Builtins de impresión, `numberToString`, `argument`, `argumentCount`,
   `exitProcess`, métodos de string y un subconjunto de métodos de array
   (`push`, `pop`, `includes`, `join`, `slice` y consumidores funcionales). Los
-  contratos concretos se generan desde las tablas de stage 0 y se verifican
-  con `node --experimental-strip-types scripts/generate-native-builtins.ts --check`.
+  contratos concretos están en `compiler/binder/builtins.ts` (antes se generaban
+  desde stage 0).
 - Lecturas locales evidentes antes de inicialización, ciclos de inferencia y
   aliases circulares. Rangos de literales enteros decimales en contextos
   numéricos concretos, también al pasar argumentos. La rama de cierre añade

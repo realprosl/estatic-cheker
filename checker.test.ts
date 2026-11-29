@@ -1979,7 +1979,6 @@ for(const [name,source,pattern] of [
  ['routeCapture','import http from "estatic:http"; function f():void{let n=0;const app=http.express();app.get("/",(req:Request,res:Response):void=>{n+=1;});}',/E4210/],
  ['comptimeIO','const n=comptime(():string=>compilerRoot());',/COMPTIME_FORBIDDEN_EFFECT/],
 ] as const)test(`frontend closure runtime catalog rejects ${name}`,()=>error(source,pattern));
-test('frontend closure runtime catalog is synchronized with stage zero',()=>{const p=spawnSync(process.execPath,['--experimental-strip-types','scripts/generate-native-builtins.ts','--check'],{cwd:root,encoding:'utf8'});assert.equal(p.status,0,p.stderr+p.stdout);});
 for(const [name,source] of Object.entries({
  map:'const o:Optional<number> =optionalSome(3);const r:Optional<string> =optionalMap(o,(n:number):string=>"n"+n);',
  andThen:'const o:Optional<number> =optionalSome(3);const r:Optional<number> =optionalAndThen(o,(n:number):Optional<number> =>optionalSome(n+1));',
