@@ -1372,12 +1372,12 @@ export class SafetyAnalyzer {
       const snapshot: string[] = readSnapshot(this.flowPath(cache.ids[m])); if (snapshot.length < 2 || snapshot[1] != "" || snapshot[0] == "") continue;
       const value = JSON.parseValue(snapshot[0]);
       const key = jsonObjectGet(value,"key"); const deps = jsonObjectGet(value,"deps"); const findings = jsonObjectGet(value,"findings");
-      if (!jsonIsString(key) || jsonAsString(key) != cache.keys[m] || !jsonIsArray(deps) || !jsonIsArray(findings)) continue;
+      if (!jsonIsString(key) || jsonAsString(key) != cache.keys[m] || !jsonIsArray(deps) || !jsonIsArray(findings)) { if (environment("ESTATIC_FLOW_CACHE_TRACE") == "1") printError("flow-cache miss "+this.graph.modules[m].file+" key"); continue; }
       let valid: boolean = true;
       for (let at: number = 0; at < jsonArrayLength(deps) && valid; at = at+1) {
         const dep = jsonArrayGet(deps,at); if (!jsonIsArray(dep) || jsonArrayLength(dep) != 2 || !jsonIsString(jsonArrayGet(dep,0)) || !jsonIsString(jsonArrayGet(dep,1))) { valid = false; break; }
         const found: Optional<number> = byId.get(jsonAsString(jsonArrayGet(dep,0))); const target: number = found.isPresent() ? found.value() : -1;
-        if (target < 0 || cache.tokens[target] != jsonAsString(jsonArrayGet(dep,1))) valid = false;
+        if (target < 0 || cache.tokens[target] != jsonAsString(jsonArrayGet(dep,1))) { valid = false; if (environment("ESTATIC_FLOW_CACHE_TRACE") == "1") printError("flow-cache miss "+this.graph.modules[m].file+" dep "+(target >= 0 ? this.graph.modules[target].file : "?")); }
       }
       const start: number = cache.findings.length;
       for (let at: number = 0; at < jsonArrayLength(findings) && valid; at = at+1) {

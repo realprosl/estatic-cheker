@@ -1709,6 +1709,15 @@ test('frontend provenance: comptime bodies propagate through a reexport barrel',
 test('frontend provenance: changing a private constant behind a public constant invalidates consumers',()=>{
  const f=fixture('import {N} from "./lib";const a:number[N]=[1];',{'lib.ets':'const value=1;export const N=value;'});const a=run(f);rewriteProject(f,'lib.ets','const value=2;export const N=value;');rewriteProject(f,'main.ets','import {N} from "./lib";const a:number[N]=[1,2];');const b=run(f);assert.equal(moduleRecord(a,'lib.ets').interfaceHash,moduleRecord(b,'lib.ets').interfaceHash);assert.equal(moduleRecord(b,'lib.ets').requiresBody,true);assert.notEqual(moduleRecord(a,'lib.ets').implementationHash,moduleRecord(b,'lib.ets').implementationHash);
 });
+test('frontend provenance (#344): literal defaults and literal constants travel in the contract, not the body',()=>{
+ const lib='export function f(x:number,name:string="n",xs:number[]=[1,-2]):string{return name;}export const K=3;export const T=`t`;';
+ const f=fixture('import {f,K,T} from "./lib";export function g():string{return f(K)+T;}',{'lib.ets':lib});const a=run(f);
+ rewriteProject(f,'lib.ets',lib.replace('return name;','const local=name;return local;'));const b=run(f);
+ assert.equal(moduleRecord(b,'lib.ets').requiresBody,false);assert.equal(moduleRecord(a,'lib.ets').interfaceHash,moduleRecord(b,'lib.ets').interfaceHash);assert.equal(moduleRecord(a,'main.ets').semanticKey,moduleRecord(b,'main.ets').semanticKey);
+ rewriteProject(f,'lib.ets',lib.replace('="n"','="m"'));const c=run(f);assert.notEqual(moduleRecord(a,'lib.ets').interfaceHash,moduleRecord(c,'lib.ets').interfaceHash);assert.notEqual(moduleRecord(a,'main.ets').semanticKey,moduleRecord(c,'main.ets').semanticKey);
+ rewriteProject(f,'lib.ets',lib.replace('K=3','K=4'));const d=run(f);assert.notEqual(moduleRecord(a,'main.ets').semanticKey,moduleRecord(d,'main.ets').semanticKey);
+ rewriteProject(f,'lib.ets','function n():string{return "n";}export function f(x:number,name:string=n()):string{return name;}export const K=3;export const T=`t`;');assert.equal(moduleRecord(run(f),'lib.ets').requiresBody,true);
+});
 test('frontend provenance: invalid programs never publish reusable semantic keys',()=>{
  const g=run(fixture('const n:number="x";'),1);assert.ok(g.moduleRecords.length>0);for(const record of g.moduleRecords){assert.equal(record.interfaceHash,'');assert.equal(record.implementationHash,'');assert.equal(record.semanticKey,'');assert.match(record.id,/^module:/);}
 });

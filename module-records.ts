@@ -130,11 +130,32 @@ export class ModuleRecordBuilder {
     for (const edge of n.edges) if (edge.role != EdgeRole.Body) parts.push(framed(edgeRoleName(edge.role)) + this.contract(graph,binding,checked,module,edge.node,depth+1));
     return framedList(parts);
   }
+  // Un literal cerrado (número, texto, booleano, plantilla sin huecos, signo y
+  // arrays de literales) ya está entero en el contrato: sus atributos y su tipo.
+  closedLiteral(graph: constRef<ModuleGraph>, module: number, node: number, depth: number): boolean {
+    if (depth > 32) return false;
+    const n = graph.modules[module].cached.result.ast.nodes[node];
+    if (n.kind == NodeKind.LiteralExpression) return n.edges.length == 0;
+    if (n.kind == NodeKind.TemplateLiteralExpression) { for (const edge of n.edges) if (edge.role != EdgeRole.Parts) return false; return true; }
+    if (n.kind != NodeKind.UnaryExpression && n.kind != NodeKind.ArrayLiteralExpression) return false;
+    for (const edge of n.edges) if ((edge.role != EdgeRole.Operand && edge.role != EdgeRole.Elements) || !this.closedLiteral(graph,module,edge.node,depth+1)) return false;
+    return true;
+  }
   needsBody(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, checked: constRef<CheckResult>, module: number, node: number, depth: number): boolean {
     if (depth > 128) return true;
     const n = graph.modules[module].cached.result.ast.nodes[node];
-    if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && n.get(AttributeKind.Mutable) != "true") return true;
-    for (const edge of n.edges) { if ([EdgeRole.TypeParameters,EdgeRole.DefaultValue].includes(edge.role)) return true; if (edge.role != EdgeRole.Body && this.needsBody(graph,binding,checked,module,edge.node,depth+1)) return true; }
+    // Una constante con un literal cerrado no necesita el cuerpo del módulo (#344).
+    if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && n.get(AttributeKind.Mutable) != "true") {
+      if (n.kind == NodeKind.UsingDeclaration || n.edges.length == 0) return true;
+      for (const edge of n.edges) if (edge.role != EdgeRole.Initializer || !this.closedLiteral(graph,module,edge.node,0)) return true;
+      return false;
+    }
+    for (const edge of n.edges) {
+      if (edge.role == EdgeRole.TypeParameters) return true;
+      // Un valor por defecto se evalúa en quien llama: si es un literal cerrado, el contrato ya lo lleva.
+      if (edge.role == EdgeRole.DefaultValue) { if (!this.closedLiteral(graph,module,edge.node,0)) return true; continue; }
+      if (edge.role != EdgeRole.Body && this.needsBody(graph,binding,checked,module,edge.node,depth+1)) return true;
+    }
     return false;
   }
   run(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, checked: ref<CheckResult>): void {
