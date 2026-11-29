@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
-import { typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -328,7 +328,7 @@ export class NativeChecker {
     if (borrowedType(actual) && this.transferType(expected)) this.report(module,id,"E4101: una vista prestada no puede copiarse como owner");
     this.literalRange(module,id,expected);
     if (this.literalMismatch(module,id,actual,expected)) return;
-    if (ownedType(expected) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
+    if ((ownedType(expected) || sharedType(expected)) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
     if (id >= 0 && actual != expected && actual != "!error" && expected != "!error" && expected != "" && this.compatible(actual,expected)) this.result.files[module].conversions[id] = expected;
     if (!this.compatible(actual, expected)) this.report(module, id, "E3001: Tipos incompatibles: se esperaba '" + this.displayType(expected) + "' y se encontró '" + this.displayType(actual) + "'" + catalogArg("esperado", this.displayType(expected)) + catalogArg("encontrado", this.displayType(actual)));
   }
@@ -1766,6 +1766,8 @@ export class NativeChecker {
   writable(module: number, id: number): void { this.writableTarget(module,id,false); }
   mutableArgument(module: number, id: number, actual: string): void {
     if (borrowedType(actual)) return;
+    // #243: el objeto de un rc<T> es mutable aunque la variable sea const (como shared_ptr).
+    if (memoryMode(actual) == "rc") return;
     if (![NodeKind.IdentifierExpression,NodeKind.MemberExpression,NodeKind.IndexExpression].includes(this.kindOf(module,id))) { this.report(module,id,"E4208: un préstamo mutable necesita un lvalue"); return; }
     const before: number = this.result.diagnostics.length; this.writableTarget(module,id,false);
     if (this.result.diagnostics.length > before) this.report(module,id,"E4208: el argumento no admite un préstamo mutable");
@@ -2376,7 +2378,7 @@ export class NativeChecker {
         if ((spread && p != rest) || (p == rest && this.kindOf(module,args[a]) == NodeKind.NamedArgumentExpression)) matches = false;
         const parameter: string = argumentType(parameters[p],spread);
         const target: string = this.optionalParameter(ownerModule,candidate,p) && genericBase(parameter) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined" ? genericArguments(parameter)[0] : parameter;
-        if (!this.compatible(actual[a],target) && !(ownedType(target) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression)) matches = false;
+        if (!this.compatible(actual[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression)) matches = false;
       }
       if (matches) {
         let score: number = rest >= 0 ? -1 : 0; const patterns: string[] = functionParams(signature);

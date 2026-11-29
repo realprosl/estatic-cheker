@@ -2,7 +2,7 @@ import { AttributeKind, EdgeRole } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult } from "../binder/index";
 import { CheckResult } from "./model";
-import { memoryMode, memoryInner, ownedType, borrowedType, splitTypes, genericBase, genericArguments, functionClose, functionParams, semanticTuple, semanticElement, fixedArraySize, fixedArrayElement, replaceType, canonicalSymbol } from "./types";
+import { sharedType, memoryMode, memoryInner, ownedType, borrowedType, splitTypes, genericBase, genericArguments, functionClose, functionParams, semanticTuple, semanticElement, fixedArraySize, fixedArrayElement, replaceType, canonicalSymbol } from "./types";
 
 // A structural property of canonical types, independent of expression syntax.
 // Borrowed views do not own their referents. Callable signatures describe calls,
@@ -31,7 +31,7 @@ function fieldsOf(fields: constRef<ResourceFields>, module: number, node: number
 }
 export function resourceType(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, checked: constRef<CheckResult>, fields: constRef<ResourceFields>, text: string, history: string[]): boolean {
   if (ownedType(text) || text == "Server") return true;
-  if (borrowedType(text) || functionClose(text) >= 0) return false;
+  if (borrowedType(text) || sharedType(text) || functionClose(text) >= 0) return false;
   if (memoryMode(text) != "") return resourceType(graph,binding,checked,fields,memoryInner(text),history);
   if (genericBase(text) == "Promise") return true;
   if (history.includes(text)) return false;

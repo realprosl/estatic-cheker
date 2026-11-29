@@ -126,6 +126,8 @@ export function typeCompatible(actual: string, expected: string): boolean {
     return actual == memoryInner(expected) || memoryValue(actual) == memoryInner(expected);
   }
   if (a == "ref" || a == "constRef") return typeCompatible(memoryInner(actual),expected);
+  // #243: un rc<T> se comparte como constRc<T> (solo lectura), nunca al revés.
+  if (e == "constRc" && a == "rc") return memoryInner(actual) == memoryInner(expected);
   const unions: string[] = splitTypes(expected, "|");
   if (unions.length > 1) {
     for (const a of splitTypes(actual, "|")) { let found: boolean = false; for (const b of unions) if (typeCompatible(a, b)) found = true; if (!found) return false; } return true;
@@ -151,7 +153,7 @@ export function replaceType(text: string, from: string, to: string): string {
 }
 
 export function memoryMode(text: string): string {
-  for (const name of ["ptr","constPtr","ref","constRef","readonly"]) if (text.startsWith(name + "<") && text.endsWith(">")) {
+  for (const name of ["ptr","constPtr","ref","constRef","readonly","rc","constRc"]) if (text.startsWith(name + "<") && text.endsWith(">")) {
     let depth: number = 0;
     for (let at: number = name.length; at < text.length; at = at + 1) {
       if (text.charAt(at) == "<") depth = depth + 1;
@@ -163,7 +165,9 @@ export function memoryInner(text: string): string { const mode: string = memoryM
 export function memoryValue(text: string): string { let result: string = text; while (memoryMode(result) != "") result = memoryInner(result); return result; }
 export function ownedType(text: string): boolean { return memoryMode(text) == "ptr" || memoryMode(text) == "constPtr"; }
 export function borrowedType(text: string): boolean { return memoryMode(text) == "ref" || memoryMode(text) == "constRef"; }
-export function readonlyType(text: string): boolean { return ["readonly","constRef","constPtr"].includes(memoryMode(text)); }
+export function readonlyType(text: string): boolean { return ["readonly","constRef","constPtr","constRc"].includes(memoryMode(text)); }
+// #243: rc<T> / constRc<T>: propiedad compartida con conteo de referencias (copiable).
+export function sharedType(text: string): boolean { return memoryMode(text) == "rc" || memoryMode(text) == "constRc"; }
 
 export function aggregateElement(element: string): string {
   return functionClose(element) >= 0 || splitTypes(element,"|").length > 1 || splitTypes(element,"&").length > 1 ? "(" + element + ")" : element;
@@ -210,7 +214,7 @@ export function semanticFixedArray(element: string, size: number): string {
 }
 
 export function containsMemory(text: string): boolean {
-  for (const name of ["ptr","constPtr","ref","constRef","readonly"]) if (text.indexOf(name + "<",0) >= 0) return true;
+  for (const name of ["ptr","constPtr","ref","constRef","readonly","rc","constRc"]) if (text.indexOf(name + "<",0) >= 0) return true;
   return false;
 }
 export function localBinding(kind: string): boolean { return ["VariableDeclaration","UsingDeclaration","ArrayBinding","ObjectBinding"].includes(kind); }

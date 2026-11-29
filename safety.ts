@@ -790,7 +790,8 @@ export class SafetyAnalyzer {
       // retorna, E4203). ref<T> sigue necesitando un lvalue.
       if (borrowedType(expected) && root < 0 && memoryMode(expected) != "constRef") this.report(module,arg,"E4208: un argumento prestado necesita un lvalue con origen conocido");
       if (borrowedType(expected) && root >= 0) this.access(module,arg,root,mode == "ref" ? "write" : "read");
-      if (mode == "ref" && root >= 0) {
+      // #243: el objeto de un rc<T> es mutable aunque la variable sea const (como shared_ptr).
+      if (mode == "ref" && root >= 0 && memoryMode(this.resolved(this.result.symbolTypes[root])) != "rc") {
         const s: BindingSymbol = this.binding.symbols[root];
         if (s.module >= 0 && localBinding(s.kind)) {
           const declaration: number = s.kind == "ArrayBinding" || s.kind == "ObjectBinding" ? this.binding.files[s.module].parents[s.node] : s.node;
