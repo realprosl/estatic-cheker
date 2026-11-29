@@ -600,6 +600,9 @@ for(const [name,source,pattern] of [
  ['claveValor','class N { v: number = 0; } const m = new WeakMap<N, number>(); const n = new N(); m.set(n, 1);',/E3001|Ninguna|incompatible/],
  ['weakRefValor','class N { v: number = 0; } const n = new N(); const w = new WeakRef(n);',/solo apunta a un rc/],
 ] as const)test(`checker: colecciones débiles (#239) rechaza ${name}`,()=>error(source,pattern));
+for(const [name,source,pattern] of [
+ ['sinComprobar','class N { v: number = 0; } let p: N*? = new N(); print(p.v);',/Optional|undefined|no existe|E3/],
+] as const)test(`checker: T*? y take() (#246) rechaza ${name}`,()=>error(source,pattern));
 test('checker: rc (#243) comparte, muta y se guarda en campos',()=>check('class N { v: number = 0; } class G { hijo: N^; constructor(h: N^) { this.hijo = h; } } const a: N^ = new N(); const b: rc<N> = a; b.v = 2; const g = new G(a); const c: const N^ = g.hijo; print(c.v + a.v);'));
 test('checker: bytes (#241) acepta vistas y typed arrays propios',()=>check('function main(): void { let b = new ArrayBuffer(8); const v = new Uint8Array(ref(b), 0, 4); v[0] = 1; const d = new DataView(ref(b)); d.setInt32(4, -1, true); const n: number = d.getInt32(4, true) + v[0]; const f = new Float32Array([1, 2]); f.fill(0); print(n + f.length + d.byteLength); } main();'));
 for(const [name,source,pattern] of [

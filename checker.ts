@@ -331,6 +331,8 @@ export class NativeChecker {
     this.literalRange(module,id,expected);
     if (this.literalMismatch(module,id,actual,expected)) return;
     if ((ownedType(expected) || sharedType(expected)) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
+    // #246: new T() también llena un T*? / T^? (Optional<ptr<T>> / Optional<rc<T>>).
+    if (genericBase(expected) == "Optional" && (ownedType(genericArguments(expected)[0]) || sharedType(genericArguments(expected)[0])) && actual == memoryInner(genericArguments(expected)[0]) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) { this.result.files[module].conversions[id] = expected; return; }
     if (id >= 0 && actual != expected && actual != "!error" && expected != "!error" && expected != "" && this.compatible(actual,expected)) this.result.files[module].conversions[id] = expected;
     if (!this.compatible(actual, expected)) this.report(module, id, "E3001: Tipos incompatibles: se esperaba '" + this.displayType(expected) + "' y se encontró '" + this.displayType(actual) + "'" + catalogArg("esperado", this.displayType(expected)) + catalogArg("encontrado", this.displayType(actual)));
   }
@@ -1704,6 +1706,8 @@ export class NativeChecker {
       if (container == "Result" && name == "ok") return "boolean";
       if (container == "Optional" && ["map","andThen"].includes(name)) return "!optional." + name;
       if (container == "Optional" && name == "orElse") return "(" + valueType + ")=>" + valueType;
+      // #246: o.take() devuelve el contenido y deja o vacío.
+      if (container == "Optional" && name == "take") return "()=>" + valueType;
       if (name == "value") return "()=>" + parts[0];
       if (name == "valueOr") return "(" + parts[0] + ")=>" + parts[0];
       if ((container == "Optional" && ["isPresent","isEmpty"].includes(name)) || (container == "Result" && name == "isOk")) return "()=>boolean";
@@ -2557,7 +2561,7 @@ export class NativeChecker {
         if (borrowedType(receiver) || ![NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression,NodeKind.ArrayLiteralExpression,NodeKind.TernaryExpression].includes(receiverNode.kind)) this.report(module,id,"E4101: una operación que copia owners requiere consumir el array con move");
       }
       const memberId: number = this.result.files[module].members[id];
-      if ((memberId >= 0 && this.methodMutates(memberId)) || bytesMutates(memoryValue(receiver),n.get(AttributeKind.Method)) || (memoryValue(receiver).endsWith("[]") && ["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) || (["Map","Set"].includes(genericBase(memoryValue(receiver))) && ["set","add","delete","clear"].includes(n.get(AttributeKind.Method)))) this.writableTarget(module,object,true);
+      if ((memberId >= 0 && this.methodMutates(memberId)) || bytesMutates(memoryValue(receiver),n.get(AttributeKind.Method)) || (genericBase(memoryValue(receiver)) == "Optional" && n.get(AttributeKind.Method) == "take") || (memoryValue(receiver).endsWith("[]") && ["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) || (["Map","Set"].includes(genericBase(memoryValue(receiver))) && ["set","add","delete","clear"].includes(n.get(AttributeKind.Method)))) this.writableTarget(module,object,true);
       const optional: boolean = n.get(AttributeKind.Optional) == "true";
       const context: string = optional && genericBase(expected) == "Optional" ? genericArguments(expected)[0] : expected;
       const result: string = this.call(module,id,valueType,this.result.files[module].members[id],receiver,context);

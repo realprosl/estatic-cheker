@@ -605,7 +605,7 @@ export class EffectAnalyzer {
         for (const source of this.taskSources(m,this.taskOperand(m,id))) if (source >= 0) { const sourceModule: number = this.sourceModule(source); if (this.helper(sourceModule,source-this.offsets[sourceModule]) == "sleep") this.summaries[owner].external = true; }
       }
       if (this.helper(m,id) == "move") this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Args)),"move");
-      if (kind == NodeKind.MemberCallExpression && ["push","pop","sort","shift","unshift","reverse","fill","splice","set","add","delete","clear"].includes(this.attributeOf(m,id,AttributeKind.Method))) this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Object)),"write");
+      if (kind == NodeKind.MemberCallExpression && (["push","pop","sort","shift","unshift","reverse","fill","splice","set","add","delete","clear"].includes(this.attributeOf(m,id,AttributeKind.Method)) || (this.attributeOf(m,id,AttributeKind.Method) == "take" && genericBase(memoryValue(this.checked.files[m].types[this.childOf(m,id,EdgeRole.Object)])) == "Optional"))) this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Object)),"write");
       if (kind == NodeKind.ReturnStatement) { const value: number = this.childOf(m,id,EdgeRole.Value); if (value >= 0) for (const origin of this.points[this.vertex(m,value)].origins) if (!this.summaries[owner].returned.includes(origin)) this.summaries[owner].returned.push(origin); }
       if (kind == NodeKind.VariableDeclaration || kind == NodeKind.UsingDeclaration) {
         const sid: number = this.binding.files[m].declarations[id]; const init: number = this.childOf(m,id,EdgeRole.Initializer);
