@@ -608,6 +608,12 @@ for(const [name,source,pattern] of [
  ['faltaFijo','interface P { total: number; [k: string]: number } const p: P = { x: 1 };',/Falta el campo 'total'/],
  ['claveResto','interface P { total: number; [k: string]: number } const p: P = { total: 1 }; const v = p[1];',/E3001/],
 ] as const)test(`checker: index signature con campos fijos (#232) rechaza ${name}`,()=>error(source,pattern));
+for(const [name,source,pattern] of [
+ ['restoTipo','const f: [string, ...number[]] = ["a", 1, "b"];',/E3001/],
+ ['faltaFijo','const f: [string, boolean, ...number[]] = ["a"];',/faltan elementos fijos/],
+ ['indiceVariable','const f: [string, ...number[]] = ["a", 1]; let i = 1; const x = f[i];',/índice constante|número constante/],
+ ['restoEnMedio','type T = [...number[], string];',/terminar en un resto/],
+] as const)test(`checker: tuplas con resto (#233) rechaza ${name}`,()=>error(source,pattern));
 test('checker: rc (#243) comparte, muta y se guarda en campos',()=>check('class N { v: number = 0; } class G { hijo: N^; constructor(h: N^) { this.hijo = h; } } const a: N^ = new N(); const b: rc<N> = a; b.v = 2; const g = new G(a); const c: const N^ = g.hijo; print(c.v + a.v);'));
 test('checker: bytes (#241) acepta vistas y typed arrays propios',()=>check('function main(): void { let b = new ArrayBuffer(8); const v = new Uint8Array(ref(b), 0, 4); v[0] = 1; const d = new DataView(ref(b)); d.setInt32(4, -1, true); const n: number = d.getInt32(4, true) + v[0]; const f = new Float32Array([1, 2]); f.fill(0); print(n + f.length + d.byteLength); } main();'));
 for(const [name,source,pattern] of [

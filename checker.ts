@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
-import { sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -983,7 +983,9 @@ export class NativeChecker {
         // #233: [...A, ...B] con A y B tuplas: sus elementos, en orden.
         const spread: string = this.bound(this.annotation(module,id,element.slice(3,element.length))); if (spread.startsWith("!")) return spread;
         if (this.unboundParameter(spread)) { parts.push("..." + spread); continue; }
-        if (!semanticTuple(memoryValue(spread))) { this.report(module,id,"Una tupla solo puede expandir otra tupla (...[A, B]); el resto ...T[] todavía no está soportado"); return "!error"; }
+        // #233: la cola ...T[] (solo al final): [string, ...number[]].
+        if (memoryValue(spread).endsWith("[]") && p == splitTypes(text.slice(1,text.length-1),",")[splitTypes(text.slice(1,text.length-1),",").length-1]) { parts.push("..." + memoryValue(spread)); continue; }
+        if (!semanticTuple(memoryValue(spread))) { this.report(module,id,"Una tupla solo puede expandir otra tupla (...[A, B]) o terminar en un resto ...T[]"); return "!error"; }
         const inner: string = memoryValue(spread); for (const item of splitTypes(inner.slice(1,inner.length-1),",")) parts.push(item.trim());
       }
       return "[" + parts.join(",") + "]";
@@ -1602,6 +1604,7 @@ export class NativeChecker {
     if (valueType == "symbol" && name == "description") return "Optional<string>";
     if (valueType == "symbol" && name == "toString") return "()=>string";
     if (valueType == "bigint" && name == "toString") return "()=>string";
+    if (tupleRest(valueType) != "" && name == "length") return "number";
     // #244: w.deref() sube el weak a un rc<T> si el objeto sigue vivo.
     if (genericBase(valueType) == "weak") {
       if (name == "deref") return "()=>Optional<rc<" + genericArguments(valueType)[0] + ">>";
@@ -2772,6 +2775,17 @@ export class NativeChecker {
       const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target);
       if (kind == NodeKind.CompoundAssignmentExpression && !numericType(memoryValue(valueType)) && !(memoryValue(valueType) == "string" && n.get(AttributeKind.Operator) == "+=")) this.report(module,id,"Asignación compuesta inválida"); return valueType;
     }
+    if (kind == NodeKind.ArrayLiteralExpression && tupleRest(expected) != "") {
+      // #233: [a, b, x, y, ...] para [A, B, ...T[]]: los primeros son los fijos, el resto va a la cola.
+      const parts: string[] = splitTypes(expected.slice(1,expected.length-1),","); const fixedCount: number = parts.length - 1; const rest: string = tupleRest(expected); let count: number = 0;
+      for (const edge of n.edges) if (edge.role == EdgeRole.Elements) {
+        if (this.kindOf(module,edge.node) == NodeKind.SpreadElement) { this.report(module,edge.node,"Un spread en una tupla con resto todavía no está soportado"); this.expression(module,edge.node,""); continue; }
+        const context: string = count < fixedCount ? parts[count].trim() : rest;
+        this.requireType(module,edge.node,this.expression(module,edge.node,context),context); count = count + 1;
+      }
+      if (count < fixedCount) this.report(module,id,"Tamaño de tupla incorrecto: faltan elementos fijos");
+      return expected;
+    }
     if (kind == NodeKind.ArrayLiteralExpression) {
       const fixed: number = fixedArraySize(expected);
       const element: string = expected.endsWith("[]") ? semanticElement(expected) : fixed >= 0 ? fixedArrayElement(expected) : "";
@@ -2836,6 +2850,12 @@ export class NativeChecker {
           const value = nativeNumericLiteral(index.get(AttributeKind.Raw));
           if (value.valid && (value.value % 1 != 0 || value.value * sign < 0 || value.value * sign >= fixedArraySize(object))) this.report(module,indexId,"Índice de array fijo fuera de rango");
         } return fixedArrayElement(object);
+      }
+      if (tupleRest(object) != "") {
+        // #233: t[i] con i constante: el elemento fijo o uno de la cola.
+        const parts: string[] = splitTypes(object.slice(1,object.length-1),","); const index: AstNode = this.node(module,indexId);
+        if (index.kind == NodeKind.LiteralExpression && index.get(AttributeKind.LiteralType) == "number") { const at: number = nativeNumericLiteral(index.get(AttributeKind.Raw)).value; if (at >= 0 && at % 1 == 0) return at < parts.length - 1 ? parts[at].trim() : tupleRest(object); }
+        this.report(module,indexId,"Una tupla con resto se indexa con un número constante"); return "!error";
       }
       if (semanticTuple(object)) {
         const index: AstNode = this.node(module,indexId); const items: string[] = splitTypes(object.slice(1,object.length-1),",");

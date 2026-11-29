@@ -183,6 +183,13 @@ export function ungroupElement(element: string): string {
   return element;
 }
 export function semanticArray(element: string): string { return aggregateElement(element) + "[]"; }
+// #233: el elemento de la cola ...T[] de una tupla [A, B, ...T[]] ("" si no la tiene).
+export function tupleRest(text: string): string {
+  if (!semanticTuple(text)) return "";
+  const parts: string[] = splitTypes(text.slice(1, text.length - 1), ",");
+  const last: string = parts.length > 0 ? parts[parts.length - 1].trim() : "";
+  return last.startsWith("...") && last.endsWith("[]") ? semanticElement(last.slice(3, last.length)) : "";
+}
 export function semanticTuple(text: string): boolean {
   if (!text.startsWith("[")) return false;
   let depth: number = 0;
