@@ -631,6 +631,9 @@ for(const [name,source,pattern] of [
  ['delegaTipo','function* a(): Generator<string> { yield "x"; } function* g(): Generator<number> { yield* a(); }',/E3001/],
  ['delegaNoIterable','function* g(): Generator<number> { yield* 3; }',/necesita un Generator<T> o un array/],
  ['asyncRetorno','async function* g(): Generator<number> { yield 1; }',/AsyncGenerator<T>/],
+ ['nextSinN','function* g(): Generator<number> { yield 1; } const r = g().next(3);',/next\(v\) necesita/],
+ ['nextTipo','function* g(): Generator<number, void, string> { yield 1; } const r = g().next(3);',/E3001|Ninguna|incompatible/],
+ ['yieldValorSinN','function* g(): Generator<number> { const v: number = yield 1; }',/E3001/],
  ['asyncSinAwait','async function* g(): AsyncGenerator<number> { yield 1; } function f(): void { for (const x of g()) print(x); }',/for await/],
 ] as const)test(`checker: generadores (#240) rechaza ${name}`,()=>error(source,pattern));
 test('native exact64 arithmetic and mixed comparisons preserve types',()=>{
