@@ -575,6 +575,12 @@ for(const [name,source,pattern] of [
  ['setAdd','function f(s: ReadonlySet<number>): void { s.add(1); }',/E4300: destino readonly/],
  ['aMutable','const a: readonly number[] = [1]; const b: number[] = a;',/Tipos incompatibles/],
 ] as const)test(`checker: colecciones readonly (#238) rechaza ${name}`,()=>error(source,pattern));
+for(const [name,source,pattern] of [
+ ['tipo','function* g(): Generator<number> { yield "a"; }',/Tipos incompatibles|no pertenece|E3001/],
+ ['retorno','function* g(): number { yield 1; }',/tiene que devolver Generator<T>/],
+ ['prestado','function* g(xs: constRef<number[]>): Generator<number> { yield xs[0]; }',/E4204: un generador/],
+ ['valorReturn','function* g(): Generator<number, number, void> { yield 1; }',/solo admite R = void/],
+] as const)test(`checker: generadores (#240) rechaza ${name}`,()=>error(source,pattern));
 test('native exact64 arithmetic and mixed comparisons preserve types',()=>{
  const g=check('let a:i64=9007199254740993;let b:u64=2;const x=a+b;const y=1+a;const z=a<9007199254740994;');
  assert.deepEqual(types(g,'BinaryExpression'),['u64','i64','boolean']);

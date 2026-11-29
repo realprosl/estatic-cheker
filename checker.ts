@@ -31,6 +31,8 @@ export class NativeChecker {
   jsonText: string; jsonAt: number;
   // #227: argumentos ("@sid" → tipo) del alias condicional que se está instanciando.
   conditionFrom: string[]; conditionTo: string[];
+  // #240: tipo de lo que hace yield el function* que se está comprobando ("" fuera).
+  yieldTypes: string[];
   // Índices para no recorrer todos los símbolos/referencias en cada consulta:
   // miembros por ámbito ("módulo:nodo" → símbolos en orden de sid), referencias
   // por nodo (vértice = offset del módulo + nodo) y campos aún sin tipo.
@@ -39,7 +41,7 @@ export class NativeChecker {
   constructor(graph: ModuleGraph, binding: BindingResult) {
     this.graph = graph; this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = [];
-    this.mutationCache = new Map<string,number>(); this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = [];
+    this.mutationCache = new Map<string,number>(); this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
     this.offsets = []; this.referenceStart = []; this.referenceList = []; this.pendingFields = []; this.transferMemo = new Map<string,boolean>(); this.resourceIndex = new ResourceFields();
   }
@@ -986,6 +988,12 @@ export class NativeChecker {
     if (genericBase(text) == "keyof" && genericArguments(text).length == 1) return this.keyofType(module,id,this.annotation(module,id,genericArguments(text)[0]));
     if (["Exclude","Extract","NonNullable","ReturnType","Parameters","Awaited"].includes(genericBase(text))) return this.utilityType(module,id,genericBase(text),genericArguments(text));
     if (genericBase(text) == "$tpl") return this.templateType(module,id,genericArguments(text));
+    // #240: Iterable<T>, IterableIterator<T>, Iterator<T> y Generator<T, R, N> son el Generator<T> del runtime.
+    if (["Generator","Iterable","IterableIterator","Iterator"].includes(genericBase(text)) && genericArguments(text).length >= 1) {
+      const args: string[] = genericArguments(text);
+      if (args.length > 1 && this.annotation(module,id,args[1]) != "void") { this.report(module,id,"Generator<T, R, N> solo admite R = void (el valor de return de un generador no se usa)"); return "!error"; }
+      const element: string = this.annotation(module,id,args[0]); return element.startsWith("!") ? element : "Generator<" + element + ">";
+    }
     // #231: una función con `x is T` devuelve boolean; el estrechamiento lo hace narrowCondition.
     if ((genericBase(text) == "$pred" || genericBase(text) == "$assert") && genericArguments(text).length == 2) { const target: string = this.annotation(module,id,genericArguments(text)[1]); return target.startsWith("!") ? target : genericBase(text) == "$pred" ? "boolean" : "void"; }
     if (["Uppercase","Lowercase","Capitalize","Uncapitalize"].includes(genericBase(text))) return this.casedType(module,id,genericBase(text),genericArguments(text));
@@ -2585,6 +2593,11 @@ export class NativeChecker {
       if (["&","|","^","<<",">>"].includes(op) && (["f32","f64"].includes(left) || ["f32","f64"].includes(right))) this.report(module,id,"Los operadores bitwise requieren operandos enteros");
       return nativeBinaryPromotion(left,right,op);
     }
+    if (kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "yield") {
+      const yielded: string = this.yieldTypes.length > 0 ? this.yieldTypes[this.yieldTypes.length-1] : "";
+      if (yielded == "") { this.report(module,id,"yield solo puede ir en el cuerpo de un function*"); this.expression(module,bindingChild(n,EdgeRole.Operand),""); return "void"; }
+      const operand: number = bindingChild(n,EdgeRole.Operand); this.requireType(module,operand,this.expression(module,operand,yielded),yielded); return "void";
+    }
     if (kind == NodeKind.UnaryExpression) {
       if ((expected == "i64" || expected == "u64") && this.integerLiteral(module,id)) {
         this.expression(module,bindingChild(n,EdgeRole.Operand),""); this.literalRange(module,id,expected); return expected;
@@ -2902,7 +2915,16 @@ export class NativeChecker {
         if (this.asynchronous(module,id)) this.report(module,id,"Un operador no puede ser async");
         if (["==","!=","<","<=",">",">=","!"].includes(op) && functionReturn(valueType) != "boolean") this.report(module,id,"El operador \"" + op + "\" tiene que devolver boolean");
       }
-      const bodyReturns: string = this.asynchronous(module,id) && genericBase(functionReturn(valueType)) == "Promise" ? genericArguments(functionReturn(valueType))[0] : functionReturn(valueType);
+      let bodyReturns: string = this.asynchronous(module,id) && genericBase(functionReturn(valueType)) == "Promise" ? genericArguments(functionReturn(valueType))[0] : functionReturn(valueType);
+      // #240: un function* devuelve Generator<T>; su cuerpo hace yield de T y termina sin valor.
+      const generator: boolean = n.get(AttributeKind.Generator) == "true"; let yielded: string = "";
+      if (generator) {
+        if (genericBase(functionReturn(valueType)) != "Generator") this.report(module,id,"Un function* tiene que devolver Generator<T>, Iterable<T> o IterableIterator<T>");
+        else yielded = genericArguments(functionReturn(valueType))[0];
+        bodyReturns = "void";
+        for (const edge of n.edges) if (edge.role == EdgeRole.Params && borrowedType(this.parameterType(module,edge.node))) this.report(module,edge.node,"E4204: un generador no puede guardar un parámetro prestado: vive más que la llamada\nayuda: recibe el valor por copia");
+      }
+      this.yieldTypes.push(generator ? yielded : "");
       const body: number = bindingChild(n,EdgeRole.Body);
       if (body >= 0) {
         if (this.kindOf(module,body) == NodeKind.BlockStatement) {
@@ -2910,7 +2932,7 @@ export class NativeChecker {
           if (bodyReturns == "never" && !this.alwaysReturns(module,body)) this.report(module,id,"Una función que devuelve never no puede terminar\nayuda: acaba con un bucle infinito (while (true)) o llamando a otra función never, como process.exit");
 
         } else this.requireType(module,body,this.expression(module,body,bodyReturns),bodyReturns);
-      } this.switches = outerSwitches; this.narrowedSymbols = symbols; this.narrowedTypes = types; return;
+      } this.yieldTypes.pop(); this.switches = outerSwitches; this.narrowedSymbols = symbols; this.narrowedTypes = types; return;
     }
     if (kind == NodeKind.ReturnStatement) {
       if (returns == "") this.report(module,id,"return fuera de una función");
@@ -2941,6 +2963,7 @@ export class NativeChecker {
       else if (container == "string" && kind == NodeKind.ForOfStatement) element = "string";
       else if (genericBase(container) == "Map") element = "[" + genericArguments(container).join(",") + "]";
       else if (genericBase(container) == "Set" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
+      else if (genericBase(container) == "Generator" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
       else this.report(module,source,"El tipo no es iterable en " + nodeKindName(kind));
       if (kind == NodeKind.ForInStatement) { if (genericBase(container) == "Map") element = genericArguments(container)[0]; else element = "number"; }
       if (n.get(AttributeKind.Await) == "true") {
