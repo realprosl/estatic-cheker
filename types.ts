@@ -43,7 +43,25 @@ export function argumentType(text: string, spread: boolean): string {
   return spread ? array : semanticElement(array);
 }
 export function numericType(text: string): boolean { return ["number","i8","u8","i16","u16","i32","u32","i64","u64","f32","f64"].includes(text); }
-export function primitiveType(text: string): boolean { return numericType(text) || ["string","boolean","void","symbol","never"].includes(text); }
+// #241: los typed arrays y su tipo de elemento en el dialecto.
+export function typedArrayElement(text: string): string {
+  const names: string[] = ["Int8Array","Uint8Array","Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array"];
+  const elements: string[] = ["i8","u8","i16","u16","i32","u32","f32","f64"];
+  for (let at: number = 0; at < names.length; at = at + 1) if (names[at] == text) return elements[at];
+  return "";
+}
+// ArrayBuffer, DataView o un typed array.
+export function bytesType(text: string): boolean { return text == "ArrayBuffer" || text == "DataView" || typedArrayElement(text) != ""; }
+export function dataViewAccessor(method: string): string {
+  for (const name of ["Int8","Uint8","Int16","Uint16","Int32","Uint32","Float32","Float64"]) if (method == "get" + name || method == "set" + name) return name;
+  return "";
+}
+// Métodos que escriben en los bytes (requieren un receptor mutable).
+export function bytesMutates(receiver: string, method: string): boolean {
+  if (typedArrayElement(receiver) != "") return method == "fill" || method == "set";
+  return receiver == "DataView" && method.startsWith("set") && dataViewAccessor(method) != "";
+}
+export function primitiveType(text: string): boolean { return numericType(text) || ["string","boolean","void","symbol","never","bigint"].includes(text); }
 
 // Un literal usado como tipo se codifica como `$lit:<tipo>=<valor>`. El
 // prefijo no puede colisionar con un identificador porque el lexer solo

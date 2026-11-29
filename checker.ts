@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
-import { joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -1064,6 +1064,7 @@ export class NativeChecker {
     if (["ClassDeclaration","TypeAliasDeclaration","UnionDeclaration"].includes(s.kind) && this.genericParameters(sid).length > 0) { let empty: string[] = []; return this.instantiateType(module,id,sid,empty); }
     if (s.kind == "TypeAliasDeclaration") return this.symbolType(sid,module,id);
     if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) return this.nominal(sid);
+    if (s.kind == "builtin-type" && bytesType(s.name)) return s.name;
     if (s.kind == "builtin-type" && ["JsonValue","FileReader","TcpListener","TcpConnection","TlsContext","TlsConnection","CancellationSource","CancellationToken","Request","Response","Server","HttpClientResponse","Timer","FsWatcher","FsEvent","Console","ProcessReadable","ProcessWritable","ChildProcess"].includes(s.name)) return s.name;
     return this.unsupported(module,id,"tipo " + text);
   }
@@ -1323,7 +1324,7 @@ export class NativeChecker {
     if (["all","race","promiseAll","promiseRace"].includes(name)) return "!tasks:" + name;
     if (name == "spawn") return "(Promise<void>)=>void";
     if (name == "move" || name == "ref" || name == "constRef") return "!" + name;
-    if (["Math","JSON","Date","String","Array","Object","Promise","Symbol"].includes(name)) return "!" + name;
+    if (["Math","JSON","Date","String","Array","Object","Promise","Symbol","BigInt"].includes(name)) return "!" + name;
     if (name == "console") return "Console";
     if (nativeBuiltinSignatures(name).length > 0) return "!builtin:"+name;
 
@@ -1431,6 +1432,10 @@ export class NativeChecker {
     const sid: number = this.nominalSymbol(argument); if (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration" || this.binding.symbols[sid].module < 0) return "";
     return this.graph.modules[this.binding.symbols[sid].module].file.endsWith("runtime/lib/regexp.ts") ? argument : "";
   }
+  firstArgumentKind(module: number, id: number): NodeKind {
+    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) return this.kindOf(module,edge.node);
+    return NodeKind.Program;
+  }
   callArity(module: number, id: number): number {
     let count: number = 0; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) count = count + 1;
     return count;
@@ -1465,6 +1470,27 @@ export class NativeChecker {
     for (const i of this.scopeMembers(s.module,s.node)) if (this.binding.symbols[i].name == name) return i;
     return -1;
   }
+  // #241: new ArrayBuffer(n); new Uint8Array(n | number[]); new Uint8Array(ref(buf), offset?, length?)
+  // y new DataView(ref(buf), offset?, length?). Una vista es un préstamo del buffer: ref<X> o constRef<X>.
+  bytesConstruct(module: number, id: number, valueType: string): string {
+    const n: AstNode = this.node(module,id); let args: number[] = []; for (const edge of n.edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
+    let actual: string[] = []; for (const arg of args) actual.push(this.expression(module,arg,""));
+    if (args.length == 0) { this.report(module,id,"new " + valueType + " necesita un argumento"); return "!error"; }
+    for (const value of actual) if (value == "!error") return "!error";
+    const first: string = actual[0];
+    if (borrowedType(first) && memoryValue(first) == "ArrayBuffer" && valueType != "ArrayBuffer") {
+      if (args.length > 3) { this.report(module,id,"Una vista acepta como mucho (buffer, offset, length)"); return "!error"; }
+      let params: string[] = [first]; for (let at: number = 1; at < args.length; at = at + 1) { this.requireType(module,args[at],actual[at],"number"); params.push("number"); }
+      return this.bytesSignature(module,id,params,memoryMode(first) + "<" + valueType + ">");
+    }
+    if (memoryValue(first) == "ArrayBuffer" && valueType != "ArrayBuffer") { this.report(module,args[0],"Una vista toma prestado el buffer de forma explícita\nayuda: new " + valueType + "(ref(buffer)) o new " + valueType + "(constRef(buffer))"); return "!error"; }
+    if (valueType == "DataView") { this.report(module,args[0],"DataView solo es una vista: new DataView(ref(buffer))"); return "!error"; }
+    if (args.length > 1) { this.report(module,id,"new " + valueType + "(n) acepta un solo argumento"); return "!error"; }
+    if (valueType != "ArrayBuffer" && memoryValue(first) == "number[]") return this.bytesSignature(module,id,["number[]"],valueType);
+    this.requireType(module,args[0],memoryValue(first),"number");
+    return this.bytesSignature(module,id,["number"],valueType);
+  }
+  bytesSignature(module: number, id: number, params: string[], result: string): string { this.result.files[module].signatures[id] = "(" + params.join(",") + ")=>" + result; return result; }
   member(module: number, id: number, input: string, name: string, query: boolean = false): string {
     const boundType: string = this.parameterBound(memoryValue(input));
     const valueType: string = boundType == "" ? memoryValue(input) : boundType;
@@ -1562,6 +1588,29 @@ export class NativeChecker {
     if (valueType == "!Symbol" && name == "keyFor") return "(symbol)=>Optional<string>";
     if (valueType == "symbol" && name == "description") return "Optional<string>";
     if (valueType == "symbol" && name == "toString") return "()=>string";
+    if (valueType == "bigint" && name == "toString") return "()=>string";
+    // #241: ArrayBuffer, typed arrays y DataView. Los argumentos opcionales siguen el número de la llamada.
+    if (bytesType(valueType)) {
+      const count: number = this.callArity(module,id);
+      const element: string = typedArrayElement(valueType);
+      if (name == "byteLength") return "number";
+      if (element != "" && name == "length") return "number";
+      if (name == "slice" && valueType != "DataView") return count == 0 ? "()=>" + valueType : count == 1 ? "(number)=>" + valueType : "(number,number)=>" + valueType;
+      if (element != "") {
+        if (name == "fill") return count <= 1 ? "(number)=>void" : count == 2 ? "(number,number)=>void" : "(number,number,number)=>void";
+        if (name == "set") { const source: string = this.firstArgumentKind(module,id) == NodeKind.ArrayLiteralExpression ? "number[]" : "constRef<" + valueType + ">"; return count <= 1 ? "(" + source + ")=>void" : "(" + source + ",number)=>void"; }
+        if (name == "indexOf") return "(number)=>number";
+        if (name == "includes") return "(number)=>boolean";
+        if (name == "join") return count == 0 ? "()=>string" : "(string)=>string";
+        if (name == "toString") return "()=>string";
+      }
+      if (valueType == "DataView" && dataViewAccessor(name) != "") {
+        if (name.startsWith("get")) return count <= 1 ? "(number)=>number" : "(number,boolean)=>number";
+        return count <= 2 ? "(number,number)=>void" : "(number,number,boolean)=>void";
+      }
+      if (!query) this.report(module,id,"'" + name + "' no existe en " + valueType + (name == "subarray" ? "\nayuda: una vista se crea con new " + valueType + "(ref(buffer), offset, length)" : ""));
+      return "!error";
+    }
     if (valueType == "!Array" && ["isArray","from","of"].includes(name)) return "!arrayStatic." + name;
     if (valueType == "!Object" && ["keys","values","entries"].includes(name)) return "!objectStatic." + name;
     if (valueType == "!Promise" && ["all","race","any","allSettled","resolve"].includes(name)) return "!promiseStatic." + name;
@@ -2200,6 +2249,13 @@ export class NativeChecker {
       this.result.files[module].signatures[id] = "(" + actual.join(",") + ")=>void"; return "void";
     }
     if (callable == "!error") return callable;
+    if (callable == "!BigInt") {
+      // #237: BigInt(x) desde un number entero, un string o otro bigint.
+      if (args.length != 1) { this.report(module,id,"BigInt recibe un argumento"); return "!error"; }
+      const input: string = memoryValue(actual[0]);
+      if (input != "string" && input != "bigint" && !numericType(input)) { this.report(module,args[0],"BigInt(x) acepta number, string o bigint, no '" + this.displayType(input) + "'"); return "!error"; }
+      this.result.files[module].signatures[id] = "(" + (numericType(input) ? "number" : input) + ")=>bigint"; return "bigint";
+    }
     if (callable == "!Symbol") {
       // Symbol() / Symbol(descripción): un valor único en cada llamada (#221).
       if (args.length > 1) { this.report(module,id,"Symbol acepta como mucho una descripción"); return "!error"; }
@@ -2472,7 +2528,7 @@ export class NativeChecker {
         if (borrowedType(receiver) || ![NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression,NodeKind.ArrayLiteralExpression,NodeKind.TernaryExpression].includes(receiverNode.kind)) this.report(module,id,"E4101: una operación que copia owners requiere consumir el array con move");
       }
       const memberId: number = this.result.files[module].members[id];
-      if ((memberId >= 0 && this.methodMutates(memberId)) || (memoryValue(receiver).endsWith("[]") && ["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) || (["Map","Set"].includes(genericBase(memoryValue(receiver))) && ["set","add","delete","clear"].includes(n.get(AttributeKind.Method)))) this.writableTarget(module,object,true);
+      if ((memberId >= 0 && this.methodMutates(memberId)) || bytesMutates(memoryValue(receiver),n.get(AttributeKind.Method)) || (memoryValue(receiver).endsWith("[]") && ["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) || (["Map","Set"].includes(genericBase(memoryValue(receiver))) && ["set","add","delete","clear"].includes(n.get(AttributeKind.Method)))) this.writableTarget(module,object,true);
       const optional: boolean = n.get(AttributeKind.Optional) == "true";
       const context: string = optional && genericBase(expected) == "Optional" ? genericArguments(expected)[0] : expected;
       const result: string = this.call(module,id,valueType,this.result.files[module].members[id],receiver,context);
@@ -2507,6 +2563,7 @@ export class NativeChecker {
         }
       } else if (rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "builtin-type" && ["Map","Set"].includes(raw) && genericBase(expected) == raw) valueType = expected;
       else valueType = this.annotation(module,id,raw);
+      if (bytesType(valueType)) return this.bytesConstruct(module,id,valueType);
       if (["Map","Set"].includes(genericBase(valueType))) {
         const collectionArgs: string[] = genericArguments(valueType);
         // new Map(entradas) y new Set(valores), como en JavaScript.
@@ -2578,6 +2635,13 @@ export class NativeChecker {
         if (genericBase(other) != "Optional" && other != "!error") this.report(module,id,"Solo un T | undefined se puede comparar con undefined: '" + this.displayType(other) + "' siempre tiene valor");
         return "boolean";
       }
+      // #237: bigint solo opera con bigint (como en TypeScript); se concatena a un string.
+      if ((left == "bigint" || right == "bigint") && left != "!error" && right != "!error") {
+        if (left != right) { this.report(module,id,"No se mezclan bigint y " + this.displayType(left == "bigint" ? right : left) + "\nayuda: convierte con BigInt(x) o con Number(b.toString())"); return "!error"; }
+        if (["==","!=","===","!==","<",">","<=",">="].includes(op)) return "boolean";
+        if (["+","-","*","/","%","**"].includes(op)) return "bigint";
+        this.report(module,id,"El operador '" + op + "' todavía no está soportado sobre bigint"); return "!error";
+      }
       if (["==","!=","===","!==","<",">","<=",">="].includes(op)) {
         if ((left == "symbol" || right == "symbol") && ["<",">","<=",">="].includes(op)) { this.report(module,id,"Los symbols solo se comparan con == y !="); return "boolean"; }
         if (numericType(left) && numericType(right)) {
@@ -2604,6 +2668,8 @@ export class NativeChecker {
       }
       const operand: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Operand),"")); const op: string = n.get(AttributeKind.Operator);
       if ((op == "-" || op == "!") && this.operatorMethod(operand,op)) return this.operatorCall(module,id,op,bindingChild(n,EdgeRole.Operand),[],expected);
+      if (operand == "bigint" && op == "-") return "bigint";
+      if (operand == "bigint" && op == "+") { this.report(module,id,"+x no se aplica a un bigint (en JavaScript lanza TypeError)"); return "!error"; }
       if (op == "typeof") return "string";
       if (op == "!") {
         if (!this.compatible(operand,"boolean")) this.report(module,id,"El operador '!' requiere un operando boolean, pero recibió '" + this.displayType(operand) + "'. Compara el valor explícitamente (por ejemplo, texto.length == 0).");
@@ -2695,6 +2761,7 @@ export class NativeChecker {
       if (genericBase(object) == "Map") { const parts: string[] = genericArguments(object); this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">"; }
       this.requireType(module,indexId,this.expression(module,indexId,""),"number");
       if (object == "string") return "string";
+      if (typedArrayElement(object) != "") return typedArrayElement(object);
       if (object.endsWith("[]")) return semanticElement(object);
       if (fixedArraySize(object) >= 0) {
         let index: AstNode = this.node(module,indexId); let sign: number = 1;
@@ -2962,6 +3029,7 @@ export class NativeChecker {
       else if (fixedArraySize(container) >= 0) element = fixedArrayElement(container);
       else if (container == "string" && kind == NodeKind.ForOfStatement) element = "string";
       else if (genericBase(container) == "Map") element = "[" + genericArguments(container).join(",") + "]";
+      else if (typedArrayElement(container) != "" && kind == NodeKind.ForOfStatement) element = typedArrayElement(container);
       else if (genericBase(container) == "Set" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
       else if (genericBase(container) == "Generator" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
       else this.report(module,source,"El tipo no es iterable en " + nodeKindName(kind));

@@ -569,6 +569,22 @@ for(const [name,source,pattern] of [
  ['valor','const x: never = 1;',/E3001|incompatible|no encaja|Tipo/],
 ] as const)test(`checker: never (#236) rechaza ${name}`,()=>error(source,pattern));
 for(const [name,source,pattern] of [
+ ['mezcla','const x = 1n + 2;',/No se mezclan bigint y number/],
+ ['bitwise','const x = 1n & 2n;',/no está soportado sobre bigint/],
+ ['masUnario','const x = +1n;',/no se aplica a un bigint/],
+ ['argumento','const x = BigInt(true);',/acepta number, string o bigint/],
+] as const)test(`checker: bigint (#237) rechaza ${name}`,()=>error(source,pattern));
+for(const [name,source,pattern] of [
+ ['vistaImplicita','let b = new ArrayBuffer(4); const v = new Uint8Array(b);',/toma prestado el buffer de forma explícita/],
+ ['dataViewPropio','const d = new DataView(4);',/DataView solo es una vista/],
+ ['vistaRetornada','function f(b: ref<ArrayBuffer>): ref<Uint8Array> { return new Uint8Array(ref(b)); }',/E4203|préstamo/],
+ ['vistaConst','function f(): void { let b = new ArrayBuffer(4); const v = new Uint8Array(constRef(b)); v[0] = 1; }',/readonly|inmutable|E4300|constRef/],
+ ['dataViewValor','function f(d: DataView): void {}',/solo existe como préstamo/],
+ ['subarray','const a = new Uint8Array(4); const s = a.subarray(1);',/no existe en Uint8Array/],
+ ['reasigna','function f(): void { let b = new ArrayBuffer(4); const v = new Uint8Array(ref(b)); b = new ArrayBuffer(2); v[0] = 1; }',/E4207/],
+] as const)test(`checker: bytes (#241) rechaza ${name}`,()=>error(source,pattern));
+test('checker: bytes (#241) acepta vistas y typed arrays propios',()=>check('function main(): void { let b = new ArrayBuffer(8); const v = new Uint8Array(ref(b), 0, 4); v[0] = 1; const d = new DataView(ref(b)); d.setInt32(4, -1, true); const n: number = d.getInt32(4, true) + v[0]; const f = new Float32Array([1, 2]); f.fill(0); print(n + f.length + d.byteLength); } main();'));
+for(const [name,source,pattern] of [
  ['push','function f(xs: readonly number[]): void { xs.push(1); }',/E4300: destino readonly/],
  ['indice','function f(xs: ReadonlyArray<number>): void { xs[0] = 1; }',/E4300: destino readonly/],
  ['mapSet','function f(m: ReadonlyMap<string, number>): void { m.set("a", 1); }',/E4300: destino readonly/],

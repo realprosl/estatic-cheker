@@ -9,4 +9,4 @@ export { CheckResult, readonlyMethodReceiver } from "./model";
 export { rewriteOperatorCall } from "./operators";
 export { nativeBinaryPromotion, nativeInteger64, nativeNumericLiteral, nativeUnaryPromotion } from "./numeric";
 export { resourceSubstitution, resourceType, resourceFields, ResourceFields } from "./ownership";
-export { canonicalSymbol, fixedArrayElement, fixedArraySize, functionClose, functionParams, functionReturn, genericArguments, genericBase, joinTypes, literalKind, literalType, literalValue, numericType, primitiveType, replaceType, semanticElement, semanticTuple, splitTypes } from "./types";
+export { typedArrayElement, bytesType, dataViewAccessor, canonicalSymbol, fixedArrayElement, fixedArraySize, functionClose, functionParams, functionReturn, genericArguments, genericBase, joinTypes, literalKind, literalType, literalValue, numericType, primitiveType, replaceType, semanticElement, semanticTuple, splitTypes } from "./types";

@@ -10,7 +10,7 @@ import { nativeNumericLiteral } from "./numeric";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { CheckResult, NativeCapture, BorrowLease, argumentParameter, readonlyMethodReceiver } from "./model";
-import { memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
+import { bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
 
 // "#12" o "#12<...>" → 12; cualquier otro tipo → -1.
 export class FlowFinding {
@@ -185,6 +185,8 @@ export class SafetyAnalyzer {
       else if (n.kind == NodeKind.SpreadElement) at = bindingChild(n,EdgeRole.Expression);
       else if (n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) at = bindingChild(n,EdgeRole.Object);
       else if (this.helper(module,at) == "ref" || this.helper(module,at) == "constRef" || this.helper(module,at) == "move") at = bindingChild(n,EdgeRole.Args);
+      // #241: new Uint8Array(ref(buf)) es un préstamo de buf.
+      else if (n.kind == NodeKind.NewExpression && borrowedType(this.result.files[module].types[at]) && bytesType(memoryValue(this.result.files[module].types[at]))) at = bindingChild(n,EdgeRole.Args);
       else return -1;
     } return -1;
   }
@@ -322,8 +324,11 @@ export class SafetyAnalyzer {
     const mode: string = memoryMode(text);
     if (mode != "") {
       if (borrowedType(text) && position != "parameter" && position != "local") this.report(module,id,"E4203: un préstamo no puede almacenarse ni retornarse en " + position);
+      if (borrowedType(text) && memoryInner(text) == "DataView") return;
       this.memoryType(module,id,memoryInner(text),"argument"); return;
     }
+    // #241: un DataView no posee bytes; solo existe como préstamo de un ArrayBuffer.
+    if (text == "DataView") { this.report(module,id,"Un DataView solo existe como préstamo: ref<DataView> o constRef<DataView>\nayuda: new DataView(ref(buffer))"); return; }
     if (functionClose(text) >= 0) {
       for (const p of functionParams(text)) this.memoryType(module,id,p,"parameter");
       this.memoryType(module,id,functionReturn(text),"retorno"); return;
@@ -405,6 +410,9 @@ export class SafetyAnalyzer {
     }
     for (let a: number = 0; a < this.leases.length; a = a + 1) for (let b: number = 0; b < a; b = b + 1) {
       const left: BorrowLease = this.leases[a]; const right: BorrowLease = this.leases[b];
+      // #241: varias vistas sobre el mismo ArrayBuffer conviven: ninguna puede cambiar su tamaño.
+      // Una lectura (constRef) junto a una vista tampoco: ref<ArrayBuffer> sí choca (podría reasignar los bytes).
+      if ((this.bytesView(left.symbol) || left.mode == "constRef") && (this.bytesView(right.symbol) || right.mode == "constRef") && (this.bytesView(left.symbol) || this.bytesView(right.symbol))) continue;
       if (left.module == right.module && left.owner == right.owner && left.root == right.root && (left.begin) < right.end && (right.begin) < left.end && (left.mode == "ref" || right.mode == "ref")) {
         // A reborrow through an existing handle is intentionally unsupported.
         this.report(left.module,this.binding.symbols[left.symbol].node,"E4206: préstamos mutables/compartidos con duraciones solapadas");
@@ -722,12 +730,22 @@ export class SafetyAnalyzer {
     const sid: number = this.result.files[module].members[id];
     return sid >= 0 && this.constructorFields(module,id).includes(sid) ? sid : -1;
   }
+  // #241: una variable que es una vista (typed array o DataView) sobre un ArrayBuffer.
+  bytesView(sid: number): boolean { if (sid < 0 || sid >= this.result.symbolTypes.length) return false; const text: string = this.resolved(this.result.symbolTypes[sid]); return borrowedType(text) && bytesType(memoryValue(text)) && memoryValue(text) != "ArrayBuffer"; }
+  // El buffer b en new Uint8Array(ref(b)): crea otra vista.
+  viewSource(module: number, id: number): boolean {
+    let view: number = this.binding.files[module].parents[id];
+    if (view >= 0 && this.node(module,view).kind != NodeKind.NewExpression) view = this.binding.files[module].parents[view];
+    if (view < 0 || this.node(module,view).kind != NodeKind.NewExpression) return false;
+    const text: string = this.result.files[module].types[view]; return borrowedType(text) && bytesType(memoryValue(text));
+  }
   access(module: number, id: number, sid: number, mode: string): void {
     if (sid < 0) return; const handle: number = this.directRoot(module,id); if (handle >= 0 && (this.borrowSources[handle] >= 0 || this.borrowedSymbol(handle) || this.binding.symbols[handle].kind == "receiver")) return; const position: number = nodeBegin(this.node(module,id));
     const currentOwner: number = this.owner(this.binding.files[module].nodeScopes[id]);
     for (const c of this.result.captures) if (this.vertex(c.module,c.closure) == currentOwner && c.symbol == sid && c.mode == "value") return;
     for (const lease of this.leases) {
       if (lease.root != sid || lease.end <= lease.begin || (lease.mode != "ref" && mode == "read")) continue;
+      if (this.bytesView(lease.symbol) && this.viewSource(module,id)) continue;
       let live: boolean = lease.module == module && lease.owner == currentOwner && (lease.begin) <= position && position <= lease.end;
       for (const site of this.sites) {
         const offset: number = nodeBegin(this.node(site.module,site.node));
