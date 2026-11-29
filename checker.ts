@@ -2697,6 +2697,15 @@ export class NativeChecker {
       if (["&","|","^","<<",">>"].includes(op) && (["f32","f64"].includes(left) || ["f32","f64"].includes(right))) this.report(module,id,"Los operadores bitwise requieren operandos enteros");
       return nativeBinaryPromotion(left,right,op);
     }
+    if (kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "yield*") {
+      const yielded: string = this.yieldTypes.length > 0 ? this.yieldTypes[this.yieldTypes.length-1] : "";
+      const operand: number = bindingChild(n,EdgeRole.Operand); const source: string = memoryValue(this.expression(module,operand,""));
+      if (yielded == "") { this.report(module,id,"yield* solo puede ir en el cuerpo de un function*"); return "void"; }
+      let element: string = "";
+      if (genericBase(source) == "Generator") element = genericArguments(source)[0]; else if (source.endsWith("[]")) element = semanticElement(source);
+      if (element == "") { if (source != "!error") this.report(module,operand,"yield* necesita un Generator<T> o un array, no '" + this.displayType(source) + "'"); return "void"; }
+      this.requireType(module,operand,element,yielded); return "void";
+    }
     if (kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "yield") {
       const yielded: string = this.yieldTypes.length > 0 ? this.yieldTypes[this.yieldTypes.length-1] : "";
       if (yielded == "") { this.report(module,id,"yield solo puede ir en el cuerpo de un function*"); this.expression(module,bindingChild(n,EdgeRole.Operand),""); return "void"; }
