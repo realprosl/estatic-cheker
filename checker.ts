@@ -1049,11 +1049,11 @@ export class NativeChecker {
         let inputs: string[] = []; for (const raw of splitTypes(text.slice(generic+1,text.length-1),",")) inputs.push(this.annotation(module,id,raw));
         return this.instantiateType(module,id,sid,inputs);
       }
-      if (sid >= 0 && this.binding.symbols[sid].kind == "builtin-type" && ["Optional","Result","Promise","Map","Set","weak"].includes(this.binding.symbols[sid].name)) {
+      if (sid >= 0 && this.binding.symbols[sid].kind == "builtin-type" && ["Optional","Result","Promise","Map","Set","weak","WeakMap","WeakSet"].includes(this.binding.symbols[sid].name)) {
         const name: string = this.binding.symbols[sid].name; let inputs: string[] = [];
         for (const raw of splitTypes(text.slice(generic+1,text.length-1),",")) inputs.push(this.annotation(module,id,raw));
         if (name == "Result" && inputs.length == 1) inputs.push("string");
-        const count: number = name == "Map" || name == "Result" ? 2 : 1;
+        const count: number = name == "Map" || name == "Result" || name == "WeakMap" ? 2 : 1;
         if (inputs.length != count) { this.report(module,id,"Aridad de tipo incorrecta para " + name); return "!error"; }
         return name + "<" + inputs.join(",") + ">";
       }
@@ -1492,6 +1492,15 @@ export class NativeChecker {
     this.requireType(module,args[0],memoryValue(first),"number");
     return this.bytesSignature(module,id,["number"],valueType);
   }
+  // #239: new WeakRef(x) con x un rc<T> da un weak<T>.
+  weakRefConstruct(module: number, id: number): string {
+    let args: number[] = []; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
+    if (args.length != 1) { this.report(module,id,"new WeakRef necesita un argumento"); return "!error"; }
+    const actual: string = this.expression(module,args[0],""); if (actual == "!error") return actual;
+    if (memoryMode(actual) != "rc") { this.report(module,args[0],"WeakRef solo apunta a un rc<T>: el objeto tiene que ser compartido\nayuda: crea el objeto como rc<T> (T^)"); return "!error"; }
+    const result: string = "weak<" + memoryInner(actual) + ">";
+    this.result.files[module].conversions[args[0]] = result; this.result.files[module].signatures[id] = "(" + actual + ")=>" + result; return result;
+  }
   bytesSignature(module: number, id: number, params: string[], result: string): string { this.result.files[module].signatures[id] = "(" + params.join(",") + ")=>" + result; return result; }
   member(module: number, id: number, input: string, name: string, query: boolean = false): string {
     const boundType: string = this.parameterBound(memoryValue(input));
@@ -1667,6 +1676,16 @@ export class NativeChecker {
       }
     }
     const container: string = genericBase(valueType); const parts: string[] = genericArguments(valueType);
+    // #239: WeakMap<K, V> y WeakSet<K>: claves rc<K>, sin recorrido ni size.
+    if (container == "WeakMap" || container == "WeakSet") {
+      const key: string = "rc<" + parts[0] + ">";
+      if (name == "has" || name == "delete") return "(" + key + ")=>boolean";
+      if (container == "WeakMap" && name == "get") return "(" + key + ")=>Optional<" + parts[1] + ">";
+      if (container == "WeakMap" && name == "set") return "(" + key + "," + parts[1] + ")=>void";
+      if (container == "WeakSet" && name == "add") return "(" + key + ")=>void";
+      if (!query) this.report(module,id,"'" + name + "' no existe en " + container + (["size","keys","values","entries","forEach","clear"].includes(name) ? ": una colección débil no se puede recorrer" : ""));
+      return "!error";
+    }
     if (container == "Map" || container == "Set") {
       if (name == "size") return this.kindOf(module,id) == NodeKind.MemberCallExpression ? "()=>number" : "number";
       if (name == "forEach") return "!array.forEach";
@@ -2571,9 +2590,16 @@ export class NativeChecker {
           }
           valueType = this.instantiateType(module,id,rawSymbol,values);
         }
-      } else if (rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "builtin-type" && ["Map","Set"].includes(raw) && genericBase(expected) == raw) valueType = expected;
+      } else if (rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "builtin-type" && ["Map","Set","WeakMap","WeakSet"].includes(raw) && genericBase(expected) == raw) valueType = expected;
+      else if (raw == "WeakRef" || raw.startsWith("WeakRef<")) return this.weakRefConstruct(module,id);
       else valueType = this.annotation(module,id,raw);
       if (bytesType(valueType)) return this.bytesConstruct(module,id,valueType);
+      if (["WeakMap","WeakSet"].includes(genericBase(valueType))) {
+        for (const edge of n.edges) if (edge.role == EdgeRole.Args) { this.report(module,edge.node,"new " + genericBase(valueType) + "() no acepta entradas iniciales"); return "!error"; }
+        const keySymbol: number = this.nominalSymbol(genericArguments(valueType)[0]);
+        if (keySymbol < 0 || this.binding.symbols[keySymbol].kind != "ClassDeclaration") { this.report(module,id,"La clave de " + genericBase(valueType) + " tiene que ser una clase (se guarda como rc<K>)"); return "!error"; }
+        this.result.files[module].signatures[id] = "()=>" + valueType; return valueType;
+      }
       if (["Map","Set"].includes(genericBase(valueType))) {
         const collectionArgs: string[] = genericArguments(valueType);
         // new Map(entradas) y new Set(valores), como en JavaScript.
