@@ -589,6 +589,11 @@ for(const [name,source,pattern] of [
  ['valorARc','class N { v: number = 0; } const n = new N(); const a: N^ = n;',/E3001/],
  ['constRcARc','class N { v: number = 0; } const a: const N^ = new N(); const b: N^ = a;',/E3001/],
 ] as const)test(`checker: rc (#243) rechaza ${name}`,()=>error(source,pattern));
+for(const [name,source,pattern] of [
+ ['miembro','class N { v: number = 0; } const a: N^ = new N(); const w: N~ = a; print(w.v);',/no existe en weak/],
+ ['desdeValor','class N { v: number = 0; } const n = new N(); const w: N~ = n;',/E3001/],
+ ['desdeConstRc','class N { v: number = 0; } const a: const N^ = new N(); const w: N~ = a;',/E3001/],
+] as const)test(`checker: weak (#244) rechaza ${name}`,()=>error(source,pattern));
 test('checker: rc (#243) comparte, muta y se guarda en campos',()=>check('class N { v: number = 0; } class G { hijo: N^; constructor(h: N^) { this.hijo = h; } } const a: N^ = new N(); const b: rc<N> = a; b.v = 2; const g = new G(a); const c: const N^ = g.hijo; print(c.v + a.v);'));
 test('checker: bytes (#241) acepta vistas y typed arrays propios',()=>check('function main(): void { let b = new ArrayBuffer(8); const v = new Uint8Array(ref(b), 0, 4); v[0] = 1; const d = new DataView(ref(b)); d.setInt32(4, -1, true); const n: number = d.getInt32(4, true) + v[0]; const f = new Float32Array([1, 2]); f.fill(0); print(n + f.length + d.byteLength); } main();'));
 for(const [name,source,pattern] of [

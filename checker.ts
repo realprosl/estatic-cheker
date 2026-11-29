@@ -266,6 +266,8 @@ export class NativeChecker {
     }
     // T | undefined (Optional<T>) admite undefined y cualquier T, como en TypeScript.
     if (genericBase(expected) == "Optional" && actual == "undefined") return true;
+    // #244: un weak<T> se crea desde un rc<T> (no mantiene vivo el objeto).
+    if (genericBase(expected) == "weak" && memoryMode(actual) == "rc") return memoryInner(actual) == genericArguments(expected)[0];
     if (genericBase(expected) == "Optional" && genericBase(actual) != "Optional" && this.compatible(actual,genericArguments(expected)[0])) return true;
     if (typeCompatible(actual,expected)) return true;
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
@@ -1047,7 +1049,7 @@ export class NativeChecker {
         let inputs: string[] = []; for (const raw of splitTypes(text.slice(generic+1,text.length-1),",")) inputs.push(this.annotation(module,id,raw));
         return this.instantiateType(module,id,sid,inputs);
       }
-      if (sid >= 0 && this.binding.symbols[sid].kind == "builtin-type" && ["Optional","Result","Promise","Map","Set"].includes(this.binding.symbols[sid].name)) {
+      if (sid >= 0 && this.binding.symbols[sid].kind == "builtin-type" && ["Optional","Result","Promise","Map","Set","weak"].includes(this.binding.symbols[sid].name)) {
         const name: string = this.binding.symbols[sid].name; let inputs: string[] = [];
         for (const raw of splitTypes(text.slice(generic+1,text.length-1),",")) inputs.push(this.annotation(module,id,raw));
         if (name == "Result" && inputs.length == 1) inputs.push("string");
@@ -1589,6 +1591,12 @@ export class NativeChecker {
     if (valueType == "symbol" && name == "description") return "Optional<string>";
     if (valueType == "symbol" && name == "toString") return "()=>string";
     if (valueType == "bigint" && name == "toString") return "()=>string";
+    // #244: w.deref() sube el weak a un rc<T> si el objeto sigue vivo.
+    if (genericBase(valueType) == "weak") {
+      if (name == "deref") return "()=>Optional<rc<" + genericArguments(valueType)[0] + ">>";
+      if (!query) this.report(module,id,"'" + name + "' no existe en weak<T>: un weak no da acceso directo al objeto\nayuda: w.deref() devuelve un rc<T> | undefined");
+      return "!error";
+    }
     // #241: ArrayBuffer, typed arrays y DataView. Los argumentos opcionales siguen el número de la llamada.
     if (bytesType(valueType)) {
       const count: number = this.callArity(module,id);
