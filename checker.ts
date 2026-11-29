@@ -2750,6 +2750,16 @@ export class NativeChecker {
         if (kind == NodeKind.CompoundAssignmentExpression) { this.report(module,id,"r[k] es V | undefined en un Record: usa r[k] = (r[k] ?? 0) + 1"); return "!error"; }
         assigned = genericArguments(memoryValue(this.result.files[module].types[this.childOf(module,target,EdgeRole.Object)]))[1];
       }
+      // #232: o[k] = v en el diccionario #resto de una interfaz también guarda un V.
+      if (this.kindOf(module,target) == NodeKind.IndexExpression && genericBase(valueType) == "Optional") {
+        const holder: string = memoryValue(this.result.files[module].types[this.childOf(module,target,EdgeRole.Object)]);
+        const index: AstNode = this.node(module,this.childOf(module,target,EdgeRole.Index));
+        const fixed: boolean = index.kind == NodeKind.LiteralExpression && index.get(AttributeKind.LiteralType) == "string" && this.memberSymbol(holder,index.get(AttributeKind.Value)) >= 0;
+        if (this.nominalSymbol(holder) >= 0 && this.memberSymbol(holder,"#resto") >= 0 && !fixed) {
+          if (kind == NodeKind.CompoundAssignmentExpression) { this.report(module,id,"o[k] es V | undefined en el diccionario: usa o[k] = (o[k] ?? 0) + 1"); return "!error"; }
+          assigned = genericArguments(valueType)[0];
+        }
+      }
       const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target);
       if (kind == NodeKind.CompoundAssignmentExpression && !numericType(memoryValue(valueType)) && !(memoryValue(valueType) == "string" && n.get(AttributeKind.Operator) == "+=")) this.report(module,id,"Asignación compuesta inválida"); return valueType;
     }
@@ -2797,6 +2807,13 @@ export class NativeChecker {
       const object: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Object),""));
       const indexId: number = bindingChild(n,EdgeRole.Index);
       if (this.operatorMethod(object,"[]")) return this.operatorCall(module,id,"[]",bindingChild(n,EdgeRole.Object),[indexId],expected);
+      // #232: interfaz con campos fijos e index signature: o["campo"] es el campo, o[k] lee el diccionario.
+      const rest: number = this.nominalSymbol(object) >= 0 ? this.memberSymbol(object,"#resto") : -1;
+      if (rest >= 0) {
+        const parts: string[] = genericArguments(this.symbolType(rest,module,id)); const index: AstNode = this.node(module,indexId);
+        if (index.kind == NodeKind.LiteralExpression && index.get(AttributeKind.LiteralType) == "string") { const fixed: number = this.memberSymbol(object,index.get(AttributeKind.Value)); if (fixed >= 0 && fixed != rest) { this.expression(module,indexId,""); return this.symbolType(fixed,module,id); } }
+        this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">";
+      }
       // Record<K, V> (un Map ordenado): r[k] es V | undefined.
       if (genericBase(object) == "Map") { const parts: string[] = genericArguments(object); this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">"; }
       this.requireType(module,indexId,this.expression(module,indexId,""),"number");
@@ -2849,7 +2866,10 @@ export class NativeChecker {
         const prop: AstNode = this.node(module,edge.node); const name: string = prop.get(AttributeKind.Key);
         if (provided.includes(name)) this.report(module,edge.node,"Campo duplicado '" + name + "'"); provided.push(name);
         const field: number = this.memberSymbol(expected,name); const value: number = bindingChild(prop,EdgeRole.Value);
-        if (field < 0) { this.report(module,edge.node,"Campo desconocido '" + name + "'"); this.expression(module,value,""); }
+        // #232: con index signature, las claves que no son campos fijos van al diccionario #resto.
+        const rest: number = field < 0 ? this.memberSymbol(expected,"#resto") : -1;
+        if (rest >= 0) { const parts: string[] = genericArguments(this.symbolType(rest,module,id)); if (parts[0] != "string") this.report(module,edge.node,"Solo una index signature con clave string admite campos en el literal"); this.requireType(module,value,this.expression(module,value,parts[1]),parts[1]); }
+        else if (field < 0) { this.report(module,edge.node,"Campo desconocido '" + name + "'"); this.expression(module,value,""); }
         else {
           const valueType: string = this.symbolType(field,module,id); const actual: string = this.expression(module,value,valueType);
           for (const contract of contracts) { const requirement: number = this.memberSymbol(contract,name); if (requirement >= 0) this.requireType(module,value,actual,this.symbolType(requirement,module,id)); }
@@ -2859,7 +2879,7 @@ export class NativeChecker {
         const sid: number = this.nominalSymbol(contract); const owner = this.binding.symbols[sid]; const declaration: AstNode = this.node(owner.module,owner.node);
         for (const edge of declaration.edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) {
           const field: AstNode = this.node(owner.module,edge.node);
-          if (!provided.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true") this.report(module,id,"Falta el campo '" + field.get(AttributeKind.Name) + "'");
+          if (!provided.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") this.report(module,id,"Falta el campo '" + field.get(AttributeKind.Name) + "'");
         }
       } return expected;
     }
