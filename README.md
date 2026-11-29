@@ -128,8 +128,9 @@ semántica ni ejecución concurrente del checker.
 - Aliases y clases genéricas con sustitución de miembros, constraints/defaults
   básicos; Optional/Result con helpers, parámetros opcionales, `??` y acceso
   opcional a campos y llamadas, con cortocircuito de argumentos y efectos.
-- Globals de string, Math, console/terminal, Date, JSON, filesystem, path/process,
-  HTTP/red, timers y FileReader. El catálogo estático generado se comparte con
+- Globals que quedan en el lenguaje: métodos de string, Math, console/terminal,
+  timers, tareas y cancelación. Ficheros, red, HTTP, Date, JSON, path y process
+  son librerías `estatic:*` (#203). El catálogo estático generado se comparte con
   los contratos de stage 0; las operaciones genéricas se comprueban en ETS.
   Los efectos externos se publican separados de las lecturas/escrituras de símbolos.
 
