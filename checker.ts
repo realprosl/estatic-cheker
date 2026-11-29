@@ -995,6 +995,12 @@ export class NativeChecker {
     if (["Exclude","Extract","NonNullable","ReturnType","Parameters","Awaited"].includes(genericBase(text))) return this.utilityType(module,id,genericBase(text),genericArguments(text));
     if (genericBase(text) == "$tpl") return this.templateType(module,id,genericArguments(text));
     // #240: Iterable<T>, IterableIterator<T>, Iterator<T> y Generator<T, R, N> son el Generator<T> del runtime.
+    // #240: AsyncIterable<T>, AsyncIterableIterator<T>, AsyncIterator<T> y AsyncGenerator<T, R, N> son el AsyncGenerator<T> del runtime.
+    if (["AsyncGenerator","AsyncIterable","AsyncIterableIterator","AsyncIterator"].includes(genericBase(text)) && genericArguments(text).length >= 1) {
+      const args: string[] = genericArguments(text);
+      if (args.length > 1 && this.annotation(module,id,args[1]) != "void") { this.report(module,id,"AsyncGenerator<T, R, N> solo admite R = void"); return "!error"; }
+      const element: string = this.annotation(module,id,args[0]); return element.startsWith("!") ? element : "AsyncGenerator<" + element + ">";
+    }
     if (["Generator","Iterable","IterableIterator","Iterator"].includes(genericBase(text)) && genericArguments(text).length >= 1) {
       const args: string[] = genericArguments(text);
       if (args.length > 1 && this.annotation(module,id,args[1]) != "void") { this.report(module,id,"Generator<T, R, N> solo admite R = void (el valor de return de un generador no se usa)"); return "!error"; }
@@ -1137,7 +1143,7 @@ export class NativeChecker {
     }
     if (this.asynchronous(module,id)) {
       if (n.get(AttributeKind.ReturnType) == "") returns = "Promise<" + returns + ">";
-      else if (genericBase(returns) != "Promise") this.report(module,id,"Una función async debe retornar Promise<T>");
+      else if (genericBase(returns) != "Promise" && !(n.get(AttributeKind.Generator) == "true" && genericBase(returns) == "AsyncGenerator")) this.report(module,id,"Una función async debe retornar Promise<T>");
     }
     return "(" + params.join(",") + ")=>" + returns;
   }
@@ -3075,7 +3081,8 @@ export class NativeChecker {
       // #240: un function* devuelve Generator<T>; su cuerpo hace yield de T y termina sin valor.
       const generator: boolean = n.get(AttributeKind.Generator) == "true"; let yielded: string = "";
       if (generator) {
-        if (genericBase(functionReturn(valueType)) != "Generator") this.report(module,id,"Un function* tiene que devolver Generator<T>, Iterable<T> o IterableIterator<T>");
+        const wanted: string = this.asynchronous(module,id) ? "AsyncGenerator" : "Generator";
+        if (genericBase(functionReturn(valueType)) != wanted) this.report(module,id,this.asynchronous(module,id) ? "Un async function* tiene que devolver AsyncGenerator<T>, AsyncIterable<T> o AsyncIterableIterator<T>" : "Un function* tiene que devolver Generator<T>, Iterable<T> o IterableIterator<T>");
         else yielded = genericArguments(functionReturn(valueType))[0];
         bodyReturns = "void";
         for (const edge of n.edges) if (edge.role == EdgeRole.Params && borrowedType(this.parameterType(module,edge.node))) this.report(module,edge.node,"E4204: un generador no puede guardar un parámetro prestado: vive más que la llamada\nayuda: recibe el valor por copia");
@@ -3121,6 +3128,8 @@ export class NativeChecker {
       else if (typedArrayElement(container) != "" && kind == NodeKind.ForOfStatement) element = typedArrayElement(container);
       else if (genericBase(container) == "Set" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
       else if (genericBase(container) == "Generator" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
+      else if (genericBase(container) == "AsyncGenerator" && kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") element = "Promise<" + genericArguments(container)[0] + ">";
+      else if (genericBase(container) == "AsyncGenerator") this.report(module,source,"Un AsyncGenerator se recorre con for await (const x of g)");
       else this.report(module,source,"El tipo no es iterable en " + nodeKindName(kind));
       if (kind == NodeKind.ForInStatement) { if (genericBase(container) == "Map") element = genericArguments(container)[0]; else element = "number"; }
       if (n.get(AttributeKind.Await) == "true") {
