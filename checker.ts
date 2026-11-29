@@ -1632,7 +1632,7 @@ export class NativeChecker {
     if (valueType == "symbol" && name == "description") return "Optional<string>";
     if (valueType == "symbol" && name == "toString") return "()=>string";
     if (valueType == "bigint" && name == "toString") return "()=>string";
-    if (tupleRest(valueType) != "" && name == "length") return "number";
+    if (semanticTuple(valueType) && name == "length") return "number";
     // #240: g.next(v?) da un IteratorResult<T>: done y value (T | undefined).
     if (["Generator","AsyncGenerator"].includes(genericBase(valueType)) && name == "next") {
       const parts: string[] = genericArguments(valueType); const result: string = genericBase(valueType) == "Generator" ? "IteratorResult<" + parts[0] + ">" : "Promise<IteratorResult<" + parts[0] + ">>";
@@ -2365,6 +2365,19 @@ export class NativeChecker {
     }
     let candidates: number[] = [];
     if (sid >= 0 && (this.binding.symbols[sid].module) >= 0 && callableBinding(this.binding.symbols[sid].kind)) candidates = this.binding.symbols[sid].declarations;
+    // #411: sobrecargas al estilo TypeScript: las firmas sin cuerpo son la cara pública y la única con cuerpo, la implementación.
+    let implementation: number = -1;
+    if (candidates.length > 1 && sid >= 0) {
+      let bodiless: number[] = []; let bodied: number[] = []; const owner: number = this.binding.symbols[sid].module;
+      for (const candidate of candidates) {
+        const declaration: AstNode = this.node(owner,candidate); let native: boolean = false;
+        for (const edge of declaration.edges) if (edge.role == EdgeRole.Decorators && ["cpp_native","cppgen"].includes(this.attributeOf(owner,edge.node,AttributeKind.Name))) native = true;
+        const body: number = bindingChild(declaration,EdgeRole.Body);
+        if (declaration.kind == NodeKind.FunctionDeclaration && (body < 0 || this.attributeOf(owner,body,AttributeKind.Form) == "signature") && !native) bodiless.push(candidate); else bodied.push(candidate);
+      }
+      if (bodiless.length > 0 && bodied.length == 1) { implementation = bodied[0]; candidates = bodiless; }
+      else if (bodiless.length > 0 && bodied.length > 1) { this.report(module,id,"Unas firmas de sobrecarga sin cuerpo necesitan una sola implementación"); return "!error"; }
+    }
     if (candidates.length == 0) {
       for (const attr of n.attributes) if (attr.name == AttributeKind.TypeArgument) this.report(module,id,"Los argumentos de tipo requieren una función genérica declarada");
       if (functionClose(callable) < 0) { this.report(module,id,"El valor no es invocable: " + callable); return "!error"; }
@@ -2462,6 +2475,8 @@ export class NativeChecker {
     }
     if (ambiguous) { this.report(module,id,"Llamada ambigua entre sobrecargas"); return "!error"; }
     if (selected < 0) this.report(module,id,"Ninguna firma compatible con los argumentos");
+    // La llamada va a la implementación con su firma (los argumentos y el retorno se convierten).
+    if (implementation >= 0 && selected >= 0) { selected = implementation; this.result.files[module].signatures[id] = this.instantiateMember(receiver,this.signature(ownerModule,implementation)); }
     this.result.files[module].selected[id] = selected;
     if (selected >= 0 && borrowedType(selectedType)) this.report(module,id,"E4203: una instancia genérica no puede retornar un préstamo sin contrato de lifetime");
     if (selected >= 0) {
@@ -2743,6 +2758,8 @@ export class NativeChecker {
       if (!numericType(left) && left != "!error") this.report(module,id,"Operador numérico sobre '" + left + "'");
       if (!numericType(right) && right != "!error") this.report(module,id,"Operador numérico sobre '" + right + "'");
       if (op == "??" || op == "instanceof") return this.unsupported(module,id,op);
+      // #412: a >>> b es ToUint32(a) desplazado sin signo; el resultado es un number (0..2^32-1).
+      if (op == ">>>") return "number";
       if (["&","|","^","<<",">>"].includes(op) && (["f32","f64"].includes(left) || ["f32","f64"].includes(right))) this.report(module,id,"Los operadores bitwise requieren operandos enteros");
       return nativeBinaryPromotion(left,right,op);
     }

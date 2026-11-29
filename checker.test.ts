@@ -620,6 +620,10 @@ for(const [name,source,pattern] of [
  ['spreadFalta','interface A { x: number } interface B { x: number; y: number } const a: A = { x: 1 }; const b: B = { ...a };',/Falta el campo 'y'/],
 ] as const)test(`checker: object spread (#409) rechaza ${name}`,()=>error(source,pattern));
 test('checker: llamar a algo que no es una función (#410)',()=>error('const xs = [1, 2]; const v = xs[0](1);',/no es una función/));
+for(const [name,source,pattern] of [
+ ['sinFirma','function f(x: number): number; function f(x: number | string): number | string { return x; } const v = f("a");',/Ninguna firma compatible/],
+ ['dosCuerpos','function f(x: number): number; function f(x: number): number { return x; } function f(x: string): string { return x; } const v = f(1);',/una sola implementación/],
+] as const)test(`checker: sobrecargas TS (#411) rechaza ${name}`,()=>error(source,pattern));
 test('checker: rc (#243) comparte, muta y se guarda en campos',()=>check('class N { v: number = 0; } class G { hijo: N^; constructor(h: N^) { this.hijo = h; } } const a: N^ = new N(); const b: rc<N> = a; b.v = 2; const g = new G(a); const c: const N^ = g.hijo; print(c.v + a.v);'));
 test('checker: bytes (#241) acepta vistas y typed arrays propios',()=>check('function main(): void { let b = new ArrayBuffer(8); const v = new Uint8Array(ref(b), 0, 4); v[0] = 1; const d = new DataView(ref(b)); d.setInt32(4, -1, true); const n: number = d.getInt32(4, true) + v[0]; const f = new Float32Array([1, 2]); f.fill(0); print(n + f.length + d.byteLength); } main();'));
 for(const [name,source,pattern] of [
