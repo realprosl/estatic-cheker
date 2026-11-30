@@ -5,10 +5,6 @@ import assert from "node:assert/strict";
 import {mkdtempSync,mkdirSync,writeFileSync,rmSync,readFileSync,readdirSync} from "node:fs";
 import {dirname,join} from "node:path";
 import {spawnSync} from "node:child_process";
-import {Lexer} from "../../src/lexer/lexer.ts";
-import {Parser} from "../../src/parser/parser.ts";
-import {TypeChecker} from "../../src/semantic/type-checker.ts";
-import {DiagnosticError} from "../../src/core/diagnostic.ts";
 import {buildLoader,root} from "../modules/build.ts";
 const directory=mkdtempSync(join(root,"build-checker-test-")); let binary:string;
 before(async()=>{binary=await buildLoader(join(directory,"binary"),"compiler/checker/demo.ts",true);});
@@ -190,26 +186,19 @@ test('checker: dotted typeof resolves an original imported callable',()=>{const 
 test('checker: standalone ownership allocation is supported',()=>check('class C{} const c:ptr<C> = new C();'));
 test('checker: reader captures now pass by value',()=>{const g=check('function f():()=>number{const x=1; return ():number=>x;}');assert.equal(g.captures[0].mode,'value');});
 
-for(const name of ['primitives','arithmetic','strings','function','forward','recursive','returns','void','arrays','inferredArray','tuple','alias','satisfies','cast','template','interface','class','constructor','static','generic','numeric'])test(`checker differential stage zero accepts ${name}`,()=>{
- const ast=new Parser(new Lexer(valid[name]).tokenize()).parseProgram(); const reference=new TypeChecker(); reference.check(ast); check(valid[name]);
-});
-for(const name of ['variable','assignment','constant','return','bareReturn','arity','argument','notCallable','member','array','emptyArray','interfaceMissing','interfaceExtra','private','staticReceiver','constructorType','range','signedRange'])test(`checker differential stage zero rejects ${name}`,()=>{
+for(const name of ['primitives','arithmetic','strings','function','forward','recursive','returns','void','arrays','inferredArray','tuple','alias','satisfies','cast','template','interface','class','constructor','static','generic','numeric'])test(`checker accepts ${name}`,()=>{ check(valid[name]); });
+for(const name of ['variable','assignment','constant','return','bareReturn','arity','argument','notCallable','member','array','emptyArray','interfaceMissing','interfaceExtra','private','staticReceiver','constructorType','range','signedRange'])test(`checker rejects ${name}`,()=>{
  const [,source]=invalid.find(([n])=>n===name)!;
- assert.throws(()=>{const ast=new Parser(new Lexer(source).tokenize()).parseProgram();new TypeChecker().check(ast);},DiagnosticError);
  run(fixture(source),1);
 });
-for(const [source,expected]of [['const x=1+2;','number'],['const x="a"+1;','string'],['const x=true;','boolean'],['const x=[1,2];','number[]'],['const x=(n:number)=>n+1;','(number)=>number']])test(`checker differential inferred type ${expected}`,()=>{
- const ast=new Parser(new Lexer(source).tokenize()).parseProgram();const reference=new TypeChecker();reference.check(ast);
- const declaration=ast.statements[0];assert.equal(declaration.kind,'VariableDeclaration');if(declaration.kind!=='VariableDeclaration')throw new Error('variable');
- assert.equal(reference.typeOf(declaration.initializer),expected); const g=check(source);const sid=g.binding.symbols.findIndex((s:any)=>s.name==='x');assert.equal(g.symbolTypes[sid],expected);
+for(const [source,expected]of [['const x=1+2;','number'],['const x="a"+1;','string'],['const x=true;','boolean'],['const x=[1,2];','number[]'],['const x=(n:number)=>n+1;','(number)=>number']])test(`checker inferred type ${expected}`,()=>{
+ const g=check(source);const sid=g.binding.symbols.findIndex((s:any)=>s.name==='x');assert.equal(g.symbolTypes[sid],expected);
 });
 
-// Preserve observed divergences explicitly: parity is not claimed for these cases.
-for(const name of ['typeof','genericArray'])test(`checker known stage-zero limitation: ${name}`,()=>{
- assert.throws(()=>{const ast=new Parser(new Lexer(valid[name]).tokenize()).parseProgram();new TypeChecker().check(ast);},DiagnosticError); check(valid[name]);
-});
-for(const name of ['readonly','callRange'])test(`checker stricter native validation: ${name}`,()=>{
- const [,source]=invalid.find(([n])=>n===name)!;const ast=new Parser(new Lexer(source).tokenize()).parseProgram();new TypeChecker().check(ast);run(fixture(source),1);
+// Casos que stage 0 no aceptaba (typeof, genericArray) o no rechazaba (readonly, callRange).
+for(const name of ['typeof','genericArray'])test(`checker accepts ${name}`,()=>{ check(valid[name]); });
+for(const name of ['readonly','callRange'])test(`checker rejects ${name}`,()=>{
+ const [,source]=invalid.find(([n])=>n===name)!;run(fixture(source),1);
 });
 test('checker: qualified homonyms remain distinct in one annotation',()=>{const g=check('import * as a from "./a"; import * as b from "./b"; const c:a.C|b.C=new a.C();',{'a.ets':'export class C{x:number=1;}','b.ets':'export class C{x:number=1;}'});const sid=g.binding.symbols.findIndex((s:any)=>s.name==='c');const union=g.symbolTypes[sid].split('|');assert.equal(union.length,2);assert.notEqual(union[0],union[1]);});
 
@@ -359,12 +348,12 @@ test('native public surface: identical type names in another module do not publi
 test('native safety: field initializer may read a global initialized before construction',()=>check('class C{x:number=late;}let late=1;const c=new C();print(c.x);'));
 test('native effects: reassigned safe callables are resolved',()=>check('let f:()=>number=():number=>1;const g=():number=>2;f=g;print(f());'));
 test('native safety: interface method calls do not dereference a missing body',()=>check('interface I{get():number;}function f(i:I):number{return i.get();}'));
-for(const name of ['move','borrowedParameter','sharedParameter','sharedBorrows','localClosure','returnedReader','globalClosure','fullRoutes'])test(`native safety differential accepts ${name}`,()=>{const source=safetyValid[name];const ast=new Parser(new Lexer(source).tokenize()).parseProgram();new TypeChecker().check(ast);check(source);});
-for(const name of ['useMoved','doubleMove','movePlain','maybeMove','borrowField','borrowReturn','overlap','closureBorrow','directEscape','aliasEscape'])test(`native safety differential rejects ${name}`,()=>{const [,source]=safetyInvalid.find(([key])=>key===name)!;assert.throws(()=>{const ast=new Parser(new Lexer(source).tokenize()).parseProgram();new TypeChecker().check(ast);},DiagnosticError);run(fixture(source),1);});
+for(const name of ['move','borrowedParameter','sharedParameter','sharedBorrows','localClosure','returnedReader','globalClosure','fullRoutes'])test(`native safety accepts ${name}`,()=>{check(safetyValid[name]);});
+for(const name of ['useMoved','doubleMove','movePlain','maybeMove','borrowField','borrowReturn','overlap','closureBorrow','directEscape','aliasEscape'])test(`native safety rejects ${name}`,()=>{const [,source]=safetyInvalid.find(([key])=>key===name)!;run(fixture(source),1);});
 test('native safety: unions cannot hide a borrowed lifetime',()=>error(box+'function f():void{let b=new Box();const r:ref<Box>|number=ref(b);}',/E4203/));
 test('native safety: generic substitution cannot hide owner copying',()=>error(box+'function id<T>(x:T):T{return x;}let p:ptr<Box> = new Box();const q=id(move(p));',/E4101/));
 
-for(const name of ['nll','unusedBorrows'])test(`native safety known stage-zero line-granularity limitation: ${name}`,()=>{assert.throws(()=>{const ast=new Parser(new Lexer(safetyValid[name]).tokenize()).parseProgram();new TypeChecker().check(ast);},DiagnosticError);check(safetyValid[name]);});
+for(const name of ['nll','unusedBorrows'])test(`native safety accepts ${name} (stage 0 los rechazaba por granularidad de línea)`,()=>{check(safetyValid[name]);});
 test('native safety: default arguments are evaluated at the actual call site',()=>error('const n=f();let late=1;function f(x:number=late):number{return x;}',/E4001/));
 test('native safety: omitted defaults may read an already initialized global',()=>check('let late=1;const n=f();function f(x:number=late):number{return x;}'));
 test('native safety: write before let initialization remains TDZ',()=>error('x=1;let x=2;',/E4001/));
