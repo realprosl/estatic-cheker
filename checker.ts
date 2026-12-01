@@ -1755,14 +1755,6 @@ export class NativeChecker {
       if ((container == "Optional" && ["isPresent","isEmpty"].includes(name)) || (container == "Result" && name == "isOk")) return "()=>boolean";
       if (container == "Result" && name == "error") return "()=>" + parts[1];
     }
-    // process.argv y process.argc son propiedades, como en Node (process.argv es
-    // string[]). argc es una extensión del dialecto: process.argv.length.
-    if (valueType == "!process" && ["argv","argc"].includes(name)) {
-      if (this.kindOf(module,id) == NodeKind.MemberCallExpression) { this.report(module,id,"process."+name+" es una propiedad, no una función (como en Node)\nayuda: escribe process."+name+" sin paréntesis"); return "!error"; }
-      return name == "argv" ? "string[]" : "number";
-    }
-    if (valueType == "!process" && ["stdin"].includes(name)) return "ProcessReadable";
-    if (valueType == "!process" && ["stdout","stderr"].includes(name)) return "ProcessWritable";
     if (valueType == "ChildProcess" && name == "stdin") return "ProcessWritable";
     if (valueType == "ChildProcess" && ["stdout","stderr"].includes(name)) return "ProcessReadable";
     if (valueType == "Request" && this.kindOf(module,id) == NodeKind.MemberExpression && ["method","path","rawQuery","body"].includes(name)) return "string";
