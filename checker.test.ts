@@ -1962,6 +1962,7 @@ for(const [name,source,pattern] of [
  ['argument','cancel(1);',/builtin compatible/],
  ['callback','setTimeout((n:number):void=>{},1);',/builtin compatible/],
  ['timerCapture','function f():void{let n=0;setTimeout(():void=>{n+=1;},1);}',/E4210/],
+ ['timeout sentinel','import { timeout } from "estatic:async";async function w():Promise<number>{return 1;}async function f():Promise<void>{await timeout(w(),1,"x");}',/Ninguna firma compatible/],
  ['routeCapture','import http from "estatic:http"; function f():void{let n=0;const app=http.express();app.get("/",(req:Request,res:Response):void=>{n+=1;});}',/E4210/],
  ['comptimeIO','const n=comptime(():string=>compilerRoot());',/COMPTIME_FORBIDDEN_EFFECT/],
 ] as const)test(`frontend closure runtime catalog rejects ${name}`,()=>error(source,pattern));
