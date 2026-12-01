@@ -1,5 +1,8 @@
 # Rendimiento del análisis nativo
 
+> **Histórico:** las comparaciones con stage 0 (`src/`) describen el compilador de
+> arranque retirado en #140.
+
 La comprobación de las propias fuentes del frontend superaba el límite de
 600 segundos. Después de corregir las consultas y el consumo de resúmenes,
 la auditoría completa termina correctamente, sin aumentar ese límite.

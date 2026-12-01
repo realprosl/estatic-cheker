@@ -1,5 +1,8 @@
 # Evaluación comptime del frontend nativo
 
+> **Histórico:** las comparaciones con stage 0 (`src/`) describen el compilador de
+> arranque retirado en #140.
+
 El checker valida tipos, efectos y seguridad antes de evaluar constantes. El
 intérprete `comptime.ts` consume el AST expandido y su binding; `constant.ts`
 implementa los valores y operaciones numéricas. El driver no delega esta fase

@@ -1,5 +1,8 @@
 # Checker nativo con flujo y memoria (v64)
 
+> **Histórico:** las comparaciones con stage 0 (`src/`) describen el compilador de
+> arranque retirado en #140.
+
 Revisión de estado: **2026-10-24**, sobre `24e32ac`. El frontend nativo
 implementa las capas de análisis descritas aquí; el cierre para consumirlas en IR
 sigue sujeto al [inventario vigente](../PENDING.md). La

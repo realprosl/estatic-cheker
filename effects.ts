@@ -89,7 +89,7 @@ export class EffectAnalyzer {
   // @cpp_native: C++ que solo ve sus argumentos (no puede tocar el estado del
   // programa), así que su resumen de efectos es vacío en vez de desconocido.
   native(module: number, id: number): boolean {
-    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Decorators && this.attributeOf(module,edge.node,AttributeKind.Name) == "cpp_native") return true;
+    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Decorators && ["cpp_native","cpp_name"].includes(this.attributeOf(module,edge.node,AttributeKind.Name))) return true;
     return false;
   }
   // La llamada solo va a funciones @cpp_native (await nativeRequest(...)).

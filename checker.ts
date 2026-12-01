@@ -2363,7 +2363,7 @@ export class NativeChecker {
       let bodiless: number[] = []; let bodied: number[] = []; const owner: number = this.binding.symbols[sid].module;
       for (const candidate of candidates) {
         const declaration: AstNode = this.node(owner,candidate); let native: boolean = false;
-        for (const edge of declaration.edges) if (edge.role == EdgeRole.Decorators && ["cpp_native","cppgen"].includes(this.attributeOf(owner,edge.node,AttributeKind.Name))) native = true;
+        for (const edge of declaration.edges) if (edge.role == EdgeRole.Decorators && ["cpp_native","cpp_name","cppgen"].includes(this.attributeOf(owner,edge.node,AttributeKind.Name))) native = true;
         const body: number = bindingChild(declaration,EdgeRole.Body);
         if (declaration.kind == NodeKind.FunctionDeclaration && (body < 0 || this.attributeOf(owner,body,AttributeKind.Form) == "signature") && !native) bodiless.push(candidate); else bodied.push(candidate);
       }
@@ -3287,7 +3287,8 @@ export class NativeChecker {
     }
     if (name == "etsgen" || name == "cppgen") {
       if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 0 || functionReturn(this.signature(module,target)) != "string") { this.report(module,id,"@"+name+" requiere una función síncrona que devuelva string, sin argumentos de decorador"); valid = false; }
-    } else if (name == "cpp_native") {
+    // @cpp_name en una función es el nombre anterior de @cpp_native.
+    } else if (name == "cpp_native" || (name == "cpp_name" && owner.kind == NodeKind.FunctionDeclaration)) {
       const symbol: string = item.arguments.length == 1 ? item.arguments[0] : "";
       const parts: string[] = symbol.split("::");
       let validSymbol: boolean = parts.length > 0;
@@ -3300,7 +3301,8 @@ export class NativeChecker {
           if (!allowedRest.includes(part.charAt(k))) validSymbol = false;
         }
       }
-      if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 1 || !validSymbol) { this.report(module,id,"@cpp_native requiere una función síncrona y un símbolo C++ literal válido"); valid = false; }
+      if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 1 || !validSymbol) { this.report(module,id,"@"+name+" requiere una función síncrona y un símbolo C++ literal válido"); valid = false; }
+      item.name = "cpp_native";
     } else if (name == "cpp_name" || name == "cpp_type") {
       const allowed: boolean = name == "cpp_type" ? owner.kind == NodeKind.InterfaceDeclaration : [NodeKind.FunctionDeclaration,NodeKind.InterfaceMethod,NodeKind.ClassMethod].includes(owner.kind);
       if (!allowed || item.arguments.length != 1 || item.arguments[0] == "") { this.report(module,id,"@"+name+" requiere un nombre externo literal y una declaración compatible"); valid = false; }
@@ -3312,7 +3314,7 @@ export class NativeChecker {
     } else if (name == "sealed") { if (owner.kind != NodeKind.ClassDeclaration || item.arguments.length != 0) { this.report(module,id,"@sealed requiere una clase y no admite argumentos"); valid = false; } }
     else if (name == "include" || name == "link") { if (owner.kind != NodeKind.ModuleHeaderDeclaration || item.arguments.length != 1) { this.report(module,id,"@" + name + " requiere un único string en la cabecera del módulo"); valid = false; } }
     else if (item.arguments.length > 1) { this.report(module,id,"@deprecated admite a lo sumo un mensaje"); valid = false; }
-    for (const previous of this.result.decorators) if (previous.module == module && previous.target == target && previous.name == name && name != "include" && name != "link") { this.report(module,id,"Decorador duplicado @" + name); valid = false; }
+    for (const previous of this.result.decorators) if (previous.module == module && previous.target == target && previous.name == item.name && name != "include" && name != "link") { this.report(module,id,"Decorador duplicado @" + name); valid = false; }
     if (valid) this.result.decorators.push(item);
   }
   check(): CheckResult {

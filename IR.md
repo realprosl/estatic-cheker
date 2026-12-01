@@ -8,7 +8,7 @@ implementadas y sus límites; las secciones siguientes conservan los requisitos
 arquitectónicos del consumidor y de futuros backends.
 
 El lowering exige un proyecto nativo comprobado sin diagnósticos. No cuenta
-`COMPTIME_UNSUPPORTED` como soporte, se consume mediante el backend C++ separado de `src/codegen/ir/`, sin sustituir
+`COMPTIME_UNSUPPORTED` como soporte, se consume mediante el backend C++ de `compiler/backend/cpp/`, sin sustituir
 el CLI histórico y no certifica por sí solo el cierre global de [PENDING.md](../PENDING.md).
 
 El AST de entrada seguirá pudiendo ser la arena actual `nodes[]`: no hace falta

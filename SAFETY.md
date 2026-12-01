@@ -1,5 +1,8 @@
 # Flujo, memoria, capturas y API pública nativos (v64)
 
+> **Histórico:** las comparaciones con stage 0 (`src/`) describen el compilador de
+> arranque retirado en #140.
+
 `safety.ts` ejecuta una pasada ETS después de la comprobación de tipos. Consume
 el grafo, el binding y las tablas tipadas de **la misma carga**. No modifica
 fuentes, AST, binding ni tablas de tipos. Añade diagnósticos y las tablas
