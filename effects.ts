@@ -584,7 +584,7 @@ export class EffectAnalyzer {
       if (["print","printError","write","writeError","spawn"].includes(helper)) this.summaries[owner].external = true;
       if (kind == NodeKind.MemberCallExpression) {
         const receiver: string = this.receiver(m,id);
-        if (["Server","Response","Request","Timer","FsWatcher","FsEvent","HttpClientResponse"].includes(receiver)) this.summaries[owner].external = true;
+        if (["Server","Response","Request","Timer","HttpClientResponse"].includes(receiver)) this.summaries[owner].external = true;
         if (receiver == "Console" || receiver == "!Date" || (receiver == "!Math" && this.attributeOf(m,id,AttributeKind.Method) == "random")) this.summaries[owner].external = true;
       }
       if (kind == NodeKind.NewExpression) for (const sid of newClasses(classes,canonicalSymbol(this.checked.files[m].types[id]))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {

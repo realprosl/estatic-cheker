@@ -1083,7 +1083,7 @@ export class NativeChecker {
     if (s.kind == "TypeAliasDeclaration") return this.symbolType(sid,module,id);
     if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) return this.nominal(sid);
     if (s.kind == "builtin-type" && bytesType(s.name)) return s.name;
-    if (s.kind == "builtin-type" && ["JsonValue","TcpListener","TcpConnection","TlsContext","TlsConnection","CancellationSource","CancellationToken","Request","Response","Server","HttpClientResponse","Timer","FsWatcher","FsEvent","Console","ProcessReadable","ProcessWritable","ChildProcess"].includes(s.name)) return s.name;
+    if (s.kind == "builtin-type" && ["JsonValue","TcpListener","TcpConnection","TlsContext","TlsConnection","CancellationSource","CancellationToken","Request","Response","Server","HttpClientResponse","Timer","Console","ProcessReadable","ProcessWritable","ChildProcess"].includes(s.name)) return s.name;
     return this.unsupported(module,id,"tipo " + text);
   }
   // El miembro resuelto en `id` es un método `async` que no es `static`.

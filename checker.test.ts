@@ -1952,7 +1952,6 @@ for(const [name,source] of Object.entries({
  cancellation:'const source=createCancellation();const token=cancellationToken(source);cancel(source);const done:boolean=isCancelled(token);',
  network:'import net from "estatic:net"; async function f():Promise<void>{const server=net.listen(80,"localhost");if(server.isOk()){const r=await server.value().accept();}}',
  fs:'import process from "estatic:process"; import path from "estatic:path"; import fs from "estatic:fs"; const r=fs.readFileSync("x");const n:string=path.basename("x");const args:string[]=process.argv;',
- legacyOut:'let error="";const ok:boolean=compileCpp("a.cpp","a","g++","","",error);',
  timer:'const callback=():void=>{};const timer:Timer=setTimeout(callback,1);cancelTimer(timer);const alive:boolean=timer.valid();',
  http:'import http from "estatic:http"; const app=http.express();app.get("/",(req:Request,res:Response):void=>{res.status(200).send(req.path());});app.listen(8080);',
  terminal:'const a:boolean=console.writeLine("x");const columns:number=console.columns();console.moveTo(1,2);',
@@ -1961,13 +1960,14 @@ for(const [name,source] of Object.entries({
 for(const [name,source,pattern] of [
  ['arity','createCancellation(1);',/builtin compatible/],
  ['argument','cancel(1);',/builtin compatible/],
- ['outConst','const error="";compileCpp("a.cpp","a","g++","","",error);',/inmutable|constante/],
- ['outAlias','let text="";syntaxTreeJson("x",text,text);',/E4206/],
  ['callback','setTimeout((n:number):void=>{},1);',/builtin compatible/],
  ['timerCapture','function f():void{let n=0;setTimeout(():void=>{n+=1;},1);}',/E4210/],
  ['routeCapture','import http from "estatic:http"; function f():void{let n=0;const app=http.express();app.get("/",(req:Request,res:Response):void=>{n+=1;});}',/E4210/],
  ['comptimeIO','const n=comptime(():string=>compilerRoot());',/COMPTIME_FORBIDDEN_EFFECT/],
 ] as const)test(`frontend closure runtime catalog rejects ${name}`,()=>error(source,pattern));
+// Ya no son globales ni tipos del compilador: los rechaza el binder.
+for(const name of ["etsNetSyncEcho","etsNetSyncLarge","compileCpp","syntaxTreeJson","syntaxTreeRecords","validateSyntax","estaticAstRecords","estaticTypedAstJson","estaticTypedAstRecords","timeout","retry"])test(`retired global ${name} is unknown`,()=>{const g=run(fixture(`print(${name});`),1);assert.ok(g.diagnostics.some((d:any)=>d.code==="E2001"&&d.message.includes(name)),JSON.stringify(g.diagnostics));});
+for(const name of ["FsWatcher","FsEvent"])test(`retired type ${name} is unknown`,()=>{const g=run(fixture(`function f(value:${name}):void{}`),1);assert.ok(g.diagnostics.some((d:any)=>d.message.includes(name)),JSON.stringify(g.diagnostics));});
 for(const [name,source] of Object.entries({
  map:'const o:Optional<number> =optionalSome(3);const r:Optional<string> =optionalMap(o,(n:number):string=>"n"+n);',
  andThen:'const o:Optional<number> =optionalSome(3);const r:Optional<number> =optionalAndThen(o,(n:number):Optional<number> =>optionalSome(n+1));',
