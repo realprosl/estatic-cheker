@@ -41,19 +41,23 @@ export class EffectCall {
 function newClasses(classes: constRef<Map<number,number[]>>, declared: number): number[] {
   const found: Optional<number[]> = classes.get(declared); return found.isPresent() ? found.value() : [];
 }
+// Métodos con callback: los de array, más Map/Set.forEach y Optional.map/andThen.
+const callbackMethods: string[] = ["map","filter","reduce","reduceRight","forEach","find","findIndex","findLast","findLastIndex","some","every","flatMap","sort","toSorted","andThen"];
 export class EffectAnalyzer {
   graph: ModuleGraph; binding: BindingResult; checked: CheckResult;
-  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; functionIndices: number[][];
+  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; functionIndices: number[];
   edges: EffectEdge[]; calls: EffectCall[]; changed: boolean; owners: number[]; trace: boolean;
-  outgoingHeads: number[]; outgoingNext: number[]; edgeQueued: boolean[]; agenda: EffectAgenda; deferredAgenda: EffectAgenda; propagating: boolean; edgeCursor: number; edgeVisits: number;
+  // originIndex: número de orden de cada parámetro (los únicos orígenes posibles).
+  // borrowRoots: raíz del último préstamo de cada símbolo (-1 si no tiene).
+  borrowRoots: number[]; originIndex: number[]; originCount: number; outgoingHeads: number[]; outgoingNext: number[]; edgeQueued: boolean[]; agenda: EffectAgenda; deferredAgenda: EffectAgenda; propagating: boolean; edgeCursor: number; edgeVisits: number;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
     this.graph = graph; this.binding = binding; this.checked = checked; this.offsets = []; this.nodes = 0;
     this.points = []; this.summaries = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
-    this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
+    this.originIndex = []; this.originCount = 0; this.borrowRoots = []; for (const s of binding.symbols) { this.originIndex.push(-1); this.borrowRoots.push(-1); } for (const b of checked.borrows) if (b.symbol >= 0) this.borrowRoots[b.symbol] = b.root; this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
     for (const scope of binding.scopes) this.owners.push(-2);
-    for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; let indices: number[] = []; for (let node: number = 0; node < m.cached.result.ast.nodes.length; node = node+1) indices.push(-1); this.functionIndices.push(indices); }
+    for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; for (let node: number = 0; node < m.cached.result.ast.nodes.length; node = node+1) this.functionIndices.push(-1); }
   }
-  node(module: number, id: number): AstNode { return this.graph.modules[module].cached.result.ast.nodes[id]; }
+  node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
   // Lecturas de un nodo sin copiarlo: node() devuelve una copia del AstNode
   // (atributos, aristas y tokens) en cada llamada.
   kindOf(module: number, id: number): NodeKind { return this.graph.modules[module].cached.result.ast.nodes[id].kind; }
@@ -66,8 +70,9 @@ export class EffectAnalyzer {
     return id < 0 ? -1 : this.binding.files[module].valueTargets[id];
   }
   helper(module: number, id: number): string {
+    if (this.kindOf(module,id) != NodeKind.CallExpression) return "";
     const sid: number = this.reference(module,id);
-    return this.kindOf(module,id) == NodeKind.CallExpression && sid >= 0 && (this.binding.symbols[sid].module) < 0 ? this.binding.symbols[sid].name : "";
+    return sid >= 0 && (this.binding.symbols[sid].module) < 0 ? this.binding.symbols[sid].name : "";
   }
   owner(scope: number): number {
     if (scope >= 0 && this.owners[scope] != -2) return this.owners[scope];
@@ -79,8 +84,9 @@ export class EffectAnalyzer {
     } if (scope >= 0) this.owners[scope] = -1; return -1;
   }
   functionIndex(module: number, node: number): number {
-    if (module < 0 || module >= this.functionIndices.length || node < 0 || node >= this.functionIndices[module].length) return -1;
-    return this.functionIndices[module][node];
+    if (module < 0 || module >= this.offsets.length || node < 0) return -1;
+    const at: number = this.offsets[module]+node; const end: number = module+1 < this.offsets.length ? this.offsets[module+1] : this.nodes;
+    return at < end ? this.functionIndices[at] : -1;
   }
   opaque(module: number, id: number): boolean {
     for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Decorators && this.attributeOf(module,edge.node,AttributeKind.Name) == "cppgen") return true;
@@ -133,14 +139,14 @@ export class EffectAnalyzer {
   }
   implemented(module: number, id: number): boolean { if (this.opaque(module,id)) return false; if (this.native(module,id)) return true; const body: number = this.childOf(module,id,EdgeRole.Body); return body >= 0 && this.node(module,body).start.kind != ";"; }
   asynchronous(target: number): boolean {
-    const n: AstNode = this.node(this.summaries[target].module,this.summaries[target].node);
+    const n: rc<AstNode> = this.node(this.summaries[target].module,this.summaries[target].node);
     return n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true";
   }
   executionOwner(module: number, id: number): number {
     const body: number = this.owner(this.binding.files[module].nodeScopes[id]);
     let at: number = id;
     while (at >= 0) {
-      const n: AstNode = this.node(module,at);
+      const n: rc<AstNode> = this.node(module,at);
       if (isCallableNodeKind(n.kind)) break;
       if (n.kind == NodeKind.Parameter && body >= 0 && this.asynchronous(body)) return this.summaries[body].creation;
       at = this.binding.files[module].parents[at];
@@ -150,31 +156,33 @@ export class EffectAnalyzer {
   sourceModule(vertex: number): number {
     let m: number = 0; for (let at: number = 0; at < this.offsets.length; at = at+1) if (this.offsets[at] <= vertex) m = at; return m;
   }
-  taskCollection(module: number, id: number): boolean { return ["all","race","promiseAll","promiseRace"].includes(this.helper(module,id)); }
-  suspensionNode(module: number, id: number): boolean { const n: AstNode = this.node(module,id); return n.kind == NodeKind.AwaitExpression || (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") || this.taskCollection(module,id); }
+  taskCollection(module: number, id: number): boolean { const helper: string = this.helper(module,id); return helper != "" && ["all","race","promiseAll","promiseRace"].includes(helper); }
+  suspensionNode(module: number, id: number): boolean { const n: rc<AstNode> = this.node(module,id); return n.kind == NodeKind.AwaitExpression || (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") || this.taskCollection(module,id); }
   taskOperand(module: number, id: number): number { return this.childOf(module,id,this.taskCollection(module,id) ? EdgeRole.Args : this.kindOf(module,id) == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Operand); }
   executionTargets(module: number, id: number): number[] {
-    let targets: number[] = []; const n: AstNode = this.node(module,id);
+    let targets: number[] = []; const n: rc<AstNode> = this.node(module,id);
     for (const target of this.callTargets(module,id)) {
       const creation: number = this.summaries[target].creation;
       targets.push(creation >= 0 && !this.suspensionNode(module,id) ? creation : target);
     } return targets;
   }
   addTask(vertex: number, source: number): void {
-    if (!this.points[vertex].taskSet.has(source)) { this.points[vertex].taskSet.set(source,true); this.points[vertex].tasks.push(source); this.changed = true; this.scheduleVertex(vertex); }
+    if (!this.points[vertex].tasks.includes(source)) { this.points[vertex].tasks.push(source); this.changed = true; this.scheduleVertex(vertex); }
   }
+  // Llamada directa a uno de estos operadores de memoria.
+  memoryHelper(module: number, id: number): boolean { const helper: string = this.helper(module,id); return helper == "ref" || helper == "constRef" || helper == "move"; }
   root(module: number, id: number): number {
     let at: number = id;
     while (at >= 0) {
-      const n: AstNode = this.node(module,at);
+      const n: rc<AstNode> = this.node(module,at);
       if (n.kind == NodeKind.IdentifierExpression) {
         let sid: number = this.reference(module,at); let remaining: number = this.binding.symbols.length;
-        while (sid >= 0 && remaining > 0) { let next: number = -1; for (const b of this.checked.borrows) if (b.symbol == sid && borrowedType(this.checked.symbolTypes[sid])) next = b.root; if (next < 0 || next == sid) break; sid = next; remaining = remaining - 1; } return sid;
+        while (sid >= 0 && remaining > 0) { let next: number = -1; if (this.borrowRoots[sid] >= 0 && borrowedType(this.checked.symbolTypes[sid])) next = this.borrowRoots[sid]; if (next < 0 || next == sid) break; sid = next; remaining = remaining - 1; } return sid;
       }
       if (n.kind == NodeKind.NamedArgumentExpression) at = bindingChild(n,EdgeRole.Value);
       else if (n.kind == NodeKind.SpreadElement) at = bindingChild(n,EdgeRole.Expression);
       else if (n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) at = bindingChild(n,EdgeRole.Object);
-      else if (["ref","constRef","move"].includes(this.helper(module,at))) at = bindingChild(n,EdgeRole.Args); else return -1;
+      else if (n.kind == NodeKind.CallExpression && this.memoryHelper(module,at)) at = bindingChild(n,EdgeRole.Args); else return -1;
     } return -1;
   }
   scheduleEdge(edge: number): void {
@@ -196,10 +204,10 @@ export class EffectAnalyzer {
     this.edgeQueued.push(false); this.scheduleEdge(edge); this.changed = true;
   }
   addTarget(vertex: number, target: number): void {
-    if (vertex >= 0 && target >= 0 && !this.points[vertex].targetSet.has(target)) { this.points[vertex].targetSet.set(target,true); this.points[vertex].targets.push(target); this.changed = true; this.scheduleVertex(vertex); }
+    if (vertex >= 0 && target >= 0 && this.points[vertex].addTarget(target)) { this.changed = true; this.scheduleVertex(vertex); }
   }
   addOrigin(vertex: number, symbol: number): void {
-    if (vertex >= 0 && symbol >= 0 && !this.points[vertex].originSet.has(symbol)) { this.points[vertex].originSet.set(symbol,true); this.points[vertex].origins.push(symbol); this.changed = true; this.scheduleVertex(vertex); }
+    if (vertex >= 0 && symbol >= 0 && this.points[vertex].addOrigin(symbol,this.originIndex[symbol])) { this.changed = true; this.scheduleVertex(vertex); }
   }
   returnVertex(summaryId: number): number { return this.nodes + this.binding.symbols.length + summaryId; }
   member(module: number, id: number): number {
@@ -207,9 +215,9 @@ export class EffectAnalyzer {
     return this.checked.files[module].members[id];
   }
   arrayCallback(module: number, id: number): number {
-    const n: AstNode = this.node(module,id);
-    if (["optionalMap","optionalAndThen"].includes(this.helper(module,id))) { let at: number = 0; for (const edge of n.edges) if (edge.role == EdgeRole.Args) { if (at == 1) return edge.node; at = at+1; } return -1; }
-    if (n.kind != NodeKind.MemberCallExpression) return -1;
+    const n: rc<AstNode> = this.node(module,id);
+    if (n.kind == NodeKind.CallExpression && ["optionalMap","optionalAndThen"].includes(this.helper(module,id))) { let at: number = 0; for (const edge of n.edges) if (edge.role == EdgeRole.Args) { if (at == 1) return edge.node; at = at+1; } return -1; }
+    if (n.kind != NodeKind.MemberCallExpression || !callbackMethods.includes(n.get(AttributeKind.Method))) return -1;
     const receiver: string = memoryValue(this.receiver(module,id));
     const collection: boolean = ["Map","Set"].includes(genericBase(receiver)) && n.get(AttributeKind.Method) == "forEach";
     const optional: boolean = genericBase(receiver) == "Optional" && ["map","andThen"].includes(n.get(AttributeKind.Method));
@@ -218,7 +226,7 @@ export class EffectAnalyzer {
     return bindingChild(n,EdgeRole.Args);
   }
   matchCallbacks(module: number, id: number): number[] {
-    let callbacks: number[] = []; if (this.helper(module,id) != "match") return callbacks;
+    let callbacks: number[] = []; if (this.kindOf(module,id) != NodeKind.CallExpression || this.helper(module,id) != "match") return callbacks;
     let list: number = -1; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) list = edge.node;
     if (list >= 0) for (const edge of this.node(module,list).edges) if (edge.role == EdgeRole.Elements) {
       let callback: number = -1; for (const value of this.node(module,edge.node).edges) if (value.role == EdgeRole.Args) callback = value.node;
@@ -230,7 +238,7 @@ export class EffectAnalyzer {
     const array: number = this.arrayCallback(module,id); if (array >= 0) return [array]; return this.matchCallbacks(module,id);
   }
   callbackInputs(module: number, id: number): number[] {
-    const n: AstNode = this.node(module,id); let inputs: number[] = [];
+    const n: rc<AstNode> = this.node(module,id); let inputs: number[] = [];
     if (this.helper(module,id) == "match") return [bindingChild(n,EdgeRole.Args)];
     if (["optionalMap","optionalAndThen"].includes(this.helper(module,id))) return [bindingChild(n,EdgeRole.Args)];
     const method: string = n.get(AttributeKind.Method);
@@ -267,7 +275,7 @@ export class EffectAnalyzer {
         if (helper != "sleep" && nativeBuiltinSignatures(helper).length == 0 && !(this.kindOf(m,creation) == NodeKind.MemberCallExpression && this.builtin(m,creation)) && !this.nativeCall(m,creation)) return false; } return true;
     }
     if (this.synchronousCallbacks(module,id).length > 0) return false;
-    const n: AstNode = this.node(module,id);
+    const n: rc<AstNode> = this.node(module,id);
     const member: number = this.member(module,id); if (member >= 0 && this.binding.symbols[member].kind == "UnionVariant") return true;
     if (this.helper(module,id) != "") return true;
     if (n.kind == NodeKind.NewExpression && this.checked.files[module].selected[id] < 0) return true;
@@ -278,7 +286,7 @@ export class EffectAnalyzer {
     } return false;
   }
   unionReceiver(module: number, id: number): number {
-    const n: AstNode = this.node(module,id);
+    const n: rc<AstNode> = this.node(module,id);
     if (n.kind != NodeKind.MemberExpression && n.kind != NodeKind.MemberCallExpression) return -1;
     const object: number = bindingChild(n,EdgeRole.Object);
     for (const part of splitTypes(memoryValue(this.receiver(module,id)),"|")) {
@@ -295,7 +303,7 @@ export class EffectAnalyzer {
     return selected >= 0 && this.childOf(selectedModule,selected,EdgeRole.Body) >= 0 && this.functionIndex(selectedModule,selected) >= 0;
   }
   callTargets(module: number, id: number): number[] {
-    let result: number[] = []; const n: AstNode = this.node(module,id);
+    let result: number[] = []; const n: rc<AstNode> = this.node(module,id);
     if (this.suspensionNode(module,id)) {
       for (const source of this.taskSources(module,this.taskOperand(module,id))) {
         if (source < 0) continue; const m: number = this.sourceModule(source);
@@ -343,7 +351,7 @@ export class EffectAnalyzer {
       if (this.binding.files[m].nodeScopes[id] >= 0 && isCallableNodeKind(this.kindOf(m,id))) {
         let summary: EffectSummary = new EffectSummary(m,id); summary.unknown = !this.implemented(m,id); summary.external = this.opaque(m,id) || !this.implemented(m,id) || this.native(m,id);
         for (const e of this.node(m,id).edges) if (e.role == EdgeRole.Params) summary.parameters.push(this.binding.files[m].declarations[e.node]);
-        this.functionIndices[m][id] = this.summaries.length; this.summaries.push(summary);
+        this.functionIndices[this.vertex(m,id)] = this.summaries.length; this.summaries.push(summary);
       }
     }
     const bodyCount: number = this.summaries.length;
@@ -358,6 +366,7 @@ export class EffectAnalyzer {
       const s = this.summaries[summaryId]; if (s.phase == "creation") continue; if (!s.unknown) this.addTarget(this.vertex(s.module,s.node),summaryId);
       const sid: number = this.binding.files[s.module].declarations[s.node]; if (sid >= 0 && !s.unknown) this.addTarget(this.symbol(sid),summaryId);
       for (const parameter of s.parameters) {
+        if (parameter >= 0 && this.originIndex[parameter] < 0) { this.originIndex[parameter] = this.originCount; this.originCount = this.originCount+1; }
         this.addOrigin(this.symbol(parameter),parameter);
         const p = this.binding.symbols[parameter]; const value: number = this.childOf(p.module,p.node,EdgeRole.DefaultValue);
         if (value >= 0) this.addEdge(this.vertex(p.module,value),this.symbol(parameter),true);
@@ -366,7 +375,7 @@ export class EffectAnalyzer {
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.checked.files[m].types.length; id = id + 1) {
       if (id == 0 && this.trace) progressDetail("frontend: effect module "+numberToString(m));
       const scope: number = this.binding.files[m].nodeScopes[id]; if (scope < 0) continue;
-      const n: AstNode = this.node(m,id); const vertex: number = this.vertex(m,id); const owner: number = this.executionOwner(m,id);
+      const n: rc<AstNode> = this.node(m,id); const vertex: number = this.vertex(m,id); const owner: number = this.executionOwner(m,id);
       if (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) != "true") {
         const sid: number = this.binding.files[m].declarations[bindingChild(n,EdgeRole.Binding)];
         if (sid >= 0) this.addEdge(this.vertex(m,bindingChild(n,EdgeRole.Iterable)),this.symbol(sid),true);
@@ -401,12 +410,12 @@ export class EffectAnalyzer {
         }
       }
       if (n.kind == NodeKind.ObjectLiteralExpression) for (const e of n.edges) if (e.role == EdgeRole.Properties) {
-        const property: AstNode = this.node(m,e.node); const value: number = this.vertex(m,bindingChild(property,EdgeRole.Value));
+        const property: rc<AstNode> = this.node(m,e.node); const value: number = this.vertex(m,bindingChild(property,EdgeRole.Value));
         this.addEdge(value,vertex,true); const member: number = this.fieldOf(m,id,property.get(AttributeKind.Key)); if (member >= 0) this.addEdge(value,this.symbol(member),true);
       }
-      if ([NodeKind.ArrayLiteralExpression,NodeKind.IndexExpression,NodeKind.TernaryExpression,NodeKind.AsExpression,NodeKind.SatisfiesExpression,NodeKind.NamedArgumentExpression,NodeKind.SpreadElement].includes(n.kind)) for (const e of n.edges) if (e.role != EdgeRole.Condition && e.role != EdgeRole.Index) this.addEdge(this.vertex(m,e.node),vertex,true);
+      if (n.kind == NodeKind.ArrayLiteralExpression || n.kind == NodeKind.IndexExpression || n.kind == NodeKind.TernaryExpression || n.kind == NodeKind.AsExpression || n.kind == NodeKind.SatisfiesExpression || n.kind == NodeKind.NamedArgumentExpression || n.kind == NodeKind.SpreadElement) for (const e of n.edges) if (e.role != EdgeRole.Condition && e.role != EdgeRole.Index) this.addEdge(this.vertex(m,e.node),vertex,true);
       if (n.kind == NodeKind.ClassField) { const value: number = bindingChild(n,EdgeRole.DefaultValue); const sid: number = this.binding.files[m].declarations[id]; if (value >= 0 && sid >= 0) this.addEdge(this.vertex(m,value),this.symbol(sid),true); }
-      if (["move","optionalSome","optionalValueOr","optionalOrElse","resultOk","resultErr","resultValueOr","ok","err"].includes(this.helper(m,id))) for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.addEdge(this.vertex(m,edge.node),vertex,true);
+      if (n.kind == NodeKind.CallExpression && ["move","optionalSome","optionalValueOr","optionalOrElse","resultOk","resultErr","resultValueOr","ok","err"].includes(this.helper(m,id))) for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.addEdge(this.vertex(m,edge.node),vertex,true);
       if ((n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression) && this.member(m,id) >= 0 && this.binding.symbols[this.member(m,id)].kind == "UnionVariant") for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.addEdge(this.vertex(m,edge.node),vertex,true);
       if (n.kind == NodeKind.MemberCallExpression && ["Optional","Result"].includes(genericBase(memoryValue(this.receiver(m,id))))) {
         if (["value","valueOr","error","orElse"].includes(n.get(AttributeKind.Method))) { this.addEdge(this.vertex(m,bindingChild(n,EdgeRole.Object)),vertex,true); for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.addEdge(this.vertex(m,edge.node),vertex,true); }
@@ -580,8 +589,8 @@ export class EffectAnalyzer {
       // Sin copiar el nodo: solo se lee su clase, atributos e hijos (#344).
       const kind: NodeKind = this.kindOf(m,id);
       const helper: string = this.helper(m,id);
-      if (nativeBuiltinSignatures(helper).length > 0 && !["numberToString"].includes(helper)) this.summaries[owner].external = true;
-      if (["print","printError","write","writeError","spawn"].includes(helper)) this.summaries[owner].external = true;
+      if (helper != "" && helper != "numberToString" && nativeBuiltinSignatures(helper).length > 0) this.summaries[owner].external = true;
+      if (helper != "" && ["print","printError","write","writeError","spawn"].includes(helper)) this.summaries[owner].external = true;
       if (kind == NodeKind.MemberCallExpression) {
         const receiver: string = this.receiver(m,id);
         if (["Server","Response","Request","Timer","HttpClientResponse"].includes(receiver)) this.summaries[owner].external = true;
@@ -595,7 +604,7 @@ export class EffectAnalyzer {
         if (parent >= 0) writeOnly = this.kindOf(m,parent) == NodeKind.AssignmentExpression && this.childOf(m,parent,EdgeRole.Target) == id;
         if (!writeOnly) this.addEffect(owner,this.reference(m,id),"read");
       }
-      if ([NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(kind)) {
+      if (kind == NodeKind.CallExpression || kind == NodeKind.MemberCallExpression) {
         const params: string[] = functionParams(this.checked.files[m].signatures[id]); let at: number = 0;
         for (const edge of this.graph.modules[m].cached.result.ast.nodes[id].edges) if (edge.role == EdgeRole.Args) { const p: number = argumentParameter(this.checked.files[m],edge.node,at); if (p < params.length && memoryMode(params[p]) == "ref") this.addEffect(owner,this.root(m,edge.node),"write"); at = at+1; }
       }
@@ -604,7 +613,7 @@ export class EffectAnalyzer {
         this.addEffect(owner,this.root(m,this.taskOperand(m,id)),"move");
         for (const source of this.taskSources(m,this.taskOperand(m,id))) if (source >= 0) { const sourceModule: number = this.sourceModule(source); if (this.helper(sourceModule,source-this.offsets[sourceModule]) == "sleep") this.summaries[owner].external = true; }
       }
-      if (this.helper(m,id) == "move") this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Args)),"move");
+      if (helper == "move") this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Args)),"move");
       if (kind == NodeKind.MemberCallExpression && (["push","pop","sort","shift","unshift","reverse","fill","splice","set","add","delete","clear"].includes(this.attributeOf(m,id,AttributeKind.Method)) || (this.attributeOf(m,id,AttributeKind.Method) == "take" && genericBase(memoryValue(this.checked.files[m].types[this.childOf(m,id,EdgeRole.Object)])) == "Optional"))) this.addEffect(owner,this.root(m,this.childOf(m,id,EdgeRole.Object)),"write");
       if (kind == NodeKind.ReturnStatement) { const value: number = this.childOf(m,id,EdgeRole.Value); if (value >= 0) for (const origin of this.points[this.vertex(m,value)].origins) if (!this.summaries[owner].returned.includes(origin)) this.summaries[owner].returned.push(origin); }
       if (kind == NodeKind.VariableDeclaration || kind == NodeKind.UsingDeclaration) {

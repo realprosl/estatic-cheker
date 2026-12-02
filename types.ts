@@ -2,6 +2,8 @@
 // so identically named declarations from separate modules never coincide.
 export function splitTypes(text: string, separator: string): string[] {
   if ((separator == "|" || separator == "&") && functionClose(text) >= 0) { let callable: string[] = [text]; return callable; }
+  // Lo normal es que no haya separador: sin recorrer el texto con la pila de paréntesis.
+  if (text != "" && text.indexOf(separator,0) < 0) { let whole: string[] = [separator == "|" || separator == "&" ? ungroupElement(text.trim()) : text.trim()]; return whole; }
   let result: string[] = []; let round: number = 0; let square: number = 0; let angle: number = 0; let start: number = 0;
   // Códigos en vez de charAt: sin un string por carácter (#344). El separador
   // es siempre de un carácter ("|", "&", ",").
@@ -42,7 +44,8 @@ export function argumentType(text: string, spread: boolean): string {
   if (!array.endsWith("[]")) return "";
   return spread ? array : semanticElement(array);
 }
-export function numericType(text: string): boolean { return ["number","i8","u8","i16","u16","i32","u32","i64","u64","f32","f64"].includes(text); }
+const numericNames: string[] = ["number","i8","u8","i16","u16","i32","u32","i64","u64","f32","f64"];
+export function numericType(text: string): boolean { return text.length <= 6 && numericNames.includes(text); }
 // #241: los typed arrays y su tipo de elemento en el dialecto.
 export function typedArrayElement(text: string): string {
   const names: string[] = ["Int8Array","Uint8Array","Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array"];
@@ -61,7 +64,8 @@ export function bytesMutates(receiver: string, method: string): boolean {
   if (typedArrayElement(receiver) != "") return method == "fill" || method == "set";
   return receiver == "DataView" && method.startsWith("set") && dataViewAccessor(method) != "";
 }
-export function primitiveType(text: string): boolean { return numericType(text) || ["string","boolean","void","symbol","never","bigint"].includes(text); }
+const primitiveNames: string[] = ["string","boolean","void","symbol","never","bigint"];
+export function primitiveType(text: string): boolean { return text.length <= 7 && (numericType(text) || primitiveNames.includes(text)); }
 
 // Un literal usado como tipo se codifica como `$lit:<tipo>=<valor>`. El
 // prefijo no puede colisionar con un identificador porque el lexer solo
@@ -152,13 +156,18 @@ export function replaceType(text: string, from: string, to: string): string {
   } return result;
 }
 
+const memoryModes: string[] = ["ptr","constPtr","ref","constRef","readonly","rc","constRc"];
 export function memoryMode(text: string): string {
-  for (const name of ["ptr","constPtr","ref","constRef","readonly","rc","constRc"]) if (text.startsWith(name + "<") && text.endsWith(">")) {
-    let depth: number = 0;
-    for (let at: number = name.length; at < text.length; at = at + 1) {
-      if (text.charAt(at) == "<") depth = depth + 1;
-      if (text.charAt(at) == ">") { depth = depth - 1; if (depth == 0) return at == text.length - 1 ? name : ""; }
-    }
+  // Se consulta por cada expresión: lo normal es descartarlo con dos caracteres.
+  const size: number = text.length; if (size < 4 || text.charCodeAt(size - 1) != 62) return "";
+  const first: number = text.charCodeAt(0); if (first != 112 && first != 99 && first != 114) return "";
+  const open: number = text.indexOf("<",0); if (open < 2 || open > 8) return "";
+  const name: string = text.slice(0,open); if (!memoryModes.includes(name)) return "";
+  let depth: number = 0;
+  for (let at: number = open; at < size; at = at + 1) {
+    const code: number = text.charCodeAt(at);
+    if (code == 60) depth = depth + 1;
+    if (code == 62) { depth = depth - 1; if (depth == 0) return at == size - 1 ? name : ""; }
   } return "";
 }
 export function memoryInner(text: string): string { const mode: string = memoryMode(text); return mode == "" ? text : text.slice(mode.length+1,text.length-1); }
@@ -230,8 +239,9 @@ export function genericBase(text: string): string {
   const open: number = text.indexOf("<",0); if (open <= 0 || !text.endsWith(">")) return "";
   let depth: number = 0;
   for (let at: number = open; at < text.length; at = at + 1) {
-    if (text.charAt(at) == "<") depth = depth + 1;
-    if (text.charAt(at) == ">" && text.charAt(at-1) != "=") { depth = depth - 1; if (depth == 0 && at != text.length-1) return ""; }
+    const code: number = text.charCodeAt(at);
+    if (code == 60) depth = depth + 1;
+    if (code == 62 && text.charCodeAt(at-1) != 61) { depth = depth - 1; if (depth == 0 && at != text.length-1) return ""; }
   }
   return depth == 0 ? text.slice(0,open) : "";
 }

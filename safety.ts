@@ -74,11 +74,11 @@ export class SafetyAnalyzer {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; effects: EffectAnalyzer; arguments: SafetyArgument[];
   offsets: number[]; nodes: number; edges: SafetyEdge[]; seeds: number[]; escapes: EscapeSite[]; owners: number[]; trace: boolean; resourceTypes: Map<string,boolean>; resourceIndex: ResourceFields; valueTypes: Map<string,boolean>; carrierTypes: Map<string,boolean>; plainTypes: Map<string,boolean>; defaultReads: Map<number,boolean>; valueDefaults: Map<number,boolean>;
   substitutions: string[]; substitutionTypes: string[]; memoryPath: string[]; borrowSources: number[]; leases: BorrowLease[]; breaks: SafetyState[]; continues: SafetyState[]; returns: SafetyState[]; sites: SafetyCallSite[];
-  visits: number; crossContracts: number; rootModule: number; deferFlow: boolean; flowFailed: boolean; bodyDeps: Map<number,boolean>; collectFlow:boolean; findings:FlowFinding[]; moveLines: number[];
+  visits: number; traceContracts: boolean; crossContracts: number; rootModule: number; deferFlow: boolean; flowFailed: boolean; bodyDeps: Map<number,boolean>; collectFlow:boolean; findings:FlowFinding[]; moveLines: number[];
   // Índices para no recorrer todos los símbolos en cada llamada analizada:
   // símbolos de cada función (por vértice, en orden de sid) y nodos que son
   // ClassField. Se construyen en el primer uso.
-  indexed: boolean; ownedStart: number[]; ownedSymbols: number[]; classFieldNodes: boolean[];
+  fieldScopes: number[]; indexed: boolean; ownedStart: number[]; ownedSymbols: number[]; classFieldNodes: boolean[];
   // Campos de instancia por ámbito de clase, en orden de sid.
   fieldStart: number[]; fieldSymbols: number[];
   // Visibilidad: símbolos exportados y referencias de tipo por nodo (vértice).
@@ -91,8 +91,8 @@ export class SafetyAnalyzer {
     for (const s of binding.symbols) this.borrowSources.push(-1);
     this.owners = []; for (const scope of binding.scopes) this.owners.push(-2); this.trace = false; this.resourceTypes = new Map<string,boolean>(); this.resourceIndex = new ResourceFields(); this.valueTypes = new Map<string,boolean>(); this.carrierTypes = new Map<string,boolean>(); this.plainTypes = new Map<string,boolean>();
     this.defaultReads = new Map<number,boolean>(); this.valueDefaults = new Map<number,boolean>();
-    this.visits = 0; this.rootModule = -1; this.deferFlow = false; this.flowFailed = false; this.bodyDeps = new Map<number,boolean>(); this.crossContracts = environment("ESTATIC_FLOW_CONTRACTS") == "2" ? 2 : environment("ESTATIC_FLOW_CONTRACTS") == "1" ? 1 : 0; this.collectFlow=false;this.findings=[];
-    this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
+    this.visits = 0; this.traceContracts = environment("ESTATIC_FLOW_CONTRACTS_TRACE") == "1"; this.rootModule = -1; this.deferFlow = false; this.flowFailed = false; this.bodyDeps = new Map<number,boolean>(); this.crossContracts = environment("ESTATIC_FLOW_CONTRACTS") == "2" ? 2 : environment("ESTATIC_FLOW_CONTRACTS") == "1" ? 1 : 0; this.collectFlow=false;this.findings=[];
+    this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
     this.visibilityIndexed = false; this.publicSymbols = []; this.typeRefStart = []; this.typeRefs = [];
   }
@@ -122,7 +122,7 @@ export class SafetyAnalyzer {
     for (let sid: number = 0; sid < fieldScope.length; sid = sid + 1) this.fieldSymbols.push(-1);
     for (let sid: number = 0; sid < fieldScope.length; sid = sid + 1) if (fieldScope[sid] >= 0) { this.fieldSymbols[next[fieldScope[sid]]] = sid; next[fieldScope[sid]] = next[fieldScope[sid]] + 1; }
   }
-  node(module: number, id: number): AstNode { return this.graph.modules[module].cached.result.ast.nodes[id]; }
+  node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
   // Lecturas de un nodo sin copiarlo: node() devuelve una copia del AstNode
   // (atributos, aristas y tokens) en cada llamada.
   kindOf(module: number, id: number): NodeKind { return this.graph.modules[module].cached.result.ast.nodes[id].kind; }
@@ -160,7 +160,7 @@ export class SafetyAnalyzer {
   directRoot(module: number, id: number): number {
     let at: number = id;
     while (at >= 0) {
-      const n: AstNode = this.node(module,at);
+      const n: rc<AstNode> = this.node(module,at);
       if (n.kind == NodeKind.IdentifierExpression) return this.reference(module,at);
       if (n.kind == NodeKind.NamedArgumentExpression) at = bindingChild(n,EdgeRole.Value);
       else if (n.kind == NodeKind.SpreadElement) at = bindingChild(n,EdgeRole.Expression);
@@ -172,7 +172,7 @@ export class SafetyAnalyzer {
   root(module: number, id: number): number {
     let at: number = id;
     while (at >= 0) {
-      const n: AstNode = this.node(module,at);
+      const n: rc<AstNode> = this.node(module,at);
       if (n.kind == NodeKind.IdentifierExpression) {
         let sid: number = this.reference(module,at); let remaining: number = this.binding.symbols.length;
         while (sid >= 0 && remaining > 0) {
@@ -193,7 +193,7 @@ export class SafetyAnalyzer {
   projectionKey(module: number, id: number): string {
     let at: number = id; let currentModule: number = module; let suffix: string = "";
     for (let remaining: number = 0; remaining < 128 && at >= 0; remaining = remaining + 1) {
-      const n: AstNode = this.node(currentModule,at);
+      const n: rc<AstNode> = this.node(currentModule,at);
       if (n.kind == NodeKind.IdentifierExpression) {
         const sid: number = this.reference(currentModule,at); if (sid < 0) return ""; let substituted: boolean = false;
         if (this.borrowedSymbol(sid) || this.binding.symbols[sid].kind == "receiver") {
@@ -211,7 +211,7 @@ export class SafetyAnalyzer {
       if (n.kind == NodeKind.MemberExpression) {
         const member: number = this.result.files[currentModule].members[at]; suffix = "/f" + (member >= 0 ? numberToString(member) : n.get(AttributeKind.Member)) + suffix; at = bindingChild(n,EdgeRole.Object);
       } else if (n.kind == NodeKind.IndexExpression) {
-        const index: AstNode = this.node(currentModule,bindingChild(n,EdgeRole.Index)); let key: string = "*";
+        const index: rc<AstNode> = this.node(currentModule,bindingChild(n,EdgeRole.Index)); let key: string = "*";
         if (index.kind == NodeKind.LiteralExpression && index.get(AttributeKind.LiteralType) == "number") { const value = nativeNumericLiteral(index.get(AttributeKind.Raw)); if (value.valid) key = "i" + numberToString(value.value); }
         suffix = "/" + key + suffix; at = bindingChild(n,EdgeRole.Object);
       } else if (n.kind == NodeKind.NamedArgumentExpression) at = bindingChild(n,EdgeRole.Value);
@@ -251,7 +251,7 @@ export class SafetyAnalyzer {
     return true;
   }
   projection(module: number, id: number): boolean {
-    const parent: number = this.binding.files[module].parents[id]; if (parent < 0) return false; const n: AstNode = this.node(module,parent);
+    const parent: number = this.binding.files[module].parents[id]; if (parent < 0) return false; const n: rc<AstNode> = this.node(module,parent);
     return [NodeKind.MemberExpression,NodeKind.IndexExpression].includes(n.kind) && bindingChild(n,EdgeRole.Object) == id;
   }
   edge(source: number, target: number): void { if (source >= 0 && target >= 0) this.edges.push(new SafetyEdge(source,target)); }
@@ -260,6 +260,14 @@ export class SafetyAnalyzer {
     const result: boolean = this.carrierInner(text,seen);
     if (seen.length == 0) { if (result) this.carrierTypes.set(text,true); else this.plainTypes.set(text,true); }
     return result;
+  }
+  // Ámbito de los miembros de cada clase, interfaz o unión (por vértice de su nodo).
+  indexFieldScopes(): void {
+    for (let at: number = 0; at < this.nodes; at = at+1) this.fieldScopes.push(-1);
+    for (let scope: number = 0; scope < this.binding.scopes.length; scope = scope+1) {
+      const item = this.binding.scopes[scope]; if (item.module < 0 || item.node < 0) continue;
+      if (item.kind == "ClassDeclaration" || item.kind == "InterfaceDeclaration" || item.kind == "TypeAliasDeclaration") this.fieldScopes[this.offsets[item.module]+item.node] = scope;
+    }
   }
   carrierInner(text: string, seen: number[]): boolean {
     if (functionClose(text) >= 0) return true;
@@ -275,14 +283,16 @@ export class SafetyAnalyzer {
     const sid: number = canonicalSymbol(text);
     if (sid >= 0 && sid < this.binding.symbols.length) {
       if (seen.includes(sid)) return false; let next: number[] = seen; next.push(sid);
-      const s: BindingSymbol = this.binding.symbols[sid];
+      const s: rc<BindingSymbol> = this.binding.symbols[sid];
       if (s.kind == "UnionDeclaration") for (const edge of this.node(s.module,s.node).edges) if (edge.role == EdgeRole.Variants) {
         const variant: number = this.binding.files[s.module].declarations[edge.node];
         if (variant >= 0) for (const payload of functionParams(this.result.symbolTypes[variant])) if (this.carrier(payload,next)) return true;
       }
-      for (let member: number = 0; member < this.binding.symbols.length; member = member + 1) {
-        const f: BindingSymbol = this.binding.symbols[member];
-        if (f.module == s.module && f.scope >= 0 && this.binding.scopes[f.scope].node == s.node && (f.kind == "ClassField" || f.kind == "InterfaceField")) if (this.carrier(this.result.symbolTypes[member],next)) return true;
+      if (this.fieldScopes.length == 0) this.indexFieldScopes();
+      const scope: number = s.module >= 0 && s.node >= 0 ? this.fieldScopes[this.offsets[s.module]+s.node] : -1;
+      if (scope >= 0) for (const member of this.binding.scopes[scope].symbols) {
+        const f: rc<BindingSymbol> = this.binding.symbols[member];
+        if ((f.kind == "ClassField" || f.kind == "InterfaceField")) if (this.carrier(this.result.symbolTypes[member],next)) return true;
       }
     } return false;
   }
@@ -305,7 +315,7 @@ export class SafetyAnalyzer {
     if (id >= 0 && this.transferType(this.result.files[module].types[id]) && !this.freshTransfer(module,id)) this.report(module,id,"E4101: transferir ownership requiere move(lvalue), también tras sustitución genérica");
   }
   freshTransfer(module: number, id: number): boolean {
-    const n: AstNode = this.node(module,id);
+    const n: rc<AstNode> = this.node(module,id);
     if ([NodeKind.AsExpression,NodeKind.SpreadElement].includes(n.kind)) return this.freshTransfer(module,bindingChild(n,EdgeRole.Expression));
     if (n.kind == NodeKind.SatisfiesExpression) return this.freshTransfer(module,bindingChild(n,EdgeRole.Operand));
     return [NodeKind.AwaitExpression,NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression,NodeKind.ArrayLiteralExpression,NodeKind.ObjectLiteralExpression,NodeKind.TernaryExpression].includes(n.kind);
@@ -351,7 +361,7 @@ export class SafetyAnalyzer {
   }
   memoryContracts(): void {
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid + 1) {
-      const s: BindingSymbol = this.binding.symbols[sid]; if ((s.module) < 0 || (s.node) < 0 || s.target >= 0) continue;
+      const s: rc<BindingSymbol> = this.binding.symbols[sid]; if ((s.module) < 0 || (s.node) < 0 || s.target >= 0) continue;
       const text: string = this.result.symbolTypes[sid];
       if (s.kind == "Parameter") this.memoryType(s.module,s.node,text,"parameter");
       else if (localBinding(s.kind)) this.memoryType(s.module,s.node,text,this.owner(s.scope) < 0 ? "global" : "local");
@@ -361,7 +371,7 @@ export class SafetyAnalyzer {
       else if (callableBinding(s.kind)) this.memoryType(s.module,s.node,text,"firma");
     }
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
-      const n: AstNode = this.node(m,id); const sid: number = this.binding.files[m].declarations[id];
+      const n: rc<AstNode> = this.node(m,id); const sid: number = this.binding.files[m].declarations[id];
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
       if ((n.kind == NodeKind.ForOfStatement || n.kind == NodeKind.ForInStatement) && n.get(AttributeKind.Await) != "true") {
         const source: number = bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target); const root: number = this.root(m,source);
@@ -424,7 +434,7 @@ export class SafetyAnalyzer {
     let captured = new Map<string,boolean>(); for (const c of this.result.captures) captured.set(numberToString(c.module)+":"+numberToString(c.closure)+":"+numberToString(c.symbol),true);
     for (const r of this.binding.references) {
       if (r.deferred || r.space != "value" || (r.target) < 0) continue;
-      const s: BindingSymbol = this.binding.symbols[r.target];
+      const s: rc<BindingSymbol> = this.binding.symbols[r.target];
       if ((s.module) < 0 || (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) || (this.owner(s.scope) < 0 && s.scope == this.binding.files[s.module].scope)) continue;
       let scope: number = r.scope;
       while (scope >= 0 && scope != s.scope) {
@@ -448,7 +458,7 @@ export class SafetyAnalyzer {
         let scope: number = this.binding.files[capture.module].nodeScopes[id]; let inside: boolean = false;
         while (scope >= 0) { if (scope == closureScope) inside = true; scope = this.binding.scopes[scope].parent; }
         if (!inside) continue;
-        const n: AstNode = this.node(capture.module,id); let target: number = -1;
+        const n: rc<AstNode> = this.node(capture.module,id); let target: number = -1;
         if (n.kind == NodeKind.AssignmentExpression || n.kind == NodeKind.CompoundAssignmentExpression || n.kind == NodeKind.UpdateExpression || n.kind == NodeKind.DeleteStatement) target = bindingChild(n,EdgeRole.Target);
         else if (n.kind == NodeKind.MemberCallExpression && this.mutating(capture.module,id)) target = bindingChild(n,EdgeRole.Object);
         if (target >= 0 && this.root(capture.module,target) == capture.symbol) mutates = true;
@@ -459,7 +469,7 @@ export class SafetyAnalyzer {
     for (let c: number = 0; c < this.result.captures.length; c = c + 1) if (this.seeds.includes(this.vertex(this.result.captures[c].module,this.result.captures[c].closure))) this.result.captures[c].mode = "reference";
   }
   mutating(module: number, id: number): boolean {
-    const n: AstNode = this.node(module,id); if (n.kind != NodeKind.MemberCallExpression) return false;
+    const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberCallExpression) return false;
     if (["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) return true;
     if (n.get(AttributeKind.Method) == "take" && genericBase(memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)])) == "Optional") return true;
     if (["Map","Set"].includes(genericBase(memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)])))) return ["set","add","delete","clear"].includes(n.get(AttributeKind.Method));
@@ -471,13 +481,13 @@ export class SafetyAnalyzer {
     if (this.result.effects.length == 0) {
       let work: number[] = [target];
       while (work.length > 0) {
-        const nodeId: number = work[work.length-1]; const item: AstNode = this.node(targetModule,nodeId); work.pop();
+        const nodeId: number = work[work.length-1]; const item: rc<AstNode> = this.node(targetModule,nodeId); work.pop();
         let at: number = -1;
         if (item.kind == NodeKind.AssignmentExpression || item.kind == NodeKind.CompoundAssignmentExpression || item.kind == NodeKind.UpdateExpression) at = bindingChild(item,EdgeRole.Target);
         else if (item.kind == NodeKind.MemberCallExpression) at = bindingChild(item,EdgeRole.Object);
         else if (this.helper(targetModule,nodeId) == "move") at = bindingChild(item,EdgeRole.Args);
         while (at >= 0) {
-          const receiver: AstNode = this.node(targetModule,at);
+          const receiver: rc<AstNode> = this.node(targetModule,at);
           if (receiver.kind == NodeKind.IdentifierExpression && receiver.get(AttributeKind.Name) == "this") return true;
           if (receiver.kind != NodeKind.MemberExpression && receiver.kind != NodeKind.IndexExpression) break;
           at = bindingChild(receiver,EdgeRole.Object);
@@ -499,7 +509,7 @@ export class SafetyAnalyzer {
     let stores: LifetimeStore[] = [];
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
-      const n: AstNode = this.node(m,id); const vertex: number = this.vertex(m,id);
+      const n: rc<AstNode> = this.node(m,id); const vertex: number = this.vertex(m,id);
       if (n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression) for (const target of this.effects.callTargets(m,id)) if (this.effects.asynchronous(target)) {
         const summary = this.effects.summaries[target]; let position: number = 0;
         for (const edge of this.node(summary.module,summary.node).edges) if (edge.role == EdgeRole.Params) {
@@ -649,16 +659,16 @@ export class SafetyAnalyzer {
     }
     this.indexVisibility(); const v: number = module >= 0 && module < this.offsets.length && id >= 0 ? this.vertex(module,id) : this.nodes; const refEnd: number = v < this.nodes ? this.typeRefStart[v + 1] : 0;
     for (let at: number = v < this.nodes ? this.typeRefStart[v] : 0; at < refEnd; at = at + 1) { const ref = this.binding.references[this.typeRefs[at]];
-      const s: BindingSymbol = this.binding.symbols[ref.target];
+      const s: rc<BindingSymbol> = this.binding.symbols[ref.target];
       if (s.kind == "TypeAliasDeclaration" && !this.isPublic(ref.target)) this.report(module,id,"E4401: la API pública expone el alias privado '" + s.name + "'");
       if (["ClassDeclaration","InterfaceDeclaration","UnionDeclaration","EnumDeclaration"].includes(s.kind) && !this.isPublic(ref.target)) this.report(module,id,"E4401: la API pública expone el tipo privado '" + s.name + "'");
     }
   }
   publicSurface(module: number, id: number): void {
-    const n: AstNode = this.node(module,id); const sid: number = this.binding.files[module].declarations[id];
+    const n: rc<AstNode> = this.node(module,id); const sid: number = this.binding.files[module].declarations[id];
     this.publicType(module,id,isCallableNodeKind(n.kind) ? this.result.files[module].types[id] : sid >= 0 ? this.result.symbolTypes[this.origin(sid)] : this.result.files[module].types[id]);
     for (const edge of n.edges) if ([EdgeRole.Params,EdgeRole.TypeParameters,EdgeRole.Fields,EdgeRole.Methods,EdgeRole.Variants,EdgeRole.Bindings].includes(edge.role)) {
-      const child: AstNode = this.node(module,edge.node);
+      const child: rc<AstNode> = this.node(module,edge.node);
       if ((edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) && child.get(AttributeKind.Access) != "" && child.get(AttributeKind.Access) != "public") continue;
       this.publicSurface(module,edge.node);
     }
@@ -667,7 +677,7 @@ export class SafetyAnalyzer {
     let seen: number[] = [];
     for (const entry of this.binding.exports) {
       const sid: number = this.origin(entry.symbol); if (seen.includes(sid)) continue; seen.push(sid);
-      const s: BindingSymbol = this.binding.symbols[sid];
+      const s: rc<BindingSymbol> = this.binding.symbols[sid];
       if (s.module >= 0 && s.node >= 0 && (s.namespaceModule) < 0) for (const declaration of s.declarations) this.publicSurface(s.module,declaration);
     }
   }
@@ -702,7 +712,7 @@ export class SafetyAnalyzer {
     while (scope >= 0) {
       const current = this.binding.scopes[scope];
       if (current.kind == "function" || current.kind == "arrow") {
-        const owner: AstNode = this.node(current.module,current.node);
+        const owner: rc<AstNode> = this.node(current.module,current.node);
         return owner.kind == NodeKind.ClassMethod && owner.get(AttributeKind.Name) == "constructor" ? current.parent : -1;
       }
       scope = current.parent;
@@ -717,7 +727,7 @@ export class SafetyAnalyzer {
   }
   initializeFields(module: number, id: number, state: ref<SafetyState>): void {
     for (const sid of this.constructorFields(module,id)) {
-      const s = this.binding.symbols[sid]; const field: AstNode = this.node(s.module,s.node);
+      const s = this.binding.symbols[sid]; const field: rc<AstNode> = this.node(s.module,s.node);
       if (field.kind == NodeKind.Parameter || bindingChild(field,EdgeRole.DefaultValue) >= 0) this.putSlot(state,sid,1); else this.putSlot(state,sid,0);
     }
   }
@@ -725,7 +735,7 @@ export class SafetyAnalyzer {
     for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1) this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
   }
   constructorField(module: number, id: number): number {
-    const n: AstNode = this.node(module,id); if (n.kind != NodeKind.MemberExpression) return -1;
+    const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberExpression) return -1;
     const object: number = bindingChild(n,EdgeRole.Object);
     if (this.kindOf(module,object) != NodeKind.IdentifierExpression || this.attributeOf(module,object,AttributeKind.Name) != "this") return -1;
     const sid: number = this.result.files[module].members[id];
@@ -757,7 +767,7 @@ export class SafetyAnalyzer {
   }
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
     if (sid < 0 || (this.binding.symbols[sid].module) < 0) return;
-    const s: BindingSymbol = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
+    const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
     if (this.slot(state,sid) == 0) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
@@ -768,7 +778,7 @@ export class SafetyAnalyzer {
     if (this.borrowSources[sid] < 0) this.access(module,id,sid,"read");
   }
   callBorrows(module: number, id: number): void {
-    const n: AstNode = this.node(module,id); const params: string[] = functionParams(this.result.files[module].signatures[id]);
+    const n: rc<AstNode> = this.node(module,id); const params: string[] = functionParams(this.result.files[module].signatures[id]);
     const display: boolean = ["print","printError","write","writeError"].includes(this.helper(module,id)) || (n.kind == NodeKind.MemberCallExpression && this.result.files[module].types[bindingChild(n,EdgeRole.Object)] == "Console");
     const comparison: boolean = n.kind == NodeKind.MemberCallExpression && n.get(AttributeKind.Method) == "includes" && memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)]).endsWith("[]");
     let roots: number[] = []; let modes: string[] = []; let at: number = 0;
@@ -793,7 +803,7 @@ export class SafetyAnalyzer {
       if (borrowedType(expected) && root >= 0) this.access(module,arg,root,mode == "ref" ? "write" : "read");
       // #243: el objeto de un rc<T> es mutable aunque la variable sea const (como shared_ptr).
       if (mode == "ref" && root >= 0 && memoryMode(this.resolved(this.result.symbolTypes[root])) != "rc") {
-        const s: BindingSymbol = this.binding.symbols[root];
+        const s: rc<BindingSymbol> = this.binding.symbols[root];
         if (s.module >= 0 && localBinding(s.kind)) {
           const declaration: number = s.kind == "ArrayBinding" || s.kind == "ObjectBinding" ? this.binding.files[s.module].parents[s.node] : s.node;
           if (this.attributeOf(s.module,declaration,AttributeKind.Mutable) != "true") this.report(module,arg,"E4208: préstamo mutable de una constante");
@@ -863,7 +873,7 @@ export class SafetyAnalyzer {
     const declaration = this.effects.summaries[target];
     for (const edge of this.node(declaration.module,declaration.node).edges) if (edge.role == EdgeRole.Params) {
       const value: number = this.childOf(declaration.module,edge.node,EdgeRole.DefaultValue);
-      if (value >= 0) { const expression: AstNode = this.node(declaration.module,value);
+      if (value >= 0) { const expression: rc<AstNode> = this.node(declaration.module,value);
         const unary: number = expression.kind == NodeKind.UnaryExpression ? bindingChild(expression,EdgeRole.Operand) : -1;
         if (expression.kind != NodeKind.LiteralExpression && !(expression.kind == NodeKind.ArrayLiteralExpression && expression.edges.length == 0) && !(unary >= 0 && this.kindOf(declaration.module,unary) == NodeKind.LiteralExpression)) return true;
       }
@@ -876,21 +886,42 @@ export class SafetyAnalyzer {
     return false;
   }
   summaryReason(summaryId: number, reason: string): boolean {
+    // ESTATIC_FLOW_CONTRACTS_TRACE=1: por qué una llamada a otro módulo crea una dependencia de cuerpo.
+    if (this.traceContracts && this.rootModule >= 0 && this.effects.summaries[summaryId].module != this.rootModule) printError("flow-contract "+this.graph.modules[this.rootModule].file+" <- "+this.graph.modules[this.effects.summaries[summaryId].module].file+":"+this.attributeOf(this.effects.summaries[summaryId].module,this.effects.summaries[summaryId].node,AttributeKind.Name)+" "+reason);
     if (this.trace && (this.visits) < 40) { const summary = this.effects.summaries[summaryId]; progressDetail("frontend: precise "+this.graph.modules[summary.module].file+":"+this.attributeOf(summary.module,summary.node,AttributeKind.Name)+" "+reason); }
     return false;
   }
+  // Un parámetro constRef<T> de un T sin propiedad ni préstamos dentro está
+  // cubierto por el resumen: la función solo puede leerlo. La reproducción del
+  // cuerpo añadiría un préstamo de la raíz del argumento mientras dura la llamada,
+  // que solo importa si la función escribe en esa misma raíz.
+  readonlyArgument(summaryId: number, module: number, id: number, at: number, input: string): boolean {
+    if (memoryMode(input) != "constRef") return false;
+    const inner: string = memoryInner(input); if (memoryMode(inner) != "" || this.transferType(inner) || this.carrier(inner,[])) return false;
+    const summary = this.effects.summaries[summaryId];
+    if (summary.unknown || at >= summary.parameters.length || summary.parameters[at] < 0 || summary.retains.includes(summary.parameters[at])) return false;
+    // Declarado así: con un T genérico instanciado a constRef el cuerpo puede hacer más.
+    if (this.result.symbolTypes[summary.parameters[at]] != input) return false;
+    const argument: number = this.effects.actualInput(module,id,at); if (argument < 0) return false;
+    const root: number = this.root(module,argument); if (root < 0) return true;
+    for (const symbol of summary.writes) if (this.observable(summaryId,symbol,module,id) == root) return false;
+    return true;
+  }
   valueSummary(summaryId: number, module: number, id: number, state: constRef<SafetyState>): boolean {
-    const summary = this.effects.summaries[summaryId]; const call: AstNode = this.node(module,id);
+    const summary = this.effects.summaries[summaryId]; const call: rc<AstNode> = this.node(module,id);
     // Opaque calls still run unknown() through summary(); replaying a value-only
     // body cannot expose additional caller storage. Borrowed/resource inputs,
     // captures and defaults remain on the precise path below.
-    if (summary.invokes.length > 0 || summary.moves.length > 0 || call.kind == NodeKind.NewExpression) return this.summaryReason(summaryId,"effects invokes="+numberToString(summary.invokes.length)+" moves="+numberToString(summary.moves.length));
+    if (summary.invokes.length > 0 || summary.moves.length > 0 || (call.kind == NodeKind.NewExpression && summary.unknown)) return this.summaryReason(summaryId,"effects invokes="+numberToString(summary.invokes.length)+" moves="+numberToString(summary.moves.length));
     const frame: number = this.owner(this.binding.files[module].nodeScopes[id]);
     if (frame >= 0 && this.attributeOf(module,frame-this.offsets[module],AttributeKind.Name) == "constructor") {
       for (const field of this.constructorFields(module,id)) if (this.slot(state,field) != 1) return this.summaryReason(summaryId,"constructor fields pending");
     }
+    let parameterAt: number = -1;
     for (const input of functionParams(this.result.files[module].signatures[id])) {
+      parameterAt = parameterAt+1;
       const value: string = input.startsWith("...") ? input.slice(3,input.length) : input;
+      if (this.readonlyArgument(summaryId,module,id,parameterAt,value)) continue;
       if (borrowedType(value) || this.transferType(value) || this.carrier(value,[])) return this.summaryReason(summaryId,"parameter "+value);
     }
     const returns: string = this.result.files[module].types[id]; if (this.transferType(returns) || this.carrier(returns,[])) return this.summaryReason(summaryId,"result "+returns);
@@ -903,6 +934,8 @@ export class SafetyAnalyzer {
     for (const group of [summary.reads,summary.writes]) for (const symbol of group) {
       const root: number = this.observable(summaryId,symbol,module,id); if (root < 0) continue;
       const value: string = this.result.symbolTypes[root];
+      // Un constRef que se vuelve a pasar como constRef: leerlo es leer el original.
+      if (memoryMode(this.result.symbolTypes[symbol]) == "constRef" && this.borrowedSymbol(root) && this.borrowMode(root) == "constRef" && !this.transferType(memoryInner(value)) && !this.carrier(memoryInner(value),[])) { const at: number = summary.parameters.indexOf(symbol); if (at >= 0) continue; }
       // A method's receiver already denotes the caller's authorized handle.
       // summaryPosition preserves that expression, and summary() checks every
       // projected access. Other borrowed roots still require precise replay.
@@ -990,7 +1023,7 @@ export class SafetyAnalyzer {
   invoke(module: number, id: number, state: ref<SafetyState>, active: number[], repeat: boolean = true): void {
     if (this.effects.builtin(module,id)) return;
     if (repeat && this.effects.arrayCallback(module,id) >= 0) {
-      const n: AstNode = this.node(module,id); let object: number = bindingChild(n,EdgeRole.Object);
+      const n: rc<AstNode> = this.node(module,id); let object: number = bindingChild(n,EdgeRole.Object);
       if (object < 0 && this.effects.callbackInputs(module,id).length > 0) object = this.effects.callbackInputs(module,id)[0];
       const root: number = this.root(module,object);
       const leaseStart: number = this.leases.length;
@@ -1043,7 +1076,7 @@ export class SafetyAnalyzer {
     let classScope: number = this.binding.files[target.module].nodeScopes[target.node];
     while (classScope >= 0 && this.binding.scopes[classScope].kind != "ClassDeclaration") classScope = this.binding.scopes[classScope].parent;
     if (classScope >= 0) {
-      const scope = this.binding.scopes[classScope]; const declaration: AstNode = this.node(scope.module,scope.node); const object: number = this.childOf(module,id,EdgeRole.Object);
+      const scope = this.binding.scopes[classScope]; const declaration: rc<AstNode> = this.node(scope.module,scope.node); const object: number = this.childOf(module,id,EdgeRole.Object);
       const receiver: string = this.resolved(memoryValue(object >= 0 ? this.effects.receiver(module,id) : this.result.files[module].types[id])); const inputs: string[] = genericArguments(receiver); let at: number = 0;
       for (const edge of declaration.edges) if (edge.role == EdgeRole.TypeParameters) { if (at < inputs.length) { this.substitutions.push("@" + numberToString(this.binding.files[scope.module].declarations[edge.node])); this.substitutionTypes.push(inputs[at]); } at = at+1; }
     }
@@ -1113,7 +1146,7 @@ export class SafetyAnalyzer {
     while (this.substitutions.length > substitutionStart) { this.substitutions.pop(); this.substitutionTypes.pop(); }
   }
   constant(module: number, id: number): string {
-    if (id < 0) return "true"; const n: AstNode = this.node(module,id);
+    if (id < 0) return "true"; const n: rc<AstNode> = this.node(module,id);
     return n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "boolean" ? n.get(AttributeKind.Value) : "";
   }
   presence(module: number, id: number): string {
@@ -1123,7 +1156,7 @@ export class SafetyAnalyzer {
     return "";
   }
   expression(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
-    if (id < 0) return; const n: AstNode = this.node(module,id);
+    if (id < 0) return; const n: rc<AstNode> = this.node(module,id);
     if (this.substitutions.length > 0) {
       if (n.kind == NodeKind.AsExpression) {
         const source: string = this.result.files[module].types[bindingChild(n,EdgeRole.Expression)]; const target: string = this.result.files[module].types[id];
@@ -1132,7 +1165,7 @@ export class SafetyAnalyzer {
       if (n.kind == NodeKind.AssignmentExpression || n.kind == NodeKind.CompoundAssignmentExpression || n.kind == NodeKind.UpdateExpression) {
         let target: number = bindingChild(n,EdgeRole.Target);
         while (target >= 0) {
-          const current: AstNode = this.node(module,target); if (![NodeKind.MemberExpression,NodeKind.IndexExpression].includes(current.kind)) break;
+          const current: rc<AstNode> = this.node(module,target); if (![NodeKind.MemberExpression,NodeKind.IndexExpression].includes(current.kind)) break;
           const object: number = bindingChild(current,EdgeRole.Object);
           if (readonlyType(this.resolved(this.result.files[module].types[object]))) this.report(module,target,"E4300: escritura genérica a través de una vista readonly"); target = object;
         }
@@ -1214,7 +1247,7 @@ export class SafetyAnalyzer {
       const skipped: SafetyState = state;
       // El tipo de un new es "#sid" o "#sid<...>": la clase se lee del propio tipo.
       if (n.kind == NodeKind.NewExpression) { const sid: number = canonicalSymbol(this.result.files[module].types[id]); if (sid >= 0 && sid < this.binding.symbols.length) {
-        const s: BindingSymbol = this.binding.symbols[sid];
+        const s: rc<BindingSymbol> = this.binding.symbols[sid];
         if (s.kind == "ClassDeclaration") for (const edge of this.node(s.module,s.node).edges) if (edge.role == EdgeRole.Fields && this.attributeOf(s.module,edge.node,AttributeKind.IsStatic) != "true") this.expression(s.module,this.childOf(s.module,edge.node,EdgeRole.DefaultValue),state,active);
       } }
       for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.expression(module,edge.node,state,active);
@@ -1243,7 +1276,7 @@ export class SafetyAnalyzer {
     for (const edge of n.edges) this.expression(module,edge.node,state,active);
   }
   loop(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
-    const n: AstNode = this.node(module,id); const init: number = bindingChild(n,EdgeRole.Initializer); if (init >= 0) this.walk(module,init,state,active);
+    const n: rc<AstNode> = this.node(module,id); const init: number = bindingChild(n,EdgeRole.Initializer); if (init >= 0) this.walk(module,init,state,active);
     const iteration: boolean = n.kind == NodeKind.ForOfStatement || n.kind == NodeKind.ForInStatement;
     if (iteration) this.expression(module,bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target),state,active);
     if (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") { this.suspension(module,id); this.consumeTask(module,bindingChild(n,EdgeRole.Iterable),state); }
@@ -1271,7 +1304,7 @@ export class SafetyAnalyzer {
     state = exits; if (state.exit == "unreachable") state.exit = "return";
   }
   walk(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
-    if (id < 0 || state.exit != "") return; const n: AstNode = this.node(module,id);
+    if (id < 0 || state.exit != "") return; const n: rc<AstNode> = this.node(module,id);
     if (this.substitutions.length > 0) {
       if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && !borrowedType(this.result.files[module].types[id])) this.transferValue(module,bindingChild(n,EdgeRole.Initializer));
       if (n.kind == NodeKind.ReturnStatement) this.transferValue(module,bindingChild(n,EdgeRole.Value));
@@ -1289,7 +1322,7 @@ export class SafetyAnalyzer {
       const sid: number = this.binding.files[module].declarations[id]; if (sid >= 0) this.putSlot(state,sid,1); return;
     }
     if (n.kind == NodeKind.DeleteStatement) {
-      const target: AstNode = this.node(module,bindingChild(n,EdgeRole.Target)); const object: number = bindingChild(target,EdgeRole.Object);
+      const target: rc<AstNode> = this.node(module,bindingChild(n,EdgeRole.Target)); const object: number = bindingChild(target,EdgeRole.Object);
       this.expression(module,object,state,active); this.readPaths(module,object,state); this.expression(module,bindingChild(target,EdgeRole.Index),state,active); this.access(module,id,this.root(module,object),"write"); return;
     }
     if (n.kind == NodeKind.ExpressionStatement) {
@@ -1313,7 +1346,7 @@ export class SafetyAnalyzer {
       const entry: SafetyState = state; let falling: SafetyState = state; falling.exit = "unreachable";
       let exits: SafetyState = falling; let hasDefault: boolean = false; const breakStart: number = this.breaks.length;
       for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) {
-        const clause: AstNode = this.node(module,edge.node); if (clause.kind == NodeKind.DefaultClause) hasDefault = true;
+        const clause: rc<AstNode> = this.node(module,edge.node); if (clause.kind == NodeKind.DefaultClause) hasDefault = true;
         let body: SafetyState = this.join(entry,falling);
         for (const item of clause.edges) if (item.role == EdgeRole.Body) this.walk(module,item.node,body,active);
         for (let at: number = breakStart; at < this.breaks.length; at = at + 1) { const incoming = this.breaks[at]; exits = this.join(exits,incoming); }
@@ -1365,7 +1398,7 @@ export class SafetyAnalyzer {
       const record = records[m]; if (record.semanticKey == "" || record.id == "") return cache;
       cache.ids[m] = record.id; byId.set(record.id,m);
       cache.tokens[m] = contentHash("ets-flow-body-1|"+record.sourceHash+"|"+record.interfaceHash);
-      cache.keys[m] = contentHash("ets-flow-1|"+record.semanticKey+"|"+this.graph.analysisKey+"|"+numberToString(this.crossContracts));
+      cache.keys[m] = contentHash("ets-flow-2|"+record.semanticKey+"|"+this.graph.analysisKey+"|"+numberToString(this.crossContracts));
     }
     cache.enabled = true;
     for (let m: number = 0; m < count; m = m+1) {

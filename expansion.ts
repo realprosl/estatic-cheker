@@ -1,7 +1,7 @@
 import { progressDetail, contentHash } from "../platform/index";
 import { profileBegin, profileEnd } from "../analysis/index";
-import { AttributeKind, EdgeRole, NodeKind, AstNode, AstEdge, AstAttribute } from "../parser/index";
-import { ModuleGraph, LoadedFile, GeneratedSource, CachedSource, FileRecord } from "../modules/index";
+import { AttributeKind, EdgeRole, NodeKind, AstNode, AstEdge, AstAttribute, copyNode } from "../parser/index";
+import { ModuleGraph, claimGraph, ownModule, ownNode, LoadedFile, GeneratedSource, CachedSource, FileRecord } from "../modules/index";
 import { diagnosticAt, parseSource, SourceDiagnostic } from "../diag/index";
 import { bindProject, BindingResult, bindingChild, expandDerivedTypes } from "../binder/index";
 import { NativeChecker, checkProject } from "./checker";
@@ -15,8 +15,8 @@ export class FrontendProject {
 // Expansion owns a value copy of the graph. Cached source arenas are immutable.
 export class NativeExpansion {
   graph: ModuleGraph; binding: BindingResult; count: number;
-  constructor(graph: ModuleGraph) { this.graph = graph; this.binding = new BindingResult(); this.count = 0; }
-  node(module: number, id: number): AstNode { return this.graph.modules[module].cached.result.ast.nodes[id]; }
+  constructor(graph: ModuleGraph) { this.graph = graph; claimGraph(this.graph); this.binding = new BindingResult(); this.count = 0; }
+  node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
   decorated(module: number, id: number, name: string): boolean {
     for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Decorators && this.node(module,edge.node).get(AttributeKind.Name) == name) return true;
     return false;
@@ -40,7 +40,7 @@ export class NativeExpansion {
     for (const declaration of s.declarations) if (this.decorated(s.module,declaration,"etsgen")) return true;
     return false;
   }
-  set(n: ref<AstNode>, key: AttributeKind, value: string): void {
+  set(n: rc<AstNode>, key: AttributeKind, value: string): void {
     for (let a: number = 0; a < n.attributes.length; a = a+1) if (n.attributes[a].name == key) { n.attributes[a].value = value; return; }
     n.attr(key,value);
   }
@@ -56,7 +56,7 @@ export class NativeExpansion {
       const sid: number = this.lookup(scope,name);
       if (sid < 0) { this.report(module,call,"ETSGEN_GENERATED_HYGIENE","Captura no declarada: "+name); return false; }
       const s = this.binding.symbols[this.origin(sid)]; const invoke: boolean = definition && args.length > 1;
-      let replacement = new AstNode(invoke ? NodeKind.CallExpression : NodeKind.IdentifierExpression,n.start,n.end);
+      let replacement: rc<AstNode> = new AstNode(invoke ? NodeKind.CallExpression : NodeKind.IdentifierExpression,n.start,n.end);
       replacement.attr(invoke ? AttributeKind.Callee : AttributeKind.Name,name); replacement.attr(AttributeKind.GeneratedExternal,"true");
       if (definition) replacement.attr(AttributeKind.GeneratedDefinition,this.graph.modules[generatorModule].file);
       for (let a: number = 1; a < args.length; a = a+1) replacement.edge(EdgeRole.Args,args[a]);
@@ -78,7 +78,7 @@ export class NativeExpansion {
   hygiene(fragment: ref<ModuleGraph>, module: number, call: number, generatorModule: number, sourceId: string): boolean {
     const root: number = fragment.modules[0].cached.result.ast.root; let published: number[] = [];
     for (let id: number = 0; id < fragment.modules[0].cached.result.ast.nodes.length; id = id+1) {
-      let n = fragment.modules[0].cached.result.ast.nodes[id]; let edges: AstEdge[] = [];
+      let n = copyNode(fragment.modules[0].cached.result.ast.nodes[id]); let edges: AstEdge[] = [];
       if ([NodeKind.ImportDeclaration,NodeKind.ExportNamedDeclaration,NodeKind.ExportAllDeclaration,NodeKind.ExportDefaultDeclaration,NodeKind.ModuleHeaderDeclaration,NodeKind.RawCppExpression].includes(n.kind) || n.get(AttributeKind.Exported) == "true") { this.report(module,call,"ETSGEN_GENERATED_HYGIENE","El fragmento no admite imports, exports, cabeceras ni C++ opaco"); return false; }
       for (const edge of n.edges) {
         const decorator = fragment.modules[0].cached.result.ast.nodes[edge.node];
@@ -100,7 +100,7 @@ export class NativeExpansion {
       emitted.push(name);
     }
     for (let id: number = 0; id < fragment.modules[0].cached.result.ast.nodes.length; id = id+1) {
-      let n = fragment.modules[0].cached.result.ast.nodes[id]; let names: string[] = []; let replacements: string[] = [];
+      let n = copyNode(fragment.modules[0].cached.result.ast.nodes[id]); let names: string[] = []; let replacements: string[] = [];
       const declaration: number = local.files[0].declarations[id];
       if (declaration >= 0 && emitted[declaration] != local.symbols[declaration].name) { this.set(n,AttributeKind.Name,emitted[declaration]); n.attr(AttributeKind.GeneratedOriginalName,local.symbols[declaration].name); }
       if (n.get(AttributeKind.GeneratedExternal) != "true") for (const ref of local.references) if (ref.module == 0 && ref.node == id && ref.target >= 0) {
@@ -147,14 +147,15 @@ export class NativeExpansion {
     }
     if (!this.hygiene(fragment,module,call,symbol.module,sourceId)) return false;
     const statement: number = this.binding.files[module].parents[call]; const container: number = this.binding.files[module].parents[statement];
+    ownModule(this.graph,module);
     const offset: number = this.graph.modules[module].cached.result.ast.nodes.length;
     for (const original of fragment.modules[0].cached.result.ast.nodes) {
-      let n = original; n.generatedId = sourceId; n.generatedStart = original.start; n.generatedEnd = original.end; n.attr(AttributeKind.GeneratedSource,sourceId); n.attr(AttributeKind.GeneratedOffset,numberToString(original.start.offset)); n.attr(AttributeKind.GeneratedEndOffset,numberToString(original.end.endOffset)); n.attr(AttributeKind.GeneratedLine,numberToString(original.start.line)); n.attr(AttributeKind.GeneratedColumn,numberToString(original.start.column));
+      let n = copyNode(original); n.generatedId = sourceId; n.generatedStart = original.start; n.generatedEnd = original.end; n.attr(AttributeKind.GeneratedSource,sourceId); n.attr(AttributeKind.GeneratedOffset,numberToString(original.start.offset)); n.attr(AttributeKind.GeneratedEndOffset,numberToString(original.end.endOffset)); n.attr(AttributeKind.GeneratedLine,numberToString(original.start.line)); n.attr(AttributeKind.GeneratedColumn,numberToString(original.start.column));
       n.start = site.start; n.end = site.end;
       for (let e: number = 0; e < n.edges.length; e = e+1) n.edges[e].node = n.edges[e].node+offset;
       this.graph.modules[module].cached.result.ast.nodes.push(n);
     }
-    let node = this.node(module,container); let edges: AstEdge[] = [];
+    let node = copyNode(this.node(module,container)); let edges: AstEdge[] = [];
     for (const edge of node.edges) {
       if (edge.node != statement) edges.push(edge);
       else for (const generated of fragment.modules[0].cached.result.ast.nodes[parsed.ast.root].edges) edges.push(new AstEdge(edge.role,generated.node+offset));
@@ -164,11 +165,18 @@ export class NativeExpansion {
   }
   order(module: number, id: number, cursor: number, depth: number): number {
     if (depth > 256) { this.report(module,id,"ETSGEN_GENERATED_LIMIT","Profundidad del AST expandido excedida"); return cursor; }
+    ownNode(this.graph,module,id);
     this.graph.modules[module].cached.result.ast.nodes[id].analysisStart = cursor; cursor = cursor+1;
     for (const edge of this.node(module,id).edges) cursor = this.order(module,edge.node,cursor,depth+1);
     this.graph.modules[module].cached.result.ast.nodes[id].analysisEnd = cursor; return cursor+1;
   }
+  // Enlazar el proyecto solo sirve aquí para encontrar llamadas a generadores.
+  generators(): boolean {
+    for (let m: number = 0; m < this.graph.modules.length; m = m+1) for (let id: number = 0; id < this.graph.modules[m].cached.result.ast.nodes.length; id = id+1) if (this.decorated(m,id,"etsgen")) return true;
+    return false;
+  }
   run(): ModuleGraph {
+    if (!this.graph.success || !this.generators()) return this.graph;
     while (this.graph.success) {
       this.binding = bindProject(this.graph); let foundModule: number = -1; let foundCall: number = -1; let foundSymbol: number = -1;
       for (let m: number = 0; m < this.graph.modules.length && foundCall < 0; m = m+1) for (let id: number = 0; id < this.graph.modules[m].cached.result.ast.nodes.length && foundCall < 0; id = id+1) {

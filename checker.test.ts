@@ -2318,3 +2318,17 @@ test('checker: array flat, splice y estáticos de Array con tipos de TypeScript'
   error('let d:number[][]=[[1]];let n:number=1;print(d.flat(n));',/profundidad entera literal/);
   error('print(Array.from(3));',/Array.from acepta/);
 });
+// #344: el resumen cubre los parámetros constRef de datos sin propiedad y los constructores.
+const contractLibrary='export class Box{value:number=1;items:number[];constructor(){this.items=[];}bump(other:constRef<Box>):number{this.value=this.value+other.value;return this.value;}}export let shared:Box=new Box();export function reader(b:constRef<Box>):number{return b.value;}export function writer(b:constRef<Box>):number{shared.value=9;return b.value;}export function forward(b:constRef<Box>):number{return writer(b);}export function forwardRead(b:constRef<Box>):number{return reader(b);}export class Wrap{n:number;constructor(b:constRef<Box>){this.n=b.value;}}export class WrapWrite{n:number;constructor(b:constRef<Box>){shared.value=3;this.n=b.value;}}';
+const contractImport='import {Box,shared,reader,writer,forward,forwardRead,Wrap,WrapWrite} from "./lib";';
+for(const body of ['print(reader(constRef(shared)));','const b=new Box();print(writer(constRef(b)));','let b=new Box();const c=new Box();print(b.bump(constRef(c)));','print(new Wrap(constRef(shared)).n);','print(forwardRead(constRef(shared)));','const b=new Box();const h=()=>{print(reader(constRef(b)));};h();'])
+  test('checker contracts: readonly argument accepted: '+body,()=>check(contractImport+'function f():void{'+body+'}f();',{'lib.ets':contractLibrary}));
+for(const [body,code] of [['print(writer(constRef(shared)));',/E4207/],['print(forward(constRef(shared)));',/E4207/],['let b=new Box();print(b.bump(constRef(b)));',/E4206/],['print(new WrapWrite(constRef(shared)).n);',/E4207/],['let p:ptr<Box> =new Box();const q=move(p);print(reader(constRef(p)));print(q.value);',/E4102/],['let b=new Box();const r:ref<Box> =ref(b);print(reader(constRef(b)));r.value=3;',/E4207/],['let b=new Box();const r:ref<number[]> =ref(b.items);print(reader(constRef(b)));r.push(1);',/E4207/]] as const)
+  test('checker contracts: conflicting argument rejected: '+body,()=>error(contractImport+'function f():void{'+body+'}f();',code,{'lib.ets':contractLibrary}));
+test('checker contracts: a nested forward of a borrowed parameter is rejected at the outer call',()=>error(contractImport+'function g(b:constRef<Box>):number{return forward(b);}function f():void{print(g(constRef(shared)));}f();',/E4207/,{'lib.ets':contractLibrary}));
+test('checker contracts: a callee body that starts writing invalidates the cached flows of its caller',()=>{
+  const f=fixture(contractImport+'function f():void{print(reader(constRef(shared)));}f();',{'lib.ets':contractLibrary});run(f);run(f);
+  writeFileSync(join(dirname(f.entry),'lib.ets'),contractLibrary.replace('reader(b:constRef<Box>):number{','reader(b:constRef<Box>):number{shared.value=5;'));
+  const warm=run(f,1);assert.ok(warm.diagnostics.some((d:any)=>/E4207/.test(d.code+d.message)));
+  const fresh=run({...f,cache:f.cache+'-fresh'},1);assert.deepEqual(warm.diagnostics,fresh.diagnostics);
+});

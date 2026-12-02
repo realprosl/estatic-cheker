@@ -31,7 +31,7 @@ export class NativeComptime {
     this.instructions = 0; this.bytes = 0; this.depth = 0; this.rootModule = 0; this.rootNode = 0;
     this.lastValue = 0; this.failureCode = ""; this.failure = ""; this.failureModule = 0; this.failureNode = 0; this.signal = ""; this.returned = 0;
   }
-  node(module: number, id: number): AstNode { return this.graph.modules[module].cached.result.ast.nodes[id]; }
+  node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
   origin(sid: number): number { let at: number = sid; while (at >= 0 && this.binding.symbols[at].target >= 0) at = this.binding.symbols[at].target; return at; }
   reference(module: number, id: number): number {
     return id < 0 ? -1 : this.origin(this.binding.files[module].valueTargets[id]);
@@ -77,7 +77,7 @@ export class NativeComptime {
     while (at >= 0) { const env = this.environments[at]; for (let p: number = 0; p < env.symbols.length; p = p+1) if (env.symbols[p] == sid) return env.cells[p]; at = env.parent; } return -1;
   }
   argumentCell(module: number, id: number, environment: number): number {
-    const n: AstNode = this.node(module,id);
+    const n: rc<AstNode> = this.node(module,id);
     if (n.kind == NodeKind.NamedArgumentExpression) return this.argumentCell(module,bindingChild(n,EdgeRole.Value),environment);
     return n.kind == NodeKind.IdentifierExpression ? this.find(environment,this.reference(module,id)) : -1;
   }
@@ -90,10 +90,10 @@ export class NativeComptime {
     let v = new ConstantValue("function",this.checked.files[module].types[id]); v.module = module; v.node = id; v.environment = environment; return this.put(v,module,id);
   }
   prepare(module: number, id: number, environment: number): void {
-    const n: AstNode = this.node(module,id);
+    const n: rc<AstNode> = this.node(module,id);
     for (const edge of n.edges) if (edge.role == EdgeRole.Statements) {
       let declaration: number = edge.node; if (this.node(module,declaration).kind == NodeKind.ExportDefaultDeclaration) declaration = bindingChild(this.node(module,declaration),EdgeRole.Declaration);
-      const item: AstNode = this.node(module,declaration);
+      const item: rc<AstNode> = this.node(module,declaration);
       if (item.kind == NodeKind.VariableDeclaration || item.kind == NodeKind.UsingDeclaration || item.kind == NodeKind.FunctionDeclaration) {
         const cell: number = this.reserve(environment,this.binding.files[module].declarations[declaration]);
         if (item.kind == NodeKind.FunctionDeclaration && cell >= 0) { this.cells[cell].value = this.functionValue(module,declaration,environment); this.cells[cell].state = 1; }
@@ -102,12 +102,12 @@ export class NativeComptime {
     }
   }
   directRoot(module: number, id: number): number {
-    let at: number = id; while (at >= 0) { const n: AstNode = this.node(module,at); if (n.kind == NodeKind.IdentifierExpression) return this.reference(module,at); if (n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) at = bindingChild(n,EdgeRole.Object); else return -1; } return -1;
+    let at: number = id; while (at >= 0) { const n: rc<AstNode> = this.node(module,at); if (n.kind == NodeKind.IdentifierExpression) return this.reference(module,at); if (n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) at = bindingChild(n,EdgeRole.Object); else return -1; } return -1;
   }
   runtimeWrite(sid: number): boolean {
     const rootOwner: number = this.functionOwner(this.binding.files[this.rootModule].nodeScopes[this.rootNode]);
     for (let id: number = 0; id < this.checked.files[this.rootModule].types.length; id = id+1) {
-      const n: AstNode = this.node(this.rootModule,id); if (nodeBegin(n) >= nodeBegin(this.node(this.rootModule,this.rootNode)) || this.functionOwner(this.binding.files[this.rootModule].nodeScopes[id]) != rootOwner) continue;
+      const n: rc<AstNode> = this.node(this.rootModule,id); if (nodeBegin(n) >= nodeBegin(this.node(this.rootModule,this.rootNode)) || this.functionOwner(this.binding.files[this.rootModule].nodeScopes[id]) != rootOwner) continue;
       if ((n.kind == NodeKind.AssignmentExpression || n.kind == NodeKind.CompoundAssignmentExpression || n.kind == NodeKind.UpdateExpression || n.kind == NodeKind.DeleteStatement) && this.directRoot(this.rootModule,bindingChild(n,EdgeRole.Target)) == sid) return true;
       if (n.kind == NodeKind.MemberCallExpression && ["push","pop","sort","shift","unshift","reverse","fill","splice","set","add","delete","clear"].includes(n.get(AttributeKind.Method)) && this.directRoot(this.rootModule,bindingChild(n,EdgeRole.Object)) == sid) return true;
       if ((n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression) && this.checked.files[this.rootModule].constantStates[id] != "evaluated") {
@@ -209,7 +209,7 @@ export class NativeComptime {
     const result: number = this.constructValue(module,id,environment,mode); this.depth = this.depth-1; return result;
   }
   constructValue(module: number, id: number, environment: number, mode: string): number {
-    const n: AstNode = this.node(module,id); const name: string = this.checked.files[module].types[id]; let owner: number = -1;
+    const n: rc<AstNode> = this.node(module,id); const name: string = this.checked.files[module].types[id]; let owner: number = -1;
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid+1) if (this.binding.symbols[sid].kind == "ClassDeclaration" && (name == "#"+numberToString(sid) || name.startsWith("#"+numberToString(sid)+"<"))) owner = sid;
     if (owner < 0) return this.fail(module,id,"COMPTIME_UNSUPPORTED","Constructor no materializable");
     const symbol = this.binding.symbols[owner]; let args: number[] = []; let positions: number[] = []; let argumentCells: number[] = [];
@@ -221,7 +221,7 @@ export class NativeComptime {
     }
     const receiver: number = this.put(object,module,id); const defaults: number = this.bindReceiver(symbol.module,symbol.node,environment,receiver);
     for (let p: number = 0; p < fields.length; p = p+1) {
-      const field = this.binding.symbols[fields[p]]; const node: AstNode = this.node(field.module,field.node); const initializer: number = bindingChild(node,EdgeRole.DefaultValue);
+      const field = this.binding.symbols[fields[p]]; const node: rc<AstNode> = this.node(field.module,field.node); const initializer: number = bindingChild(node,EdgeRole.DefaultValue);
       let value: number = 0;
       if (node.kind != NodeKind.Parameter && initializer >= 0) value = this.eval(field.module,initializer,defaults,mode);
       else if (numericType(this.fieldType(name,field.name))) value = this.put(constantNumber(0),module,id);
@@ -252,7 +252,7 @@ export class NativeComptime {
   }
   inner(module: number, id: number, environment: number, mode: string): number {
     if (id < 0 || !this.step(module,id)) return 0;
-    const n: AstNode = this.node(module,id); const name: string = this.checked.files[module].types[id];
+    const n: rc<AstNode> = this.node(module,id); const name: string = this.checked.files[module].types[id];
     const exact: string = this.checked.files[module].exactIntegers[id]; if (exact != "") return this.put(constantInteger(exact,name),module,id);
     if (n.kind == NodeKind.LiteralExpression) {
       if (n.get(AttributeKind.LiteralType) == "string") return this.put(constantString(n.get(AttributeKind.Value)),module,id);
@@ -273,7 +273,7 @@ export class NativeComptime {
       for (const edge of n.edges) if (edge.role == EdgeRole.Elements) {
         const entry: number = this.eval(module,edge.node,environment,mode);
         if (this.node(module,edge.node).kind == NodeKind.SpreadElement) for (const item of this.values[entry].entries) v.entries.push(this.copy(item,module,id)); else v.entries.push(this.copy(entry,module,id));
-      } else if (edge.role == EdgeRole.Properties) { const property: AstNode = this.node(module,edge.node); v.keys.push(property.get(AttributeKind.Key)); v.entries.push(this.copy(this.eval(module,bindingChild(property,EdgeRole.Value),environment,mode),module,id)); }
+      } else if (edge.role == EdgeRole.Properties) { const property: rc<AstNode> = this.node(module,edge.node); v.keys.push(property.get(AttributeKind.Key)); v.entries.push(this.copy(this.eval(module,bindingChild(property,EdgeRole.Value),environment,mode),module,id)); }
       return this.put(v,module,id);
     }
     if (n.kind == NodeKind.MemberExpression && this.checked.files[module].types[bindingChild(n,EdgeRole.Object)] == "!Math" && ["PI","E"].includes(n.get(AttributeKind.Member))) return this.put(constantNumber(n.get(AttributeKind.Member) == "PI" ? 3.141592653589793 : 2.718281828459045),module,id);
@@ -346,7 +346,7 @@ export class NativeComptime {
     if ((v.scalar) < 0 || v.scalar != Math.floor(v.scalar) || v.scalar > 1048576) { this.fail(module,id,"COMPTIME_INVALID_INDEX","índice inválido o demasiado grande"); return -1; } return v.scalar;
   }
   location(module: number, id: number, environment: number, mode: string): ConstantLocation {
-    let result = new ConstantLocation(); const n: AstNode = this.node(module,id);
+    let result = new ConstantLocation(); const n: rc<AstNode> = this.node(module,id);
     if (n.kind == NodeKind.IdentifierExpression) {
       const sid: number = this.reference(module,id); this.read(module,id,environment,sid,mode); result.cell = this.find(environment,sid); return result;
     }
@@ -377,11 +377,11 @@ export class NativeComptime {
     aggregate.entries[location.index] = this.copy(value,module,id); this.values[location.receiver] = aggregate;
   }
   variant(module: number, id: number, environment: number, mode: string, sid: number): number {
-    const symbol = this.binding.symbols[sid]; const declaration: AstNode = this.node(symbol.module,symbol.node); const n: AstNode = this.node(module,id);
+    const symbol = this.binding.symbols[sid]; const declaration: rc<AstNode> = this.node(symbol.module,symbol.node); const n: rc<AstNode> = this.node(module,id);
     let result = new ConstantValue("object",this.checked.files[module].types[id]); result.keys.push("kind"); result.entries.push(this.put(constantString(symbol.name),module,id));
     const discriminator: number = bindingChild(declaration,EdgeRole.Discriminator);
     if (discriminator >= 0) {
-      const tag: AstNode = this.node(symbol.module,discriminator); result.keys.push(tag.get(AttributeKind.Field));
+      const tag: rc<AstNode> = this.node(symbol.module,discriminator); result.keys.push(tag.get(AttributeKind.Field));
       if (tag.get(AttributeKind.LiteralType) == "string") result.entries.push(this.put(constantString(tag.get(AttributeKind.Value)),module,id));
       else if (tag.get(AttributeKind.LiteralType) == "boolean") result.entries.push(this.put(constantBoolean(tag.get(AttributeKind.Value) == "true"),module,id));
       else result.entries.push(this.put(constantNumber(nativeNumericLiteral(tag.get(AttributeKind.Value)).value),module,id));
@@ -400,7 +400,7 @@ export class NativeComptime {
       if (!found) return this.fail(module,id,"COMPTIME_INVALID_MEMBER","Discriminador de match no disponible");
     }
     for (const edge of this.node(module,args[args.length-1]).edges) if (edge.role == EdgeRole.Elements) {
-      if (!this.step(module,edge.node)) return 0; const item: AstNode = this.node(module,edge.node); const helper: string = this.helper(module,edge.node); let values: number[] = [];
+      if (!this.step(module,edge.node)) return 0; const item: rc<AstNode> = this.node(module,edge.node); const helper: string = this.helper(module,edge.node); let values: number[] = [];
       for (const value of item.edges) if (value.role == EdgeRole.Args) values.push(value.node);
       let chosen: boolean = helper == "otherwise";
       if (helper == "when") { const candidate: number = this.eval(module,values[0],environment,mode); const equal: number = this.binary(module,edge.node,pattern,candidate,"=="); chosen = this.values[equal].scalar != 0; }
@@ -414,7 +414,7 @@ export class NativeComptime {
     return this.fail(module,id,"COMPTIME_MATCH_UNMATCHED","Ningún caso de match coincide; la operación termina sin retorno");
   }
   call(module: number, id: number, environment: number, mode: string): number {
-    const n: AstNode = this.node(module,id); const helper: string = this.helper(module,id);
+    const n: rc<AstNode> = this.node(module,id); const helper: string = this.helper(module,id);
     if (helper == "match") return this.match(module,id,environment,mode);
     const target: number = this.reference(module,id); if (target >= 0 && this.binding.symbols[target].kind == "UnionVariant") return this.variant(module,id,environment,mode,target);
     let args: number[] = []; let positions: number[] = []; let argumentCells: number[] = []; let at: number = 0;
@@ -457,7 +457,7 @@ export class NativeComptime {
   invoke(callable: number, args: number[], positions: number[], module: number, id: number, mode: string, signature: string, argumentCells: number[] = []): number {
     if (this.failure != "") return 0; const fn = this.values[callable];
     if (fn.kind != "function") return this.fail(module,id,"COMPTIME_VALUE_UNAVAILABLE","destino invocable no disponible");
-    const declaration: AstNode = this.node(fn.module,fn.node); const body: number = bindingChild(declaration,EdgeRole.Body);
+    const declaration: rc<AstNode> = this.node(fn.module,fn.node); const body: number = bindingChild(declaration,EdgeRole.Body);
     if (this.decorated(fn.module,fn.node,"cppgen")) return this.fail(module,id,mode == "input" ? "COMPTIME_VALUE_UNAVAILABLE" : "COMPTIME_FORBIDDEN_EFFECT","Escape opaco de backend; no se ejecuta durante el análisis del frontend");
     if (declaration.get(AttributeKind.Async) == "true" || declaration.get(AttributeKind.IsAsync) == "true") return this.fail(module,id,"COMPTIME_FORBIDDEN_EFFECT","tarea async durante evaluación");
     if (body < 0 || this.node(fn.module,body).start.kind == ";") return this.fail(module,id,mode == "input" ? "COMPTIME_VALUE_UNAVAILABLE" : "COMPTIME_FORBIDDEN_EFFECT","Implementación externa");
@@ -466,7 +466,7 @@ export class NativeComptime {
     const effective: string = fn.typeName.indexOf("@",0) >= 0 && signature != "" ? signature : fn.typeName;
     const types: string[] = functionParams(effective);
     for (let p: number = 0; p < parameters.length; p = p+1) {
-      const parameter: AstNode = this.node(fn.module,parameters[p]); const sid: number = this.binding.files[fn.module].declarations[parameters[p]]; const cell: number = this.find(frame,sid);
+      const parameter: rc<AstNode> = this.node(fn.module,parameters[p]); const sid: number = this.binding.files[fn.module].declarations[parameters[p]]; const cell: number = this.find(frame,sid);
       const target: string = p < types.length ? types[p] : this.checked.symbolTypes[sid]; if (containsMemory(target)) { this.fail(module,id,"COMPTIME_UNSUPPORTED","Un contrato de memoria requiere una prueba de aliasing del evaluador"); break; } let value: number = 0; let supplied: boolean = false;
       if (parameter.get(AttributeKind.Variadic) == "true") {
         let rest = new ConstantValue("array",target.startsWith("...") ? target.slice(3,target.length) : target);
@@ -530,7 +530,7 @@ export class NativeComptime {
     return this.put(constantString(result),module,id);
   }
   method(module: number, id: number, environment: number, mode: string): number {
-    const n: AstNode = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const name: string = n.get(AttributeKind.Method);
+    const n: rc<AstNode> = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const name: string = n.get(AttributeKind.Method);
     const member: number = this.checked.files[module].members[id]; if (member >= 0 && this.binding.symbols[member].kind == "UnionVariant") return this.variant(module,id,environment,mode,member);
     let receiver: number = ["!Math","namespace"].includes(this.checked.files[module].types[object]) ? 0 : this.eval(module,object,environment,mode);
     if (n.get(AttributeKind.Optional) == "true") {
@@ -542,7 +542,7 @@ export class NativeComptime {
     return this.optionalValue(module,id,this.methodValue(module,id,environment,mode,receiver));
   }
   methodValue(module: number, id: number, environment: number, mode: string, receiver: number): number {
-    const n: AstNode = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const name: string = n.get(AttributeKind.Method);
+    const n: rc<AstNode> = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const name: string = n.get(AttributeKind.Method);
     let args: number[] = []; let argumentCells: number[] = [];
     for (const edge of n.edges) if (edge.role == EdgeRole.Args) { args.push(this.eval(module,edge.node,environment,mode)); argumentCells.push(this.argumentCell(module,edge.node,environment)); }
     if (this.checked.files[module].types[object] == "namespace" || this.checked.files[module].selected[id] >= 0) {
@@ -627,19 +627,19 @@ export class NativeComptime {
     return this.put(result,module,id);
   }
   declare(module: number, id: number, environment: number, mode: string): void {
-    const n: AstNode = this.node(module,id); const initializer: number = bindingChild(n,EdgeRole.Initializer); const value: number = this.eval(module,initializer,environment,mode);
+    const n: rc<AstNode> = this.node(module,id); const initializer: number = bindingChild(n,EdgeRole.Initializer); const value: number = this.eval(module,initializer,environment,mode);
     const sid: number = this.binding.files[module].declarations[id];
     if (sid >= 0) { const cell: number = this.reserve(environment,sid); this.cells[cell].value = this.convert(value,this.checked.symbolTypes[sid],module,initializer); this.cells[cell].state = 1; }
     let position: number = 0;
     for (const edge of n.edges) if (edge.role == EdgeRole.ArrayBindings || edge.role == EdgeRole.ObjectBindings) {
-      const binding: AstNode = this.node(module,edge.node); const target: number = this.binding.files[module].declarations[edge.node]; const cell: number = this.reserve(environment,target);
+      const binding: rc<AstNode> = this.node(module,edge.node); const target: number = this.binding.files[module].declarations[edge.node]; const cell: number = this.reserve(environment,target);
       const v = this.values[value]; const at: number = edge.role == EdgeRole.ArrayBindings ? position : this.keyIndex(v.keys,binding.get(AttributeKind.Property)); let item: number = 0;
       if (at >= 0 && at < v.entries.length) item = v.entries[at]; else item = this.eval(module,bindingChild(binding,EdgeRole.DefaultValue),environment,mode);
       this.cells[cell].value = this.convert(item,this.checked.symbolTypes[target],module,edge.node); this.cells[cell].state = 1; position = position+1;
     }
   }
   walk(module: number, id: number, environment: number, mode: string): void {
-    if (id < 0 || this.signal != "" || !this.step(module,id)) return; const n: AstNode = this.node(module,id);
+    if (id < 0 || this.signal != "" || !this.step(module,id)) return; const n: rc<AstNode> = this.node(module,id);
     if (n.kind == NodeKind.BlockStatement || n.kind == NodeKind.Program) { const block: number = this.environment(environment); this.prepare(module,id,block); for (const edge of n.edges) if (edge.role == EdgeRole.Statements) this.walk(module,edge.node,block,mode); return; }
     if (n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) { this.declare(module,id,environment,mode); return; }
     if (n.kind == NodeKind.FunctionDeclaration || n.kind == NodeKind.TypeAliasDeclaration || n.kind == NodeKind.InterfaceDeclaration || n.kind == NodeKind.ClassDeclaration || n.kind == NodeKind.UnionDeclaration || n.kind == NodeKind.EnumDeclaration) return;
@@ -670,8 +670,8 @@ export class NativeComptime {
     }
     if (n.kind == NodeKind.SwitchStatement) {
       const subject: number = this.eval(module,bindingChild(n,EdgeRole.Discriminant),environment,mode); let matched: boolean = false; let fallback: number = -1;
-      for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) { const clause: AstNode = this.node(module,edge.node); if (clause.kind == NodeKind.DefaultClause) fallback = edge.node; else { const value: number = this.eval(module,bindingChild(clause,EdgeRole.Labels),environment,mode); const equal: number = this.binary(module,id,subject,value,"=="); if (this.values[equal].scalar != 0) matched = true; } if (matched) break; }
-      let running: boolean = false; for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) { const clause: AstNode = this.node(module,edge.node); if (!running) { if (!matched) running = edge.node == fallback; else if (clause.kind != NodeKind.DefaultClause) { const equal: number = this.binary(module,id,subject,this.eval(module,bindingChild(clause,EdgeRole.Labels),environment,mode),"=="); running = this.values[equal].scalar != 0; } } if (running) for (const statement of clause.edges) if (statement.role == EdgeRole.Body) this.walk(module,statement.node,environment,mode); if (this.signal != "") break; }
+      for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) { const clause: rc<AstNode> = this.node(module,edge.node); if (clause.kind == NodeKind.DefaultClause) fallback = edge.node; else { const value: number = this.eval(module,bindingChild(clause,EdgeRole.Labels),environment,mode); const equal: number = this.binary(module,id,subject,value,"=="); if (this.values[equal].scalar != 0) matched = true; } if (matched) break; }
+      let running: boolean = false; for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) { const clause: rc<AstNode> = this.node(module,edge.node); if (!running) { if (!matched) running = edge.node == fallback; else if (clause.kind != NodeKind.DefaultClause) { const equal: number = this.binary(module,id,subject,this.eval(module,bindingChild(clause,EdgeRole.Labels),environment,mode),"=="); running = this.values[equal].scalar != 0; } } if (running) for (const statement of clause.edges) if (statement.role == EdgeRole.Body) this.walk(module,statement.node,environment,mode); if (this.signal != "") break; }
       if (this.signal == "break") this.signal = ""; return;
     }
     this.fail(module,id,"COMPTIME_UNSUPPORTED","sentencia " + nodeKindName(n.kind));
@@ -690,7 +690,7 @@ export class NativeComptime {
   }
   nested(module: number, id: number): boolean {
     let at: number = this.binding.files[module].parents[id];
-    while (at >= 0) { const n: AstNode = this.node(module,at); if (n.kind == NodeKind.CallExpression && this.helper(module,at) == "comptime") return true; if (isCallableNodeKind(n.kind) && this.decorated(module,at,"comptime")) return true; at = this.binding.files[module].parents[at]; } return false;
+    while (at >= 0) { const n: rc<AstNode> = this.node(module,at); if (n.kind == NodeKind.CallExpression && this.helper(module,at) == "comptime") return true; if (isCallableNodeKind(n.kind) && this.decorated(module,at,"comptime")) return true; at = this.binding.files[module].parents[at]; } return false;
   }
   evaluate(module: number, id: number, strict: boolean): void {
     this.values = []; this.cells = []; this.environments = []; this.instructions = 0; this.bytes = 0; this.depth = 0; this.signal = ""; this.returned = 0; this.failureCode = ""; this.failure = ""; this.rootModule = module; this.rootNode = id;

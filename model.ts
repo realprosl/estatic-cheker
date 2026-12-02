@@ -23,10 +23,38 @@ export class BorrowLease {
     this.module = module; this.symbol = symbol; this.root = root; this.owner = owner; this.begin = begin; this.end = begin; this.mode = mode;
   }
 }
+const effectScan: number = 12;
+// Marca el bit y dice si estaba libre.
+function effectBit(bits: ref<number[]>, index: number): boolean {
+  const word: number = Math.floor(index / 31); const mask: number = 1 << (index - word * 31);
+  while (bits.length <= word) bits.push(0);
+  if ((bits[word] & mask) != 0) return false;
+  bits[word] = bits[word] | mask; return true;
+}
 export class EffectPoint {
   targets: number[]; origins: number[]; tasks: number[];
-  targetSet: Map<number,boolean>; originSet: Map<number,boolean>; taskSet: Map<number,boolean>;
-  constructor() { this.targets = []; this.origins = []; this.tasks = []; this.targetSet = new Map<number,boolean>(); this.originSet = new Map<number,boolean>(); this.taskSet = new Map<number,boolean>(); }
+  // Pertenencia a `targets` y `origins` por bits; solo se usan a partir de unos
+  // pocos elementos (antes basta recorrerlos). Un Map por vértice costaba casi
+  // la mitad del grafo de efectos (#344).
+  targetBits: number[]; originBits: number[]; originKeys: number[];
+  constructor() { this.targets = []; this.origins = []; this.tasks = []; this.targetBits = []; this.originBits = []; this.originKeys = []; }
+  // Añaden el valor y dicen si era nuevo. `index` identifica al valor en los bits.
+  addTarget(value: number): boolean {
+    if (this.targets.length < effectScan) { if (this.targets.includes(value)) return false; }
+    else {
+      if (this.targetBits.length == 0) { const targets: number[] = this.targets; for (const target of targets) effectBit(this.targetBits,target); }
+      if (!effectBit(this.targetBits,value)) return false;
+    }
+    this.targets.push(value); return true;
+  }
+  addOrigin(value: number, index: number): boolean {
+    if (this.origins.length < effectScan) { if (this.origins.includes(value)) return false; this.originKeys.push(index); }
+    else {
+      if (this.originBits.length == 0) { const keys: number[] = this.originKeys; for (const key of keys) effectBit(this.originBits,key); this.originKeys = []; }
+      if (!effectBit(this.originBits,index)) return false;
+    }
+    this.origins.push(value); return true;
+  }
 }
 export class EffectBorrow {
   call: number; callback: number; root: number; mode: string;
@@ -72,8 +100,8 @@ export function readonlyMethodReceiver(binding: constRef<BindingResult>, checked
     if (symbol.kind == "receiver" && symbol.module == module && symbol.scope >= 0 && binding.scopes[symbol.scope].node == node) return false;
   }
   for (let at: number = 0; at < checked.effects.length; at = at+1) {
+    if (checked.effects[at].module != module || checked.effects[at].node != node || checked.effects[at].phase != "body") continue;
     const summary = checked.effects[at];
-    if (summary.module != module || summary.node != node || summary.phase != "body") continue;
     // Unknown, external or callback-driven effects keep the receiver mutable.
     if (summary.unknown || summary.external || summary.invokes.length > 0) return false;
     // Retained values and mutable borrows can outlive the caller's view.
@@ -90,6 +118,6 @@ export function readonlyMethodReceiver(binding: constRef<BindingResult>, checked
 }
 
 export class CheckResult {
-  moduleRecords: NativeModuleRecord[]; symbolIds: string[]; queries: NativeTypeQuery[]; decorators: NativeDecorator[]; files: TypedFile[]; symbolTypes: string[]; captures: NativeCapture[]; borrows: BorrowLease[]; effects: EffectSummary[]; diagnostics: SourceDiagnostic[]; success: boolean;
+  moduleRecords: NativeModuleRecord[]; symbolIds: string[]; queries: NativeTypeQuery[]; decorators: NativeDecorator[]; files: rc<TypedFile>[]; symbolTypes: string[]; captures: NativeCapture[]; borrows: BorrowLease[]; effects: EffectSummary[]; diagnostics: SourceDiagnostic[]; success: boolean;
   constructor() { this.moduleRecords = []; this.symbolIds = []; this.queries = []; this.decorators = []; this.files = []; this.symbolTypes = []; this.captures = []; this.borrows = []; this.effects = []; this.diagnostics = []; this.success = false; }
 }
