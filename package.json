@@ -1,0 +1,8 @@
+{
+  "name": "estatic-cheker",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Parte del compilador de Estatic (compiler/checker en estatic_ts)",
+  "repository": "https://github.com/realprosl/estatic-cheker"
+}
