@@ -3289,7 +3289,7 @@ export class NativeChecker {
   }
   decorator(module: number, id: number): void {
     const n: rc<AstNode> = this.node(module,id); const name: string = n.get(AttributeKind.Name); const target: number = this.binding.files[module].parents[id]; const owner: rc<AstNode> = this.node(module,target);
-    if (!["cpp_native","cpp_name","cpp_type","cpp_drogon","cppgen","etsgen","comptime","deprecated","sealed","include","link"].includes(name)) { this.report(module,id,"Decorador desconocido o sin contrato nativo: @" + name); return; }
+    if (!["cpp_native","cpp_name","cpp_type","cpp_drogon","cppgen","etsgen","comptime","deprecated","sealed","include","link","dlexport"].includes(name)) { this.report(module,id,"Decorador desconocido o sin contrato nativo: @" + name); return; }
     let item: NativeDecorator = new NativeDecorator(module,id,target,name); let valid: boolean = true;
     for (const edge of n.edges) if (edge.role == EdgeRole.Args) {
       const argument: rc<AstNode> = this.node(module,edge.node); this.expression(module,edge.node,"");
@@ -3322,6 +3322,15 @@ export class NativeChecker {
       if (owner.kind != NodeKind.VariableDeclaration || item.arguments.length != 0 || sid < 0 || this.symbolType(sid,module,target) != "Server") { this.report(module,id,"@cpp_drogon requiere una variable Server y no recibe argumentos"); valid = false; }
     } else if (name == "comptime") {
       if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 0) { this.report(module,id,"@comptime requiere una función síncrona sin argumentos de decorador"); valid = false; }
+    } else if (name == "dlexport") {
+      // @dlexport("nombre"): la función se exporta con ese símbolo C desde una librería dinámica (--shared).
+      const symbol: string = item.arguments.length == 1 ? item.arguments[0] : "";
+      let validSymbol: boolean = symbol.length > 0;
+      const allowedFirst: string = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_";
+      const allowedRest: string = allowedFirst + "0123456789";
+      if (validSymbol && !allowedFirst.includes(symbol.charAt(0))) validSymbol = false;
+      for (let k: number = 1; k < symbol.length; k = k + 1) { if (!allowedRest.includes(symbol.charAt(k))) validSymbol = false; }
+      if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 1 || !validSymbol) { this.report(module,id,"@dlexport requiere una función síncrona y un nombre de símbolo C literal válido"); valid = false; }
     } else if (name == "sealed") { if (owner.kind != NodeKind.ClassDeclaration || item.arguments.length != 0) { this.report(module,id,"@sealed requiere una clase y no admite argumentos"); valid = false; } }
     else if (name == "include" || name == "link") { if (owner.kind != NodeKind.ModuleHeaderDeclaration || item.arguments.length != 1) { this.report(module,id,"@" + name + " requiere un único string en la cabecera del módulo"); valid = false; } }
     else if (item.arguments.length > 1) { this.report(module,id,"@deprecated admite a lo sumo un mensaje"); valid = false; }
