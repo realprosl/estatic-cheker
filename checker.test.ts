@@ -2332,3 +2332,11 @@ test('checker contracts: a callee body that starts writing invalidates the cache
   const warm=run(f,1);assert.ok(warm.diagnostics.some((d:any)=>/E4207/.test(d.code+d.message)));
   const fresh=run({...f,cache:f.cache+'-fresh'},1);assert.deepEqual(warm.diagnostics,fresh.diagnostics);
 });
+// #457: un índice entero no se convierte a number (pasaría por double antes de size_t).
+test('checker: un índice entero se queda como entero (#457)',()=>{
+ for(const type of ['i8','u8','i16','u16','i32','u32','i64','u64']){
+  const g=check('let a:number[]=[1,2];const i:'+type+'=1;print(a[i]);a[i]=3;');
+  assert.ok(!g.files[0].conversions.includes('number'),type);
+ }
+ error('let a:number[]=[1];print(a["0"]);',/E3001/);
+});

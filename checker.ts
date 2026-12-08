@@ -2908,7 +2908,10 @@ export class NativeChecker {
       }
       // Record<K, V> (un Map ordenado): r[k] es V | undefined.
       if (genericBase(object) == "Map") { const parts: string[] = genericArguments(object); this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">"; }
-      this.requireType(module,indexId,this.expression(module,indexId,""),"number");
+      // #457: un índice entero se queda como entero; convertirlo a number lo hacía
+      // pasar por double antes de llegar a size_t (más del doble de lento en bucles).
+      const indexType: string = this.expression(module,indexId,"");
+      if (!(numericType(indexType) && indexType != "number" && !indexType.startsWith("f"))) this.requireType(module,indexId,indexType,"number");
       if (object == "string") return "string";
       if (typedArrayElement(object) != "") return typedArrayElement(object);
       if (object.endsWith("[]")) return semanticElement(object);
