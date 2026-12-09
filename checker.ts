@@ -25,6 +25,7 @@ export class NativeChecker {
   // asi que la cache vive en la clase y no en un argumento recursivo.
   // 0 = no muta, 1 = muta, 2 = en curso (ciclo).
   mutationCache: Map<string,number>;
+  shapeDepth: number;
   // #223: literales sin tipo con la misma forma comparten tipo (el primero).
   literalShapeKeys: string[]; literalShapeTypes: string[];
   // #273: comprobación en compilación de JSON.parse<T>("texto constante").
@@ -41,7 +42,7 @@ export class NativeChecker {
   constructor(graph: ModuleGraph, binding: BindingResult) {
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = [];
-    this.mutationCache = new Map<string,number>(); this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
+    this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
     this.offsets = []; this.referenceStart = []; this.referenceList = []; this.pendingFields = []; this.transferMemo = new Map<string,boolean>(); this.resourceIndex = new ResourceFields();
   }
@@ -490,10 +491,19 @@ export class NativeChecker {
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid + 1) {
       const symbol: rc<BindingSymbol> = this.binding.symbols[sid];
       if (symbol.name == "") continue;
-      if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(symbol.kind)) result = replaceType(result, this.nominal(sid), symbol.name);
+      if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(symbol.kind)) result = replaceType(result, this.nominal(sid), symbol.name.startsWith("__Lit") ? this.literalShape(sid) : symbol.name);
       if (symbol.kind == "TypeParameter") result = replaceType(result, "@" + numberToString(sid), symbol.name);
     }
     return result;
+  }
+  // Un literal de objeto ({ x: 1 }) es una interfaz sintética "__LitN": en los mensajes se muestra como `{ x: number }`.
+  literalShape(sid: number): string {
+    const symbol: rc<BindingSymbol> = this.binding.symbols[sid]; let fields: string[] = [];
+    if (symbol.module < 0 || this.shapeDepth > 2) return "{ ... }";
+    this.shapeDepth = this.shapeDepth + 1;
+    for (const member of this.scopeMembers(symbol.module,symbol.node)) { const item: rc<BindingSymbol> = this.binding.symbols[member]; if (item.name == "") continue; fields.push(item.name + ": " + this.displayType(this.symbolType(member,symbol.module,symbol.node))); }
+    this.shapeDepth = this.shapeDepth - 1;
+    return fields.length == 0 ? "{}" : "{ " + fields.join("; ") + " }";
   }
   // Ruta estrechable de un acceso: s<símbolo>.campo.campo o this.campo; "" si no lo es.
   accessPath(module: number, id: number): string {
@@ -1458,7 +1468,18 @@ export class NativeChecker {
     let count: number = 0; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) count = count + 1;
     return count;
   }
+  // Miembros de los tipos del runtime que el checker resuelve a mano (para sugerir "¿querías decir 'push'?").
+  // Hay un test que comprueba que cada nombre se acepta, para que la lista no se desfase.
+  builtinMemberNames(valueType: string): string[] {
+    const plain: string = memoryValue(valueType);
+    if (plain == "string") return ["length","at","charAt","charCodeAt","codePointAt","concat","endsWith","includes","indexOf","lastIndexOf","localeCompare","match","matchAll","padEnd","padStart","repeat","replace","replaceAll","search","slice","split","startsWith","substr","substring","toLowerCase","toString","toUpperCase","trim","trimEnd","trimStart"];
+    if (plain.endsWith("[]")) return ["length","at","concat","entries","every","fill","filter","find","findIndex","findLast","findLastIndex","flat","flatMap","forEach","includes","indexOf","join","keys","lastIndexOf","map","pop","push","reduce","reduceRight","reverse","shift","slice","some","sort","splice","toReversed","toSorted","toSpliced","unshift","values","with"];
+    if (genericBase(plain) == "Map") return ["size","clear","delete","entries","forEach","get","has","keys","set","values"];
+    if (genericBase(plain) == "Set") return ["size","add","clear","delete","entries","forEach","has","keys","values"];
+    return [];
+  }
   memberNames(valueType: string): string[] {
+    const builtin: string[] = this.builtinMemberNames(valueType); if (builtin.length > 0) return builtin;
     let names: string[] = []; let receiver: string = memoryValue(valueType); if (receiver.startsWith("class:")) receiver = receiver.slice(6,receiver.length);
     for (const part of splitTypes(receiver,"&")) {
       const owner: number = this.nominalSymbol(part); if (owner < 0) continue;
@@ -1466,6 +1487,51 @@ export class NativeChecker {
       for (const i of this.scopeMembers(s.module,s.node)) { const item = this.binding.symbols[i]; if (item.name != "constructor" && !names.includes(item.name)) names.push(item.name); }
     }
     return names;
+  }
+  // Firma legible de una declaración: `f(x: number, y: string): number`.
+  signatureText(ownerModule: number, candidate: number): string {
+    const declaration: rc<AstNode> = this.node(ownerModule,candidate); const signature: string = this.signature(ownerModule,candidate);
+    const parameters: string[] = functionParams(signature); let shown: string[] = []; let at: number = 0;
+    for (const edge of declaration.edges) if (edge.role == EdgeRole.Params) {
+      const param: rc<AstNode> = this.node(ownerModule,edge.node); const marker: string = param.get(AttributeKind.Variadic) == "true" ? "..." : "";
+      const optional: string = param.get(AttributeKind.Optional) == "true" ? "?" : "";
+      const shownType: string = optional != "" && genericBase(parameters[at]) == "Optional" ? genericArguments(parameters[at])[0] : parameters[at];
+      if (at < parameters.length) shown.push(marker + param.get(AttributeKind.Name) + optional + ": " + this.displayType(shownType)); at = at + 1;
+    }
+    return this.attributeOf(ownerModule,candidate,AttributeKind.Name) + "(" + shown.join(", ") + "): " + this.displayType(functionReturn(signature));
+  }
+  // Con sobrecargas, la lista de firmas candidatas ayuda a ver cuál se quería llamar.
+  signatureList(ownerModule: number, candidates: number[]): string {
+    if (candidates.length < 2 || candidates.length > 6) return "";
+    let lines: string[] = []; for (const candidate of candidates) lines.push(this.signatureText(ownerModule,candidate));
+    return "\nnota: firmas disponibles: " + lines.join(" | ");
+  }
+  // Una sola declaración candidata: dice si sobran o faltan argumentos o cuál no encaja (en el argumento, no en la llamada).
+  explainCall(module: number, id: number, ownerModule: number, candidate: number, args: number[], actual: string[]): boolean {
+    const declaration: rc<AstNode> = this.node(ownerModule,candidate);
+    for (const edge of declaration.edges) if (edge.role == EdgeRole.TypeParameters) return false;
+    for (const argument of args) { const kind: NodeKind = this.kindOf(module,argument); if (kind == NodeKind.SpreadElement || kind == NodeKind.NamedArgumentExpression) return false; }
+    let required: number = 0; let total: number = 0; let names: string[] = [];
+    for (const edge of declaration.edges) if (edge.role == EdgeRole.Params) {
+      const param: rc<AstNode> = this.node(ownerModule,edge.node);
+      if (param.get(AttributeKind.Variadic) == "true") return false;
+      if (param.get(AttributeKind.Optional) != "true" && bindingChild(param,EdgeRole.DefaultValue) < 0) required = required + 1;
+      names.push(param.get(AttributeKind.Name)); total = total + 1;
+    }
+    const name: string = this.attributeOf(ownerModule,candidate,AttributeKind.Name); const shown: string = this.signatureText(ownerModule,candidate);
+    if (args.length < required || args.length > total) {
+      const expected: string = required == total ? numberToString(total) : "de " + numberToString(required) + " a " + numberToString(total);
+      this.report(module,id,"E3007: Número de argumentos incorrecto al llamar a '" + name + "': esperados " + expected + ", recibidos " + numberToString(args.length) + "\nnota: firma: " + shown + catalogArg("funcion",name) + catalogArg("esperado",expected) + catalogArg("recibidos",numberToString(args.length)) + catalogArg("firma",shown));
+      return true;
+    }
+    const parameters: string[] = functionParams(this.signature(ownerModule,candidate));
+    for (let a: number = 0; a < args.length && a < parameters.length; a = a + 1) {
+      const target: string = parameters[a]; const inner: string = genericBase(target) == "Optional" ? genericArguments(target)[0] : target;
+      if (this.compatible(actual[a],target) || this.compatible(actual[a],inner)) continue;
+      this.report(module,args[a],"E3008: Argumento " + numberToString(a + 1) + " de '" + name + "' ('" + names[a] + "'): se esperaba '" + this.displayType(target) + "' y se encontró '" + this.displayType(actual[a]) + "'\nnota: firma: " + shown + catalogArg("numero",numberToString(a + 1)) + catalogArg("funcion",name) + catalogArg("parametro",names[a]) + catalogArg("esperado",this.displayType(target)) + catalogArg("encontrado",this.displayType(actual[a])) + catalogArg("firma",shown));
+      return true;
+    }
+    return false;
   }
   unknownMember(valueType: string, name: string): string {
     const display: string = this.displayType(valueType);
@@ -2467,7 +2533,7 @@ export class NativeChecker {
       }
     }
     if (ambiguous) { this.report(module,id,"Llamada ambigua entre sobrecargas"); return "!error"; }
-    if (selected < 0) this.report(module,id,"Ninguna firma compatible con los argumentos");
+    if (selected < 0 && !(candidates.length == 1 && this.explainCall(module,id,ownerModule,candidates[0],args,actual))) this.report(module,id,"Ninguna firma compatible con los argumentos" + this.signatureList(ownerModule,candidates));
     // La llamada va a la implementación con su firma (los argumentos y el retorno se convierten).
     if (implementation >= 0 && selected >= 0) { selected = implementation; this.result.files[module].signatures[id] = this.instantiateMember(receiver,this.signature(ownerModule,implementation)); }
     this.result.files[module].selected[id] = selected;
