@@ -554,7 +554,7 @@ for(const [name,source,pattern] of [
 for(const [name,source,pattern] of [
  ['termina','function f(): never { print(1); }',/no puede terminar/],
  ['retorno','function f(): never { return; }',/no puede hacer return/],
- ['noExhaustivo','function c(x: never): never { while (true) {} } function f(v: number | string): number { if (typeof v == "number") return v; return c(v); }',/Ninguna firma compatible/],
+ ['noExhaustivo','function c(x: never): never { while (true) {} } function f(v: number | string): number { if (typeof v == "number") return v; return c(v); }',/E3008: Argumento 1 de 'c' \('x'\): se esperaba 'never'/],
  ['valor','const x: never = 1;',/E3001|incompatible|no encaja|Tipo/],
 ] as const)test(`checker: never (#236) rechaza ${name}`,()=>error(source,pattern));
 for(const [name,source,pattern] of [
@@ -574,7 +574,7 @@ for(const [name,source,pattern] of [
 ] as const)test(`checker: bytes (#241) rechaza ${name}`,()=>error(source,pattern));
 for(const [name,source,pattern] of [
  ['constRcEscribe','class N { v: number = 0; } let a: const N^ = new N(); a.v = 1;',/E4300|readonly|inmutable/],
- ['constRcARef','class N { v: number = 0; } function f(n: ref<N>): void {} const a: const N^ = new N(); f(a);',/E3001|readonly|Ninguna|incompatible/],
+ ['constRcARef','class N { v: number = 0; } function f(n: ref<N>): void {} const a: const N^ = new N(); f(a);',/E3001|E3008|readonly|Ninguna|incompatible/],
  ['valorARc','class N { v: number = 0; } const n = new N(); const a: N^ = n;',/E3001/],
  ['constRcARc','class N { v: number = 0; } const a: const N^ = new N(); const b: N^ = a;',/E3001/],
 ] as const)test(`checker: rc (#243) rechaza ${name}`,()=>error(source,pattern));
@@ -608,9 +608,33 @@ for(const [name,source,pattern] of [
  ['spreadPrimitivo','interface A { x: number } const a: A = { ...3, x: 1 };',/Solo se puede expandir un objeto/],
  ['spreadFalta','interface A { x: number } interface B { x: number; y: number } const a: A = { x: 1 }; const b: B = { ...a };',/Falta el campo 'y'/],
 ] as const)test(`checker: object spread (#409) rechaza ${name}`,()=>error(source,pattern));
+// Mensajes de error de llamadas y miembros (E3007/E3008, sugerencias, tipos de literales).
+test('checker: aridad incorrecta dice cuántos argumentos y la firma',()=>{
+ error('function f(x: number, y?: number): number { return x; } const v = f();',/E3007: .*'f': esperados de 1 a 2, recibidos 0\nnota: firma: f\(x: number, y\?: number\): number/);
+ error('function f(x: number): number { return x; } const v = f(1, 2);',/E3007: .*'f': esperados 1, recibidos 2/);
+});
+test('checker: un argumento que no encaja se señala en el argumento y dice el parámetro',()=>{
+ const source='function g(a: number, b: string): void {} g(1, 2);';
+ const result=error(source,/E3008: Argumento 2 de 'g' \('b'\): se esperaba 'string' y se encontró 'number'/);
+ const found=result.diagnostics.find((d:any)=>d.phase==="checker"&&d.code==="E3008");
+ assert.equal(found.offset,source.lastIndexOf('2'),'el error cae en el argumento, no en la llamada');
+});
+test('checker: con varias sobrecargas lista las firmas',()=>{
+ error('function f(x: number): number; function f(x: string): string; function f(x: number | string): number | string { return x; } const v = f(true);',/Ninguna firma compatible[^]*firmas disponibles: f\(x: number\): number \| f\(x: string\): string/);
+});
+test('checker: miembro desconocido de array/string/Map sugiere el cercano',()=>{
+ error('const a: number[] = [1]; a.pusj(2);',/no declara el miembro 'pusj'\nayuda: ¿querías decir 'push'\?/);
+ error('const s: string = "x"; s.toUpperCas();',/¿querías decir 'toUpperCase'\?/);
+ error('const m = new Map<string, number>(); m.hass("a");',/¿querías decir 'has'\?/);
+});
+test('checker: los tipos de literal de objeto se muestran como { campo: tipo }',()=>{
+ const g=error('const o = { x: 1 }; const v = o.y;',/no declara el miembro 'y'/);
+ assert.ok(!g.diagnostics.some((d:any)=>/__Lit/.test(d.message)),JSON.stringify(g.diagnostics));
+ error('const o = { x: 1 }; const s: string = o;',/se esperaba 'string' y se encontró '\{ x: number \}'/);
+});
 test('checker: llamar a algo que no es una función (#410)',()=>error('const xs = [1, 2]; const v = xs[0](1);',/no es una función/));
 for(const [name,source,pattern] of [
- ['sinFirma','function f(x: number): number; function f(x: number | string): number | string { return x; } const v = f("a");',/Ninguna firma compatible/],
+ ['sinFirma','function f(x: number): number; function f(x: number | string): number | string { return x; } const v = f("a");',/E3008: Argumento 1 de 'f' \('x'\): se esperaba 'number'/],
  ['dosCuerpos','function f(x: number): number; function f(x: number): number { return x; } function f(x: string): string { return x; } const v = f(1);',/una sola implementación/],
 ] as const)test(`checker: sobrecargas TS (#411) rechaza ${name}`,()=>error(source,pattern));
 test('checker: rc (#243) comparte, muta y se guarda en campos',()=>check('class N { v: number = 0; } class G { hijo: N^; constructor(h: N^) { this.hijo = h; } } const a: N^ = new N(); const b: rc<N> = a; b.v = 2; const g = new G(a); const c: const N^ = g.hijo; print(c.v + a.v);'));
