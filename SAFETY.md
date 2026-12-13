@@ -1,7 +1,4 @@
-# Flujo, memoria, capturas y API pública nativos (v64)
-
-> **Histórico:** las comparaciones con stage 0 (`src/`) describen el compilador de
-> arranque retirado en #140.
+# Flujo, memoria, capturas y API pública nativos
 
 `safety.ts` ejecuta una pasada ETS después de la comprobación de tipos. Consume
 el grafo, el binding y las tablas tipadas de **la misma carga**. No modifica
@@ -47,19 +44,13 @@ o todavía no inicializados, o atravesar un préstamo activo, se rechazan en lug
 
 `using` crea un binding inmutable y conserva las reglas de transferencia de
 ownership; puede aplicarse también a valores escalares. El checker no ejecuta
-ni publica instrucciones de destrucción. El codegen actual de stage 0 usa el
-RAII ordinario del tipo C++: no invoca automáticamente un método llamado
-`dispose`. El contrato de limpieza por return/break/continue/suspensión para
-el consumidor IR sigue pendiente en B02/M01/M05 de [PENDING.md](../PENDING.md).
-Generar esas instrucciones será responsabilidad del lowering; no se presenta
-una tabla de offsets de préstamos como prueba de limpieza de todas las rutas.
+ni publica instrucciones de destrucción; eso corresponde al lowering del IR.
 
 ## Préstamos y readonly
 
 Se resuelven `ref<T>`, `constRef<T>`, `ptr<T>`, `constPtr<T>` y el modificador
 fuente `readonly T`. `ref(x)`/`constRef(x)` tienen identidad de valor en el
-binder y declaraciones canónicas en `types/estatic.d.ts`; stage 0 ya reconocía
-esos helpers. Los nombres locales homónimos conservan su comportamiento normal.
+binder y declaraciones canónicas en `types/estatic.d.ts`. Los nombres locales homónimos conservan su comportamiento normal.
 
 - Los préstamos sólo se permiten como parámetros o handles locales con origen
   lvalue conocido. No se pueden devolver, almacenar en fields/globals ni
@@ -99,7 +90,7 @@ los arrows exteriores necesarios.
 
 `captures` contiene `{module,closure,symbol,mode}`. Un lector captura por valor.
 Si un arrow modifica estado capturado, todas sus capturas se clasifican por
-referencia, siguiendo la política del backend actual. Se permite su uso local.
+referencia, siguiendo la política del backend. Se permite su uso local.
 Capturar préstamos u owners sin lifetime demostrado produce E4209. Las funciones
 nombradas anidadas conservan su entorno por identidad de símbolo. This se captura
 por referencia para uso local; su transporte fuera del ámbito produce E4210.
@@ -114,7 +105,7 @@ invocado una closure mutable para calcularlos.
 Se rechaza E4210 cuando una closure conocida por capturar por referencia puede
 salir por un retorno explícito/implícito, un contenedor retornado, almacenamiento
 global/exterior o un argumento callback cuya retención no se ha demostrado.
-v64 consulta [resúmenes de efectos](./EFFECTS.md): un consumidor demostrado
+Se consultan los [resúmenes de efectos](./EFFECTS.md): un consumidor demostrado
 como no retenedor permite closures locales por referencia. Una llamada opaca
 conserva el rechazo conservador.
 Los lectores devueltos por valor y la mutación de globals de vida estática
@@ -148,22 +139,14 @@ usar su tipo inferido. No persiste huellas de API ni introduce invalidación
 semántica incremental. Un error mantiene el archivo y el nodo de la firma que
 expone el tipo; los spans internos de anotaciones siguen limitados por el parser.
 
-## Validación y límites de la entrega
+## Validación y límites
 
-La suite nativa construye el ejecutable C++20 obligatoriamente. Cada invocación
-repite checker+seguridad y compara la salida completa; además verifica sintaxis
-y binding intactos. Incluye ramas, bucles, argumentos/defaults, préstamos en la
-misma línea, capturas seguras y peligrosas, aliases cíclicos, contenedores,
-reexports y homónimos entre módulos. Se conservan las regresiones anteriores.
-
-Hay contrastes con stage 0 y diferencias expresamente registradas. A las cuatro
-diferencias de v62 se añaden dos casos de préstamos en una sola línea que el
-checker TS directo rechaza por su granularidad de líneas y el nativo acepta
-usando offsets. Los callables reasignados usan conjuntos conservadores de destinos y la
-recursión consulta resúmenes; los casos opacos siguen restringidos. Permanecen
-las restricciones a callbacks retenidos, owners capturados y almacenamiento de
-préstamos en packs sin contrato de lifetime. Los owners se transfieren mediante move.
-No se anuncia paridad general ni se cambia el checker TS para ocultar diferencias.
+La suite cubre ramas, bucles, argumentos/defaults, préstamos en la misma línea,
+capturas seguras y peligrosas, aliases cíclicos, contenedores, reexports y
+homónimos entre módulos. Los callables reasignados usan conjuntos conservadores de
+destinos y la recursión consulta resúmenes; los casos opacos siguen restringidos,
+igual que los callbacks retenidos, los owners capturados y los préstamos en packs
+sin contrato de lifetime.
 
 Los resúmenes de llamadas recursivas conservan la autorización del parámetro
 prestado o receptor que origina el acceso. Reenviar un parámetro ref permite
@@ -172,8 +155,7 @@ mismo préstamo sigue rechazándose. Los packs se validan después de selecciona
 la sobrecarga: un candidato descartado no añade errores de lifetime y un tipo
 callable con parámetros prestados no se confunde con almacenar un préstamo.
 
-El CLI principal y el codegen histórico conservan su cadena. Estos resultados
-semánticos nativos alimentan además el lowering del IR `ets-ir-2` y, desde ahí,
+Estos resultados semánticos alimentan el lowering del IR `ets-ir-2` y, desde ahí,
 la emisión a C++ del programa solicitado por el backend documentado en
 [../ir/CPP.md](../ir/CPP.md). No hay caché semántica nativa, scheduler paralelo
 ni certificación completa de memoria.
@@ -219,8 +201,7 @@ efectos opacos y acceso a globals con ownership sin duración demostrada.
 All/race y for-await combinan conservadoramente los destinos posibles. No prueban
 multiplicidad exacta ni un orden arbitrario de tareas que comparten owners. Las
 tareas opacas conservan obligaciones de efectos; las restricciones de captura de
-owners y receptores no desaparecen al envolver una función en async. El soporte
-nativo de estas reglas no conecta todavía sus tablas al codegen.
+owners y receptores no desaparecen al envolver una función en async. 
 
 Los callbacks funcionales observan los elementos y payloads por valor o constRef;
 no reciben ref mutable del elemento de arrays/Optional. El acumulador de reduce

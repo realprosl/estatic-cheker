@@ -8,8 +8,8 @@ implementadas y sus límites; las secciones siguientes conservan los requisitos
 arquitectónicos del consumidor y de futuros backends.
 
 El lowering exige un proyecto nativo comprobado sin diagnósticos. No cuenta
-`COMPTIME_UNSUPPORTED` como soporte, se consume mediante el backend C++ de `compiler/backend/cpp/`, sin sustituir
-el CLI histórico y no certifica por sí solo el cierre global de [PENDING.md](../PENDING.md).
+`COMPTIME_UNSUPPORTED` como soporte.
+Lo consume el backend C++ de `compiler/backend/cpp/`.
 
 El AST de entrada seguirá pudiendo ser la arena actual `nodes[]`: no hace falta
 convertirlo primero en un árbol de objetos propietarios. El IR tendrá sus propias
@@ -21,12 +21,12 @@ Cada codegen consumirá ese IR y hará su propio lowering de representación,
 ABI y runtime. Así no necesitará volver a resolver nombres o inferir tipos
 recorriendo el AST sintáctico.
 
-## Primera entrega implementable
+## Forma del IR
 
-Empezar por un IR tipado con funciones, bloques básicos, valores temporales y
+Un IR tipado con funciones, bloques básicos, valores temporales y
 places (local/global, campo e índice). Usar temporales de asignación única
-para resultados y places explícitos para memoria; no exigir todavía convertir
-todas las variables mutables a SSA ni implementar optimizaciones.
+para resultados y places explícitos para memoria; no se convierten
+todas las variables mutables a SSA.
 
 | Parte | Contrato común |
 |---|---|
@@ -58,9 +58,8 @@ justifican eliminar instrucciones.
 El IR común conserva tipos y operaciones lógicas. El layout físico, tamaños,
 alineación, convención de llamada, nombres del runtime, representación de strings,
 closures y dispatch pertenecen al lowering del backend. Una capa de capacidades
-rechazará operaciones no soportadas antes de emitir código. La primera conexión
-será C++20, manteniendo el CLI actual hasta validar el recorrido completo.
-Otros backends se incorporarán con un codegen propio sobre el mismo contrato.
+rechazará operaciones no soportadas antes de emitir código. El backend actual es C++20.
+Otros backends se incorporarían con un codegen propio sobre el mismo contrato.
 
 El contrato de entrada deberá distinguir nodos sintácticos sin tipo de valor,
 nodos huérfanos y operaciones que sí requieren tipos, firmas o conversiones.
@@ -68,7 +67,7 @@ No se exige que todas las celdas de `types[]` sean no vacías. La identidad de
 entrada es módulo/nodo de una carga; la procedencia persistente conserva además
 `moduleId` y `sourceHash`, según [MODULES.md](./MODULES.md).
 
-Antes del primer codegen habrá un verificador del IR: tipos de operandos y
+El verificador del IR comprueba: tipos de operandos y
 terminadores, destinos existentes, definición/uso de temporales, accesos a places
 y transferencias de ownership/préstamos. Los tests cubrirán lowering y errores
 del verificador; después se comparará el comportamiento del C++ generado con

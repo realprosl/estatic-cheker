@@ -1,4 +1,4 @@
-# Resúmenes nativos de efectos y préstamos (v64)
+# Resúmenes nativos de efectos y préstamos
 
 `effects.ts` consume el grafo, binding y tipos de la misma carga, junto a las
 capturas y préstamos locales de `safety.ts`. Construye tablas independientes;
@@ -77,7 +77,7 @@ fuera de su ámbito o pasarlas a un consumidor opaco conserva E4210. No hace fal
 cambiar la sintaxis ni añadir una anotación pública en esta etapa.
 Una definición sin llamadores concretos puede conservar obligaciones simbólicas;
 no debe interpretarse su tabla como autorización para invocar cualquier callback
-externo sin comprobar esas obligaciones en un futuro linker/codegen.
+externo sin comprobar esas obligaciones en el linker o el codegen.
 
 ## Límites
 
@@ -91,10 +91,9 @@ que construye esa clase, aunque el recorrido preciso todavía los comprueba.
 
 No introduce lifetime parameters, retornos prestados, contratos de C++ externo
 ni semántica incremental. Permanecen las
-restricciones de [SAFETY.md](./SAFETY.md). No implementa aún el [IR](./IR.md)
-ni conecta estas tablas al codegen del programa. Las pruebas nativas verifican
+restricciones de [SAFETY.md](./SAFETY.md). Las pruebas nativas verifican
 invariancia/repetición, casos aceptados/rechazados y reutilización de la caché;
-no equivalen a paridad completa con el checker TypeScript.
+no demuestran que el análisis sea completo.
 
 ## Argumentos y contenedores
 
