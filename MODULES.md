@@ -11,7 +11,7 @@ Cada `files[m]` publica `file` (ruta canónica), `moduleId` y `sourceHash`. Un n
 se localiza por `(moduleId, sourceHash, node)` y conserva su `span` original.
 Los índices numéricos `m`, `node`, `symbol` siguen siendo referencias eficientes
 de esta carga. No son IDs persistentes; una edición puede cambiar el orden de
-las arenas. La futura IR debe conservar esta procedencia al derivar nodos.
+las arenas. El IR conserva esta procedencia al derivar nodos.
 
 `symbolIds` corresponde uno a uno con `binding.symbols`. Normaliza aliases a
 su origen y usa claves de módulo, ámbitos léxicos, clase/nombre de declaración
@@ -56,7 +56,7 @@ publica `semanticKey`: no puede certificar reutilización entre builds.
 
 Estos registros son datos del frontend. El checker sigue ejecutándose en cada
 carga; no se implementa aquí una caché persistente de resultados semánticos.
-No hay IR, generación C++, caché de objetos ni enlace. Un backend deberá añadir
+Un backend debe añadir
 su versión, target, opciones y sus dependencias específicas a la clave de sus
 artefactos; estos hashes por sí solos no autorizan reutilizarlos.
 
