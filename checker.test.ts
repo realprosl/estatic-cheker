@@ -2364,3 +2364,45 @@ test('checker: un índice entero se queda como entero (#457)',()=>{
  }
  error('let a:number[]=[1];print(a["0"]);',/E3001/);
 });
+// estatic_ts#503: tipar los campos sintéticos de un literal (o el literal sin el contexto
+// de un constRef<T>) lo dejaba sin el tipo esperado.
+const literalTypes503='interface Item{title:string;align?:string;} interface Props{items:Item[];} function count(p:Props):number{return p.items.length;} ';
+const borrow503='function g(s:constRef<string>):number{return 1;} function h(s:constRef<string>):number{return g(s);} ';
+for(const [name,source] of [
+ ['array de objetos','print(count({items:[{title:"a"},{title:"b",align:"r"}]}));'],
+ ['array vacío','print(count({items:[]}));'],
+ ['spread','const xs:Item[]=[{title:"a"}];print(count({items:[...xs,{title:"b"}]}));'],
+ ['retorno','function mk():Props{return {items:[{title:"a"}]};} print(mk().items.length);'],
+ ['arrow con bloque','const mk=():Props=>{return {items:[{title:"a"}]};};print(mk().items.length);'],
+ ['arrow con expresión','const mk=():Props=>({items:[{title:"a"}]});print(mk().items.length);'],
+ ['campo opcional','interface O{items?:Item[];} const o:O={items:[{title:"a"}]};const e:O={items:[]};'],
+ ['i64[]','interface N{n:i64[];} const n:N={n:[1,2]};'],
+ ['push','let ps:Props[]=[];ps.push({items:[{title:"a"}]});'],
+] as const)for(const prefix of ["",borrow503,'function g(s:ref<number[]>):number{return 1;} function h(s:ref<number[]>):number{return g(s);} '])
+ test(`checker: literal anidado con contexto (#503): ${name}${prefix===""?"":prefix===borrow503?", con constRef reenviado":", con ref reenviado"}`,()=>check(prefix+literalTypes503+source));
+for(const [name,source] of [
+ ['array de objetos','function f(x:constRef<Item[]>):number{return x.length;} f([{title:"a"},{title:"b",align:"r"}]);'],
+ ['array vacío','function f(x:constRef<Item[]>):number{return x.length;} f([]);'],
+ ['objeto','function f(x:constRef<Props>):number{return x.items.length;} f({items:[{title:"a"}]});'],
+ ['sintaxis const T&','function f(x:const Item[]&):number{return x.length;} f([{title:"a"}]);'],
+ ['unión','function f(x:constRef<(number|string)[]>):number{return x.length;} f([1,2]);'],
+ ['i64[]','function f(x:constRef<i64[]>):number{return x.length;} f([1,2]);'],
+ ['readonly','function f(x:readonly Item[]):number{return x.length;} f([{title:"a"},{title:"b",align:"r"}]);'],
+ ['valor por defecto','function f(x:constRef<Item[]>=[]):number{return x.length;} f();'],
+ ['genérico','function f<T>(x:constRef<T[]>):number{return x.length;} const a:number[]=[1];f(a);f([1]);function r(x:ref<string[]>):number{return f(x);} let b:string[]=["a"];r(b);'],
+ ['campo desde un préstamo','function mk(s:constRef<string>,x:constRef<Item[]>):Props{const i:Item={title:s};return {items:x};} mk("a",[]);'],
+ ['spread de un préstamo','function f(x:constRef<Item[]>):Props{return {items:[...x,{title:"z"}]};} f([]);'],
+] as const)test(`checker: literal pasado a constRef<T> (#503): ${name}`,()=>check(literalTypes503+source));
+test('checker: el contexto de constRef<T> no acepta literales incorrectos (#503)',()=>{
+ error(literalTypes503+'function f(x:constRef<Item[]>):number{return x.length;} f([{titulo:"a"}]);',/Campo desconocido 'titulo'/);
+ error(literalTypes503+'function f(x:constRef<Item[]>):number{return x.length;} f([{title:3}]);',/E3001/);
+ error(literalTypes503+'function f():constRef<Item[]>{return [{title:"a"}];} f();',/E4203/);
+ error(literalTypes503+'function f(x:ref<Item[]>):void{x.pop();} f([{title:"a"}]);',/E3008/);
+ error('class R{n:number=0;} function f(x:constRef<ptr<R>[]>):ptr<R>[]{return [...x];}',/E4101/);
+});
+test('checker: un error de tipos no expande los literales de todo el programa (#503)',()=>{
+ // Cada literal se expandía dentro de los demás (cúbico): 300 no terminaban.
+ let source='interface P{v:string;} function f(p:P):string{return p.v;} ';
+ for(let i=0;i<300;i++)source+=`const v${i}={a${i}:1,b:{c${i}:"x"}};`;
+ const started=Date.now();error(source+'f(3);',/E3008.*'P'/);assert.ok(Date.now()-started<20000);
+});

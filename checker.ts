@@ -39,7 +39,10 @@ export class NativeChecker {
   // por nodo (vértice = offset del módulo + nodo) y campos aún sin tipo.
   indexed: boolean; memberGroups: Map<string,number>; memberStart: number[]; memberList: number[];
   offsets: number[]; referenceStart: number[]; referenceList: number[]; pendingFields: number[]; transferMemo: Map<string,boolean>; resourceIndex: ResourceFields;
+  // #503: interfaces sintéticas de literales cuya comprobación espera al final.
+  literalsReady: boolean; deferredModules: number[]; deferredNodes: number[];
   constructor(graph: ModuleGraph, binding: BindingResult) {
+    this.literalsReady = false; this.deferredModules = []; this.deferredNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = [];
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
@@ -60,7 +63,7 @@ export class NativeChecker {
       }
       groups.push(group);
       const kind: string = this.binding.symbols[sid].kind;
-      if (kind == "ClassField" || kind == "InterfaceField" || kind == "UnionVariant") this.pendingFields.push(sid);
+      if ((kind == "ClassField" || kind == "InterfaceField" || kind == "UnionVariant") && !(kind == "InterfaceField" && scope >= 0 && this.literalInterface(this.binding.symbols[sid].module,this.binding.scopes[scope].node))) this.pendingFields.push(sid);
     }
     this.memberStart.push(0); for (let g: number = 0; g < counts.length; g = g + 1) this.memberStart.push(this.memberStart[g] + counts[g]);
     let cursor: number[] = []; for (let g: number = 0; g < counts.length; g = g + 1) cursor.push(this.memberStart[g]);
@@ -78,6 +81,30 @@ export class NativeChecker {
     let at: number[] = []; for (let v: number = 0; v < total; v = v + 1) at.push(this.referenceStart[v]);
     for (let r: number = 0; r < vertices.length; r = r + 1) this.referenceList.push(-1);
     for (let r: number = 0; r < vertices.length; r = r + 1) if (vertices[r] >= 0) { this.referenceList[at[vertices[r]]] = r; at[vertices[r]] = at[vertices[r]] + 1; }
+  }
+  // #503: "__LitN", la interfaz sintética de un literal de objeto. Sus campos tienen
+  // el tipo de su valor ($valueof$): pedirlo tipa ese valor sin contexto y lo deja en
+  // caché, así que solo se puede pedir si el literal ha adoptado la forma (annotation)
+  // o cuando ya está todo comprobado.
+  literalInterface(module: number, node: number): boolean {
+    return module >= 0 && node >= 0 && this.kindOf(module,node) == NodeKind.InterfaceDeclaration && this.attributeOf(module,node,AttributeKind.Name).startsWith("__Lit");
+  }
+  adoptLiteral(sid: number): void {
+    const owner: rc<BindingSymbol> = this.binding.symbols[sid]; if (!this.literalInterface(owner.module,owner.node)) return;
+    for (const member of this.scopeMembers(owner.module,owner.node)) if (this.binding.symbols[member].kind == "InterfaceField" && this.result.symbolTypes[member] == "" && !this.pendingFields.includes(member)) this.pendingFields.push(member);
+  }
+  // Un literal pasado a un constRef<T> / readonly<T> se construye como T, y un array
+  // donde se espera T[] | undefined, como T[] (#503).
+  literalContext(module: number, id: number, expected: string): string {
+    if (expected == "") return expected;
+    const kind: NodeKind = this.kindOf(module,id); const array: boolean = kind == NodeKind.ArrayLiteralExpression;
+    if (!array && kind != NodeKind.ObjectLiteralExpression && !this.integerLiteral(module,id)) return expected;
+    let context: string = expected; while (memoryMode(context) == "constRef" || memoryMode(context) == "readonly") context = memoryInner(context);
+    if (array && genericBase(context) == "Optional") {
+      const inner: string = genericArguments(context)[0];
+      if (inner.endsWith("[]") || fixedArraySize(inner) >= 0 || semanticTuple(inner)) context = inner;
+    }
+    return context;
   }
   // Símbolos declarados en el ámbito del nodo (module, node), en orden de sid.
   scopeMembers(module: number, node: number): number[] {
@@ -490,7 +517,9 @@ export class NativeChecker {
     if (result.indexOf("#",0) < 0 && result.indexOf("@",0) < 0) return result;
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid + 1) {
       const symbol: rc<BindingSymbol> = this.binding.symbols[sid];
-      if (symbol.name == "") continue;
+      // Solo los que salen en el texto: expandir la forma de todos los literales del
+      // programa en cada mensaje era cúbico y tipaba sus valores sin contexto (#503).
+      if (symbol.name == "" || (result.indexOf(this.nominal(sid),0) < 0 && result.indexOf("@" + numberToString(sid),0) < 0)) continue;
       if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(symbol.kind)) result = replaceType(result, this.nominal(sid), symbol.name.startsWith("__Lit") ? this.literalShape(sid) : symbol.name);
       if (symbol.kind == "TypeParameter") result = replaceType(result, "@" + numberToString(sid), symbol.name);
     }
@@ -1067,7 +1096,10 @@ export class NativeChecker {
       // Un literal de objeto anidado no se comprueba aquí: lo hará su propio literal,
       // quizá con contexto (o se quedaría tipado sin él y en caché).
       if (this.kindOf(module,node) == NodeKind.ObjectLiteralExpression && this.attributeOf(module,node,AttributeKind.DeclaredType) != "") return this.annotation(module,node,this.attributeOf(module,node,AttributeKind.DeclaredType));
-      const valueType: string = this.expression(module,node,""); return literalType(valueType) ? literalKind(valueType) : valueType; }
+      let valueType: string = this.expression(module,node,"");
+      // { title: s } con s: constRef<string> guarda una copia, no el préstamo (#503).
+      if (borrowedType(valueType)) valueType = memoryInner(valueType);
+      return literalType(valueType) ? literalKind(valueType) : valueType; }
     const generic: number = text.indexOf("<",0);
     if (generic > 0 && text.endsWith(">")) {
       const sid: number = this.qualifiedType(module,id,text.slice(0,generic));
@@ -1091,7 +1123,7 @@ export class NativeChecker {
     if (s.kind == "TypeParameter") return "@" + numberToString(sid);
     if (["ClassDeclaration","TypeAliasDeclaration","UnionDeclaration"].includes(s.kind) && this.genericParameters(sid).length > 0) { let empty: string[] = []; return this.instantiateType(module,id,sid,empty); }
     if (s.kind == "TypeAliasDeclaration") return this.symbolType(sid,module,id);
-    if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) return this.nominal(sid);
+    if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) { this.adoptLiteral(sid); return this.nominal(sid); }
     if (s.kind == "builtin-type" && bytesType(s.name)) return s.name;
     if (s.kind == "builtin-type" && ["JsonValue","TcpListener","TcpConnection","TlsContext","TlsConnection","CancellationSource","CancellationToken","Request","Response","Server","HttpClientResponse","Timer","Console","ProcessReadable","ProcessWritable","ChildProcess"].includes(s.name)) return s.name;
     return this.unsupported(module,id,"tipo " + text);
@@ -1193,12 +1225,16 @@ export class NativeChecker {
   transferType(text: string): boolean {
     // Mismo recorrido que antes sobre todos los símbolos, pero solo por los
     // campos que siguen sin tipo (los demás ya no cambian).
-    this.index(); const pending: number[] = this.pendingFields; let rest: number[] = [];
-    for (const sid of pending) {
-      const field = this.binding.symbols[sid];
-      if (this.result.symbolTypes[sid] == "" && this.symbolStates[sid] != 1) this.symbolType(sid,field.module,field.node);
-      if (this.result.symbolTypes[sid] == "") rest.push(sid);
+    this.index(); let more: boolean = true;
+    while (more) {
+      more = false; const pending: number[] = this.pendingFields;
+      for (const sid of pending) if (this.result.symbolTypes[sid] == "" && this.symbolStates[sid] != 1) {
+        if (this.symbolStates[sid] == 0) more = true;
+        const field = this.binding.symbols[sid]; this.symbolType(sid,field.module,field.node);
+      }
+      // Tipar un campo puede hacer que un literal adopte su forma y añada los suyos: otra vuelta.
     }
+    let rest: number[] = []; for (const sid of this.pendingFields) if (this.result.symbolTypes[sid] == "") rest.push(sid);
     this.pendingFields = rest;
     // Con todos los campos ya tipados el resultado no cambia: se memoriza. Cada
     // consulta de una clase recorría todos los símbolos buscando sus campos (#344).
@@ -1222,7 +1258,12 @@ export class NativeChecker {
     }
     return values;
   }
-  inferToken(pattern: string, actual: string, token: string): string { return resourceSubstitution(pattern,actual,token); }
+  inferToken(pattern: string, actual: string, token: string): string {
+    const inferred: string = resourceSubstitution(pattern,actual,token);
+    // Un parámetro constRef<T[]> presta cualquier T[] (o ref<T[]>): T sale del valor prestado (#503).
+    if (inferred != "" || memoryMode(pattern) != "constRef" || memoryMode(actual) == "constRef") return inferred;
+    return resourceSubstitution(memoryInner(pattern),borrowedType(actual) ? memoryInner(actual) : actual,token);
+  }
   packSignature(module: number, id: number, ownerModule: number, candidate: number, args: number[], actual: string[], positions: number[], expected: string): string {
     const declaration: rc<AstNode> = this.node(ownerModule,candidate); let signature: string = this.signature(ownerModule,candidate);
     const parameters: string[] = functionParams(signature); const rest: number = restPosition(signature); if (rest < 0) return "";
@@ -2574,6 +2615,7 @@ export class NativeChecker {
   expression(module: number, id: number, expected: string): string {
     if (id < 0) return "void";
     if ((this.depth) > 128) { this.report(module,id,"Límite de inferencia excedido"); return "!error"; }
+    expected = this.literalContext(module,id,expected);
     if (this.result.files[module].states[id] == 2) {
       if ((expected == "i64" || expected == "u64") && this.integerLiteral(module,id)) { this.literalRange(module,id,expected); this.result.files[module].types[id] = expected; }
       return this.result.files[module].types[id];
@@ -2929,7 +2971,12 @@ export class NativeChecker {
       for (const edge of n.edges) if (edge.role == EdgeRole.Elements) {
         const spread: boolean = this.kindOf(module,edge.node) == NodeKind.SpreadElement;
         if (spread) {
-          const source: string = memoryValue(this.expression(module,edge.node,element == "" ? "" : semanticArray(element)));
+          const origin: string = this.expression(module,edge.node,element == "" ? "" : semanticArray(element)); const source: string = memoryValue(origin);
+          // [...xs] con xs: constRef<T[]> copia los elementos (#503).
+          if (borrowedType(origin)) {
+            if (this.transferType(source)) this.report(module,edge.node,"E4101: el spread copiaría elementos con ownership de un array prestado");
+            this.result.files[module].conversions[bindingChild(this.node(module,edge.node),EdgeRole.Expression)] = source;
+          }
           let additions: string[] = []; let extent: number = 1;
           if (source.endsWith("[]")) { additions.push(semanticElement(source)); knownLength = false; }
           else if (fixedArraySize(source) >= 0) {
@@ -3322,6 +3369,7 @@ export class NativeChecker {
       this.switches = this.switches - 1; return;
     }
     if (kind == NodeKind.BreakStatement || kind == NodeKind.ContinueStatement) { if (loop == 0 && (kind == NodeKind.ContinueStatement || this.switches == 0)) this.report(module,id,nodeKindName(kind) + " fuera de su contexto de bucle/switch"); return; }
+    if (!this.literalsReady && kind == NodeKind.InterfaceDeclaration && this.literalInterface(module,id)) { this.deferredModules.push(module); this.deferredNodes.push(id); return; }
     if (kind == NodeKind.ClassDeclaration || kind == NodeKind.InterfaceDeclaration) {
       for (const edge of n.edges) {
         if (edge.role == EdgeRole.TypeParameters) { const p: rc<AstNode> = this.node(module,edge.node); if (p.get(AttributeKind.Variadic) == "true") this.report(module,id,"Los packs de tipos sólo se admiten en funciones"); }
@@ -3423,6 +3471,10 @@ export class NativeChecker {
       if (this.binding.files[m].nodeScopes[id] >= 0 && this.kindOf(m,id) == NodeKind.ArrowFunctionExpression) this.statement(m,id,"",0);
       if (this.binding.files[m].nodeScopes[id] >= 0 && this.kindOf(m,id) == NodeKind.Decorator) this.decorator(m,id);
     }
+    // Las formas de los literales, cuando sus valores ya se han comprobado con su
+    // contexto (también los que están dentro de una arrow) (#503).
+    this.literalsReady = true;
+    for (let at: number = 0; at < this.deferredNodes.length; at = at + 1) this.statement(this.deferredModules[at],this.deferredNodes[at],"",0);
     profileEnd("types-arrows",arrowsProfile); const signaturesProfile = profileBegin();
     // Safety checks also need the types of unused fields/parameters/receivers.
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid + 1) {
