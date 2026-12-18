@@ -2404,5 +2404,32 @@ test('checker: un error de tipos no expande los literales de todo el programa (#
  // Cada literal se expandía dentro de los demás (cúbico): 300 no terminaban.
  let source='interface P{v:string;} function f(p:P):string{return p.v;} ';
  for(let i=0;i<300;i++)source+=`const v${i}={a${i}:1,b:{c${i}:"x"}};`;
- const started=Date.now();error(source+'f(3);',/E3008.*'P'/);assert.ok(Date.now()-started<20000);
+ // Sin límite de reloj (dependía de la máquina): se compara con el mismo programa sin error.
+ const timed=(run:()=>void)=>{const started=process.hrtime.bigint();run();return Number(process.hrtime.bigint()-started);};
+ const clean=timed(()=>check(source+'f({v:"a"});'));const failing=timed(()=>error(source+'f(3);',/E3008.*'P'/));
+ assert.ok(failing<clean*8+2e9,`con error ${failing/1e6} ms, sin error ${clean/1e6} ms`);
+});
+for(const [name,source] of [
+ ['arrow con expresión','function run(f:()=>Props):number{return f().items.length;} run(()=>({items:[{title:"a"}]}));'],
+ ['arrow con bloque y varios return','function run(f:(n:number)=>Props):number{return f(1).items.length;} run((n:number)=>{if(n>0){return {items:[]};}return {items:[{title:"a"}]};});'],
+ ['variable y campo','interface H{mk:()=>Props;opt?:()=>Item[];} const f:()=>Props=()=>({items:[{title:"a"}]});const h:H={mk:()=>({items:[]}),opt:()=>[{title:"a"}]};'],
+ ['arrow que devuelve una arrow','function two(f:()=>()=>Props):number{return f()().items.length;} two(()=>()=>({items:[{title:"a"}]}));'],
+ ['async','async function run(f:()=>Promise<Props>):Promise<void>{const p:Props=await f();} async function main():Promise<void>{await run(async()=>({items:[{title:"a"}]}));}'],
+ ['unión y tipo literal','function u(f:(b:boolean)=>number|string):void{f(true);} u((b:boolean)=>{if(b){return "a";}return 1;});function d(f:()=>"a"|"b"):void{f();} d(()=>"b");'],
+ ['owner y rc','class R{n:number=0;} function o(f:()=>ptr<R>):void{f();} function s(f:()=>rc<R>):void{f();} o(()=>new R());s(()=>new R());'],
+ ['map, flatMap y reduce','const a:string[]=["a"];const m:Item[]=a.map((s:string)=>({title:s}));const e=a.map<Item>((s:string)=>({title:s}));const t:Item[]=e;const f:Item[]=a.flatMap((s:string)=>[{title:s},{title:s,align:"r"}]);const z:Props={items:[]};const r:Props=a.reduce((p:Props,s:string)=>({items:[...p.items,{title:s}]}),z);'],
+] as const)test(`checker: retorno de una arrow según su contexto (#506): ${name}`,()=>check(literalTypes503+source));
+test('checker: el retorno contextual no acepta valores incorrectos (#506)',()=>{
+ const run=literalTypes503+'function run(f:()=>Props):number{return f().items.length;} ';
+ error(run+'run(()=>({items:[{titulo:"a"}]}));',/Campo desconocido 'titulo'/);error(run+'run(()=>"a");',/E3008/);
+ error(run+'let z:number=1;run(()=>{if(z>0){return 3;}return {items:[]};});',/E3008/);
+ error('function d(f:()=>"a"|"b"):void{f();} d(()=>"c");',/no pertenece a/);
+ error('class R{n:number=0;} function o(f:()=>ptr<R>):void{f();} function g(x:constRef<ptr<R>>):void{o(()=>x);}',/E4101/);
+});
+for(const [type,value] of [["u8","200"],["i8","-5"],["u16","0xff"],["i16","-300"],["u32","4294967295"],["i32","-7"],["f32","1.5"],["f64","-2.5"],["i64","-5"],["u64","18446744073709551615"]] as const)
+ test(`checker: literal numérico en constRef<${type}> (#507)`,()=>check(`function f(x:constRef<${type}>):void{} f(${value});function g(x:constRef<${type}>):void{} function g(x:string):void{} g(${value});g("a");function h(x:constRef<${type}>=1):void{} h();`));
+test('checker: un literal fuera de rango o un number no se prestan a constRef<u8> (#507)',()=>{
+ const f='function f(x:constRef<u8>):void{} ';
+ for(const value of ["300","-1","1.5"])error(f+`f(${value});`,/fuera de rango para u8/);
+ error(f+'const a:number=5;f(a);',/E3008/);error('function f(x:ref<u8>):void{} f(5);',/E3008/);
 });
