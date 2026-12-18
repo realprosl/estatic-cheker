@@ -274,6 +274,13 @@ export class NativeChecker {
     this.result.diagnostics.push(candidate);
   }
   unsupported(module: number, id: number, feature: string): string { this.report(module, id, "Comprobación nativa pendiente: " + feature); return "!error"; }
+  // Entre sobrecargas, on("message", …) no encaja en la que pide "exit" (#445).
+  otherLiteral(module: number, id: number, target: string): boolean {
+    if (!target.startsWith(literalTypePrefix())) return false; const n: rc<AstNode> = this.node(module,id);
+    if (n.kind != NodeKind.LiteralExpression || n.get(AttributeKind.LiteralType) != "string") return false;
+    for (const member of splitTypes(target,"|")) if (!literalType(member) || literalValue(member) == n.get(AttributeKind.Value)) return false;
+    return true;
+  }
   compatible(actual: string, expected: string): boolean {
     if (this.compatibilityDepth > 128) return false;
     this.compatibilityDepth = this.compatibilityDepth + 1; const result: boolean = this.compatibleInner(actual,expected); this.compatibilityDepth = this.compatibilityDepth - 1; return result;
@@ -2598,6 +2605,7 @@ export class NativeChecker {
         if ((spread && p != rest) || (p == rest && this.kindOf(module,args[a]) == NodeKind.NamedArgumentExpression)) matches = false;
         const parameter: string = argumentType(parameters[p],spread);
         const target: string = this.optionalParameter(ownerModule,candidate,p) && genericBase(parameter) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined" ? genericArguments(parameter)[0] : parameter;
+        if (candidates.length > 1 && this.otherLiteral(module,this.argumentValue(module,args[a]),target)) matches = false;
         if (!this.compatible(actual[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,this.argumentValue(module,args[a])))) matches = false;
       }
       if (matches) {
