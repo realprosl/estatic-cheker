@@ -368,6 +368,8 @@ test('native effects: known callback writes cannot bypass an active loan',()=>er
 
 // Summary and call-site regressions: these intentionally extend v63.
 const effectValid:Record<string,string>={
+ inertFieldsSpawn:'class A{n:number=-1;s:Optional<string> = undefined;t:string[]=[];u:number[]=[1,-2];b:boolean=!true;}async function f():Promise<void>{await sleep(1);const x:A=new A();}spawn(f());',
+ inertFieldsBorrow:'class F{t:string[]=[];}class S{a:string="";}function p():F{let o:F=new F();return o;}function f(s:ref<S>):void{const r=p();s.a="x";}',
  ephemeral:'function consume(f:()=>number):void{print(f());}function f():void{let x=0;consume(():number=>{x+=1;return x;});}f();',
  alias:'const first=():number=>1;const second=first;print(second());',
  branchTargets:'const a=():number=>1;const b=():number=>2;let f=true?a:b;print(f());',
@@ -866,6 +868,8 @@ for(const [name,source] of Object.entries({
  resultAlias:'const r:Result<number,string> = resultOk(1);print(resultValueOr(r,0));',
  failure:'const r:Result<number> = err("bad");print(r.error());',
  optionalChain:box+'const b:Optional<Box> = optionalSome(new Box());const n=b?.value??0;',
+ optionalChainField:'interface O{a?:string;p?:P;}interface P{x?:number;}function f(o?:O):string{return o?.a??"";}function g(o?:O):number{return o?.p?.x??0;}',
+ optionalChainCall:'function f(m?:Map<string,string>):string{return m?.get("a")??"";}',
  callbackLocal:'function f():number{let n=0;const o=optionalSome(():number=>{n+=1;return n;});const cb=o.value();return cb();}',
 }))test(`native optional/result accepts ${name}`,()=>check(source));
 for(const [name,source] of Object.entries({
@@ -1328,6 +1332,7 @@ for(const [name,source,pattern] of [
  ['taskCopy','const a=sleep(1);const b=a;',/E4101/],
  ['doubleAwait','const t=sleep(1);await t;await t;',/E4102/],
  ['afterMove','const t=sleep(1);const u=move(t);await t;',/E4102/],
+ ['spawnFieldCall','function g():number{return 1;}class A{n:number=g();}async function f():Promise<void>{await sleep(1);const x:A=new A();}spawn(f());',/E4204/],
  ['spawnCopy','const t=sleep(1);spawn(t);',/E4101/],
  ['spawnAgain','const t=sleep(1);spawn(move(t));await t;',/E4102/],
  ['borrowParameter','class B{}async function f(x:ref<B>):Promise<void>{}',/E4204/],

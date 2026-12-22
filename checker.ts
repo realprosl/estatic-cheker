@@ -1673,6 +1673,8 @@ export class NativeChecker {
       }
     }
   }
+  // T | undefined | undefined es T | undefined: o?.x con x?: T no envuelve dos veces (#520).
+  optionalOf(text: string): string { return genericBase(text) == "Optional" ? text : "Optional<" + text + ">"; }
   bytesSignature(module: number, id: number, params: string[], result: string): string { this.result.files[module].signatures[id] = "(" + params.join(",") + ")=>" + result; return result; }
   member(module: number, id: number, input: string, name: string, query: boolean = false): string {
     const boundType: string = this.parameterBound(memoryValue(input));
@@ -2783,7 +2785,8 @@ export class NativeChecker {
       if (kind == NodeKind.MemberExpression) {
         if (n.get(AttributeKind.Optional) == "true") {
           if (this.transferType(valueType)) this.report(module,id,"E4101: el acceso opcional no puede copiar un campo con ownership");
-          return "Optional<" + valueType + ">";
+          this.result.files[module].signatures[id] = "()=>" + valueType;
+          return this.optionalOf(valueType);
         }
         return valueType;
       }
@@ -2802,7 +2805,7 @@ export class NativeChecker {
       const context: string = optional && genericBase(expected) == "Optional" ? genericArguments(expected)[0] : expected;
       const result: string = this.call(module,id,valueType,this.result.files[module].members[id],receiver,context);
       if (this.result.files[module].members[id] >= 0) this.jsonConstant(module,id,this.binding.symbols[this.result.files[module].members[id]].module);
-      return optional && result != "void" && result != "!error" ? "Optional<" + result + ">" : result;
+      return optional && result != "void" && result != "!error" ? this.optionalOf(result) : result;
     }
     if (kind == NodeKind.NewExpression) {
       const raw: string = this.constructorName(module,id,n.get(AttributeKind.ClassName)); const rawSymbol: number = raw.indexOf("<",0) < 0 ? this.qualifiedType(module,id,raw) : -1;
