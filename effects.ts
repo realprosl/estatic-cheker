@@ -69,6 +69,20 @@ export class EffectAnalyzer {
   reference(module: number, id: number): number {
     return id < 0 ? -1 : this.binding.files[module].valueTargets[id];
   }
+  // Un valor inicial que no ejecuta nada de nadie: literales, undefined, -1, [] o {}
+  // con más de lo mismo dentro (#523). Lo demás (llamadas, nombres, new) sigue siendo opaco.
+  inertValue(module: number, id: number): boolean {
+    const kind: NodeKind = this.kindOf(module,id);
+    if (kind == NodeKind.LiteralExpression) return true;
+    if (kind == NodeKind.IdentifierExpression) return this.attributeOf(module,id,AttributeKind.Name) == "undefined";
+    if (kind != NodeKind.UnaryExpression && kind != NodeKind.ArrayLiteralExpression && kind != NodeKind.ObjectLiteralExpression) return false;
+    if (kind == NodeKind.UnaryExpression && !["-","+","!","~"].includes(this.attributeOf(module,id,AttributeKind.Operator))) return false;
+    for (const edge of this.node(module,id).edges) {
+      if (kind != NodeKind.ObjectLiteralExpression) { if (!this.inertValue(module,edge.node)) return false; continue; }
+      const value: number = this.childOf(module,edge.node,EdgeRole.Value); if (value < 0 || !this.inertValue(module,value)) return false;
+    }
+    return true;
+  }
   helper(module: number, id: number): string {
     if (this.kindOf(module,id) != NodeKind.CallExpression) return "";
     const sid: number = this.reference(module,id);
@@ -597,7 +611,7 @@ export class EffectAnalyzer {
         if (receiver == "Console" || receiver == "!Date" || (receiver == "!Math" && this.attributeOf(m,id,AttributeKind.Method) == "random")) this.summaries[owner].external = true;
       }
       if (kind == NodeKind.NewExpression) for (const sid of newClasses(classes,canonicalSymbol(this.checked.files[m].types[id]))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {
-        const value: number = this.childOf(this.binding.symbols[sid].module,e.node,EdgeRole.DefaultValue); if (value >= 0 && this.kindOf(this.binding.symbols[sid].module,value) != NodeKind.LiteralExpression) this.summaries[owner].unknown = true;
+        const value: number = this.childOf(this.binding.symbols[sid].module,e.node,EdgeRole.DefaultValue); if (value >= 0 && !this.inertValue(this.binding.symbols[sid].module,value)) this.summaries[owner].unknown = true;
       }
       if (kind == NodeKind.IdentifierExpression || kind == NodeKind.CallExpression) {
         const parent: number = this.binding.files[m].parents[id]; let writeOnly: boolean = false;
