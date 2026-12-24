@@ -1135,7 +1135,8 @@ for(const [name,source] of Object.entries({
  mutateTag:'union R={ok:true;value:number}|{ok:false;error:string};let r:R={ok:true,value:1};r.ok=false;',
 }))test(`native narrowing rejects ${name}`,()=>run(fixture(source),1));
 test('native narrowing invalidates facts after branch assignments',()=>error('union R={ok:true;value:number}|{ok:false;error:string};function f(r:R,b:boolean):number{if(r.ok){if(b)r={ok:false,error:"s"};return r.value;}return 0;}',/narrowing/));
-test('native inferred returns cannot reuse facts after calls',()=>error('union R={ok:true;value:number}|{ok:false;error:string};const f=(r:R)=>{if(r.ok){print(1);return r.value;}return 0;};',/narrowing/));
+test('native inferred returns keep facts after calls that cannot change them (#497)',()=>check('union R={ok:true;value:number}|{ok:false;error:string};const f=(r:R)=>{if(r.ok){print(1);return r.value;}return 0;};'));
+test('native inferred returns cannot reuse facts after lending the variable',()=>error('union R={ok:true;value:number}|{ok:false;error:string};function c(r:ref<R>):void{r={ok:false,error:"s"};} const f=(r:R)=>{let x:R=r;if(x.ok){c(x);return x.value;}return 0;};',/narrowing/));
 
 test('native union payload callbacks preserve effects',()=>{
  const g=check('union U=Action(()=>number)|None;let n=0;function run():number{const u:U=Action(():number=>{n+=1;return n;});return u.value();}print(run());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(effect(g,'run').writes.includes(sid));
@@ -2444,4 +2445,29 @@ test('checker: un literal fuera de rango o un number no se prestan a constRef<u8
  const f='function f(x:constRef<u8>):void{} ';
  for(const value of ["300","-1","1.5"])error(f+`f(${value});`,/fuera de rango para u8/);
  error(f+'const a:number=5;f(a);',/E3008/);error('function f(x:ref<u8>):void{} f(5);',/E3008/);
+});
+// Uniones discriminadas (#497): lo que se sabe de una variable se olvida cuando puede haber cambiado.
+const ev497='type Ev={type:"add";n:number}|{type:"reset"};';
+for(const [name,source] of [
+ ["global que cambia otra función",'let g:Ev={type:"add",n:1};function toca():void{g={type:"reset"};} if(g.type==="add"){toca();print(g.n);}'],
+ ["variable que asigna una flecha",'function f(e:Ev):void{let x:Ev=e;const h=():void=>{x={type:"reset"};};if(x.type==="add"){h();print(x.n);}}'],
+ ["variable prestada por ref",'function c(e:ref<Ev>):void{e={type:"reset"};} function f(e:Ev):void{let x:Ev=e;if(x.type==="add"){c(x);print(x.n);}}'],
+ ["flecha que la lee después de reasignarla",'let x:Ev={type:"add",n:1};if(x.type==="add"){const h=():number=>x.n;x={type:"reset"};print(h());}'],
+ ["bucle que la cambia",'let x:Ev={type:"add",n:1};if(x.type==="add"){for(let i=0;i<2;i=i+1){print(x.n);x={type:"reset"};}}'],
+ ["for…of que la cambia",'let x:Ev={type:"add",n:1};if(x.type==="add"){for(const i of [1,2]){print(x.n);x={type:"reset"};}}'],
+ ["for…of que la presta",'function c(e:ref<Ev>):void{e={type:"reset"};} let x:Ev={type:"add",n:1};if(x.type==="add"){for(const i of [1,2]){print(x.n);c(x);}}'],
+ ["comprobada solo dentro de un bucle",'function f(e:Ev,xs:number[]):number{for(const i of xs){if(e.type!=="add")continue;print(e.n);} return e.n;}'],
+ ["o con otra condición",'function f(e:Ev,b:boolean):number{if(e.type==="add"||b)return e.n;return 0;}'],
+ ["campo de un objeto prestado",'interface C{e:Ev} function m(k:ref<C>):void{k.e={type:"reset"};} function f(i:C):void{let c:C=i;if(c.e.type==="add"){m(c);print(c.e.n);}}'],
+ ["sin comprobar",'function f(e:Ev):number{return e.n;}'],
+ ["case que cae en el siguiente",'function f(e:Ev):number{switch(e.type){case "reset":case "add":return e.n;}}'],
+ ["case con break antes del final",'function f(e:Ev):number{switch(e.type){case "reset":break;} return e.n;}'],
+] as const)test(`checker: unión discriminada (#497): ${name}`,()=>error(ev497+source,/no declara el miembro 'n'/));
+test('checker: uniones discriminadas (#497): literales y exhaustividad',()=>{
+ error(ev497+'const y:Ev={type:"otro"};',/Ninguna alternativa de la unión tiene ese 'type': puede ser "add" \| "reset"/);
+ error(ev497+'const y:Ev={type:"add"};',/Falta el campo 'n'/);error(ev497+'const y:Ev={type:"reset",n:1};',/Campo desconocido 'n'/);
+ error(ev497+'function f(e:Ev):number{switch(e.type){case "add":return 1;}}',/E3004/);
+ error(ev497+'function f(e:Ev):number{switch(e.type){case "add":return 1;case "zzz":return 2;} return 0;}',/no pertenece a/);
+ error('enum E{X,Y} function f(e:E):number{switch(e){case E.X:return 1;}}',/E3004/);
+ check(ev497+'function f(e:Ev):number{switch(e.type){case "add":return e.n;case "reset":return 0;}} function g(e:Ev):number{if(e.type!=="add")return 0;print("log");return e.n;}');
 });

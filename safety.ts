@@ -1377,7 +1377,7 @@ export class SafetyAnalyzer {
         while (this.breaks.length > breakStart) this.breaks.pop();
         falling = body;
       }
-      exits = this.join(exits,falling); if (!hasDefault) exits = this.join(exits,entry);
+      exits = this.join(exits,falling); if (!hasDefault && this.result.files[module].matchCoverage[id] != "total") exits = this.join(exits,entry);
       state = exits; return;
     }
     if ([NodeKind.WhileStatement,NodeKind.ForStatement,NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(n.kind)) { this.loop(module,id,state,active); return; }
