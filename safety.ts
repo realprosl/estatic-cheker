@@ -87,7 +87,7 @@ export class SafetyAnalyzer {
   // símbolo) y préstamos del programa por origen. Los de las llamadas en curso van detrás,
   // desde fixedLeases.
   valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
-  visibilityIndexed: boolean; publicSymbols: boolean[]; typeRefStart: number[]; typeRefs: number[];
+  visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
     this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) this.moveLines.push(-1);
@@ -99,7 +99,7 @@ export class SafetyAnalyzer {
     this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
     this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
-    this.visibilityIndexed = false; this.publicSymbols = []; this.typeRefStart = []; this.typeRefs = [];
+    this.visibilityIndexed = false; this.publicSymbols = []; this.publicVisited = new Set<number>(); this.typeRefStart = []; this.typeRefs = [];
   }
   index(): void {
     if (this.indexed) return; this.indexed = true;
@@ -662,18 +662,29 @@ export class SafetyAnalyzer {
   isPublic(sid: number): boolean {
     this.indexVisibility(); return sid >= 0 && sid < this.publicSymbols.length && this.publicSymbols[sid];
   }
+  // La interfaz que el parser crea para un tipo { a: T } o un objeto literal: no tiene nombre que
+  // exportar (estatic_ts#501).
+  anonymousType(sid: number): boolean { const s: rc<BindingSymbol> = this.binding.symbols[sid]; return s.kind == "InterfaceDeclaration" && (s.name.startsWith("__Obj_") || s.name.startsWith("__Lit")); }
+  // De un tipo sin nombre solo tienen que ser públicos los tipos de sus campos.
+  publicFields(sid: number): void {
+    if (this.publicVisited.has(sid)) return; this.publicVisited.add(sid); const s: rc<BindingSymbol> = this.binding.symbols[sid];
+    for (const edge of this.node(s.module,s.node).edges) if (edge.role == EdgeRole.Fields) {
+      const field: number = this.binding.files[s.module].declarations[edge.node]; if (field >= 0) this.publicType(s.module,edge.node,this.result.symbolTypes[field]);
+    }
+  }
   publicType(module: number, id: number, text: string): void {
     for (let at: number = 0; at < text.length; at = at + 1) if (text.charAt(at) == "#") {
       let sid: number = 0; at = at + 1;
       while (at < text.length && text.charCodeAt(at) >= 48 && text.charCodeAt(at) <= 57) { sid = sid * 10 + text.charCodeAt(at) - 48; at = at + 1; }
       at = at - 1;
+      if (sid < this.binding.symbols.length && this.anonymousType(sid)) { this.publicFields(sid); continue; }
       if (sid < this.binding.symbols.length && !this.isPublic(sid)) this.report(module,id,"E4401: la API pública expone el tipo privado '" + this.binding.symbols[sid].name + "'");
     }
     this.indexVisibility(); const v: number = module >= 0 && module < this.offsets.length && id >= 0 ? this.vertex(module,id) : this.nodes; const refEnd: number = v < this.nodes ? this.typeRefStart[v + 1] : 0;
     for (let at: number = v < this.nodes ? this.typeRefStart[v] : 0; at < refEnd; at = at + 1) { const ref = this.binding.references[this.typeRefs[at]];
       const s: rc<BindingSymbol> = this.binding.symbols[ref.target];
       if (s.kind == "TypeAliasDeclaration" && !this.isPublic(ref.target)) this.report(module,id,"E4401: la API pública expone el alias privado '" + s.name + "'");
-      if (["ClassDeclaration","InterfaceDeclaration","UnionDeclaration","EnumDeclaration"].includes(s.kind) && !this.isPublic(ref.target)) this.report(module,id,"E4401: la API pública expone el tipo privado '" + s.name + "'");
+      if (["ClassDeclaration","InterfaceDeclaration","UnionDeclaration","EnumDeclaration"].includes(s.kind) && !this.anonymousType(ref.target) && !this.isPublic(ref.target)) this.report(module,id,"E4401: la API pública expone el tipo privado '" + s.name + "'");
     }
   }
   publicSurface(module: number, id: number): void {

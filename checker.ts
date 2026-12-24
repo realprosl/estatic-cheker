@@ -22,6 +22,7 @@ export class NativeChecker {
   // negativo en narrowedSymbols: -(posición en narrowedPaths) - 2.
   narrowedPaths: string[]; narrowableRoots: number[];
   // indexAssignments(): variables que se asignan, y las que se asignan o usan desde otra función.
+  bodySignatures: Map<string,number>;
   arrowSymbols: Map<string,number[]>; arrowTypes: Map<string,string[]>;
   assigned: Set<number>; closureAssigned: Set<number>; closureUsed: Set<number>; assignmentsReady: boolean;
   // Nombres de las funciones y métodos que reciben algún ref<T>.
@@ -52,7 +53,7 @@ export class NativeChecker {
     this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
-    this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
+    this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
     this.offsets = []; this.referenceStart = []; this.referenceList = []; this.pendingFields = []; this.transferMemo = new Map<string,boolean>(); this.resourceIndex = new ResourceFields();
@@ -1511,6 +1512,19 @@ export class NativeChecker {
       else if (genericBase(returns) != "Promise" && !(n.get(AttributeKind.Generator) == "true" && genericBase(returns) == "AsyncGenerator")) this.report(module,id,"Una función async debe retornar Promise<T>");
     }
     return "(" + params.join(",") + ")=>" + returns;
+  }
+  // Dos funciones (o métodos) con cuerpo, el mismo nombre y los mismos parámetros: ninguna llamada
+  // podría elegir una (estatic_ts#489). El tipo de retorno no las distingue.
+  repeatedSignature(module: number, id: number, sid: number, signature: string): void {
+    const n: rc<AstNode> = this.node(module,id); const body: number = bindingChild(n,EdgeRole.Body); if (body < 0 || n.get(AttributeKind.Name) == "constructor") return;
+    if (this.node(module,body).start.kind == ";") return;
+    let shape: string = functionParams(signature).join(","); let position: number = 0;
+    for (const edge of n.edges) if (edge.role == EdgeRole.TypeParameters) {
+      shape = replaceType(shape,"@" + numberToString(this.binding.files[module].declarations[edge.node]),"!p" + numberToString(position)) + "<" + this.attributeOf(module,edge.node,AttributeKind.Constraint); position = position + 1;
+    }
+    const symbol: rc<BindingSymbol> = this.binding.symbols[sid]; const key: string = numberToString(symbol.scope) + ":" + symbol.name + ":" + n.get(AttributeKind.IsStatic) + ":" + numberToString(position) + ":" + shape;
+    const first: number = this.bodySignatures.get(key) ?? -1; if (first < 0) { this.bodySignatures.set(key,id); return; }
+    if (first != id) this.report(module,id,"'" + symbol.name + "' ya está declarada con los mismos parámetros en la línea " + numberToString(this.node(module,first).start.line) + "\nayuda: borra una de las dos, o cambia sus parámetros para que sea una sobrecarga");
   }
   inferReturns(module: number, id: number, values: ref<string[]>, context: string): void {
     const n: rc<AstNode> = this.node(module,id);
@@ -3602,6 +3616,7 @@ export class NativeChecker {
       const valueType: string = this.signature(module,id); this.result.files[module].types[id] = valueType;
       const declared: number = this.binding.files[module].declarations[id];
       if (declared >= 0) this.symbolType(declared,module,id);
+      if (declared >= 0 && (kind == NodeKind.FunctionDeclaration || kind == NodeKind.ClassMethod)) this.repeatedSignature(module,id,declared,valueType);
       for (const edge of n.edges) {
         if (edge.role == EdgeRole.Params) {
           const param: rc<AstNode> = this.node(module,edge.node); const pt: string = this.parameterType(module,edge.node); if (pt == "void" || pt == "Optional<void>") this.report(module,edge.node,"Un parámetro no puede ser void"); this.result.files[module].types[edge.node] = pt;
