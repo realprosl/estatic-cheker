@@ -510,6 +510,12 @@ export class SafetyAnalyzer {
   within(scope: number, ancestor: number): boolean {
     let at: number = scope; while (at >= 0) { if (at == ancestor) return true; at = this.binding.scopes[at].parent; } return false;
   }
+  // `this`, o un parámetro ref<T>/rc<T>: lo que se guarda dentro sigue ahí cuando la función
+  // ya ha terminado (#529).
+  outlives(sid: number): boolean {
+    if (sid < 0) return false; const kind: string = this.binding.symbols[sid].kind; if (kind == "receiver") return true;
+    return kind == "Parameter" && ["ref","rc"].includes(memoryMode(this.resolved(this.result.symbolTypes[sid])));
+  }
   provenance(): void {
     let stores: LifetimeStore[] = [];
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
@@ -556,7 +562,8 @@ export class SafetyAnalyzer {
         const value: number = bindingChild(n,EdgeRole.Value); const target: number = this.root(m,bindingChild(n,EdgeRole.Target));
         if (target >= 0) {
           this.edge(this.vertex(m,value),this.symbolVertex(target)); stores.push(new LifetimeStore(m,id,this.vertex(m,value),this.binding.symbols[target].scope));
-          if (this.owner(this.binding.symbols[target].scope) != this.owner(this.binding.files[m].nodeScopes[id])) { const pendingPush = new EscapeSite(m,id,this.vertex(m,value),"almacenamiento fuera del ámbito de captura"); this.escapes.push(pendingPush); }
+          if (this.outlives(target)) { const pendingPush = new EscapeSite(m,id,this.vertex(m,value),"un campo que vive más que la función"); this.escapes.push(pendingPush); }
+          else if (this.owner(this.binding.symbols[target].scope) != this.owner(this.binding.files[m].nodeScopes[id])) { const pendingPush = new EscapeSite(m,id,this.vertex(m,value),"almacenamiento fuera del ámbito de captura"); this.escapes.push(pendingPush); }
         }
       }
       if (n.kind == NodeKind.MemberCallExpression && ["push","set","add"].includes(n.get(AttributeKind.Method))) {
@@ -613,7 +620,7 @@ export class SafetyAnalyzer {
       if (n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression || n.kind == NodeKind.NewExpression) {
         const knownPush: boolean = n.kind == NodeKind.MemberCallExpression && ["push","set","add"].includes(n.get(AttributeKind.Method));
         const root: number = knownPush ? this.root(m,bindingChild(n,EdgeRole.Object)) : -1;
-        const localPush: boolean = root >= 0 && this.owner(this.binding.symbols[root].scope) == this.owner(this.binding.files[m].nodeScopes[id]);
+        const localPush: boolean = root >= 0 && !this.outlives(root) && this.owner(this.binding.symbols[root].scope) == this.owner(this.binding.files[m].nodeScopes[id]);
         let argumentIndex: number = 0;
         if (!knownPush || !localPush) for (const edge of n.edges) if (edge.role == EdgeRole.Args) {
           if ((knownPush && !localPush) || this.effects.canRetain(m,id,argumentIndex)) { const pendingPush = new EscapeSite(m,edge.node,this.vertex(m,edge.node),"callback retenido o retención no demostrada"); this.escapes.push(pendingPush); }
