@@ -362,6 +362,13 @@ test('native safety: a direct callee cannot mutate a borrowed global',()=>error(
 test('native safety: a read-only closure snapshot is independent of a later loan',()=>check('function f():number{let x=1;const g=():number=>x;const r=ref(x);print(g());return r;}'));
 test('native safety: generic function arrays preserve callable element identity',()=>check('type Reader=()=>number;function first<T>(xs:T[]):T{return xs[0];}const xs:Reader[]=[():number=>1];const f=first(xs);print(f());'));
 
+for(const [name,source] of Object.entries({
+ receiver:'class C{s:string;f:()=>string;constructor(s:string){this.s=s;this.f=():string=>this.s;}}',
+ local:'class C{f:()=>number;constructor(){let n=0;this.f=():number=>{n+=1;return n;};}}',
+ push:'class C{hs:(()=>void)[]=[];n:number=0;on():void{this.hs.push(():void=>{this.n+=1;});}}',
+ parameter:'class C{f:()=>number;constructor(f:()=>number){this.f=f;}}function g(o:ref<C>):void{let n=0;o.f=():number=>{n+=1;return n;};}',
+}))test(`native safety: una closure con referencias no se guarda en un campo que vive más que la función: ${name} (estatic_ts#529)`,()=>error(source,/E4210/));
+test('native safety: un campo admite closures con copias y callbacks recibidos (estatic_ts#529)',()=>check('class C{f:()=>number;g:(s:string)=>void;constructor(k:number,g:(s:string)=>void){this.f=():number=>k*2;this.g=g;}}const c=new C(2,(s:string):void=>print(s));c.g("x");print(c.f());'));
 test('native safety: known push may retain a reference closure within its own local scope',()=>check('type Reader=()=>number;function f():number{let x=0;const g=():number=>{x+=1;return x;};let a:Reader[]=[];a.push(g);const h=a[0];return h();}'));
 
 test('native effects: known callback writes cannot bypass an active loan',()=>error(box+'let b=new Box();const write=():number=>{b.value=2;return 2;};function consume(cb:()=>number):void{print(cb());}function f():void{const r=constRef(b);consume(write);print(r.value);}',/E4207/));
