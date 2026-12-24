@@ -2471,3 +2471,18 @@ test('checker: uniones discriminadas (#497): literales y exhaustividad',()=>{
  error('enum E{X,Y} function f(e:E):number{switch(e){case E.X:return 1;}}',/E3004/);
  check(ev497+'function f(e:Ev):number{switch(e.type){case "add":return e.n;case "reset":return 0;}} function g(e:Ev):number{if(e.type!=="add")return 0;print("log");return e.n;}');
 });
+test('checker: export type de un objeto y tipos sin nombre en la API pública (#501)',()=>{
+ check('export type T={a:string};export const d:T={a:"x"};export type U={t:"a";v:number}|{t:"b"};export function f(u:U):T{return d;}export const l={z:1};export function g(o:{q:number}):number{return o.q;}');
+ check('export type T={a:string;hijo?:{b:number[]}};export class C{t:T={a:"x"};}');
+ error('interface Priv{x:number} export type T={a:Priv[]};',/E4401.*tipo privado 'Priv'/);
+ error('type Q={b:number};export function h(q:Q):number{return q.b;}',/E4401.*alias privado 'Q'/);
+});
+test('checker: dos funciones o métodos con los mismos parámetros (#489)',()=>{
+ const again=/ya está declarada con los mismos parámetros en la línea 1/;
+ error('function d(v:number):void{} function d(v:number):void{}',again);error('function d(v:number):void{} function d(w:number):string{return "";}',again);
+ error('class A{m(x:number):void{} m(y:number):number{return 1;}}',again);error('function g<T>(x:T):T{return x;} function g<U>(y:U):U{return y;}',again);
+ check('class A{m(x:number):void{} static m(x:number):void{} m(s:string):void{}} class B{m(x:number):void{}}');
+ check('function k(a:string):string;function k(a:number):string;function k(a:string|number):string{return "k";}');
+ check('function z(a:number):void{function i(b:number):void{} i(a);} function z(a:string):void{function i(b:number):void{} i(1);}');
+ check('function a(x:number):number{return x;} function a(...x:number[]):number{return x.length;} function b<T extends string>(x:T):T{return x;} function b<T extends number>(x:T):T{return x;}');
+});
