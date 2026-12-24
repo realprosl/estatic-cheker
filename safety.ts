@@ -83,6 +83,10 @@ export class SafetyAnalyzer {
   fieldStart: number[]; fieldSymbols: number[];
   // Visibilidad: símbolos exportados y referencias de tipo por nodo (vértice).
   readonlyReceivers: Map<string,boolean>; memoReceivers: boolean; classFieldSymbols: boolean[]; localSymbols: boolean[];
+  // Para access(), que se llama en cada lectura y escritura: capturas por valor (función y
+  // símbolo) y préstamos del programa por origen. Los de las llamadas en curso van detrás,
+  // desde fixedLeases.
+  valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
   visibilityIndexed: boolean; publicSymbols: boolean[]; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
@@ -94,6 +98,7 @@ export class SafetyAnalyzer {
     this.visits = 0; this.traceContracts = environment("ESTATIC_FLOW_CONTRACTS_TRACE") == "1"; this.rootModule = -1; this.deferFlow = false; this.flowFailed = false; this.bodyDeps = new Map<number,boolean>(); this.crossContracts = environment("ESTATIC_FLOW_CONTRACTS") == "2" ? 2 : environment("ESTATIC_FLOW_CONTRACTS") == "1" ? 1 : 0; this.collectFlow=false;this.findings=[];
     this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
+    this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
     this.visibilityIndexed = false; this.publicSymbols = []; this.typeRefStart = []; this.typeRefs = [];
   }
   index(): void {
@@ -753,16 +758,28 @@ export class SafetyAnalyzer {
   access(module: number, id: number, sid: number, mode: string): void {
     if (sid < 0) return; const handle: number = this.directRoot(module,id); if (handle >= 0 && (this.borrowSources[handle] >= 0 || this.borrowedSymbol(handle) || this.binding.symbols[handle].kind == "receiver")) return; const position: number = nodeBegin(this.node(module,id));
     const currentOwner: number = this.owner(this.binding.files[module].nodeScopes[id]);
-    for (const c of this.result.captures) if (this.vertex(c.module,c.closure) == currentOwner && c.symbol == sid && c.mode == "value") return;
-    for (const lease of this.leases) {
-      if (lease.root != sid || lease.end <= lease.begin || (lease.mode != "ref" && mode == "read")) continue;
-      if (this.bytesView(lease.symbol) && this.viewSource(module,id)) continue;
-      let live: boolean = lease.module == module && lease.owner == currentOwner && (lease.begin) <= position && position <= lease.end;
-      for (const site of this.sites) {
-        const offset: number = nodeBegin(this.node(site.module,site.node));
-        if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= offset && offset <= lease.end) live = true;
-      }
-      if (live) this.report(module,id,"E4207: acceso a la fuente durante un préstamo activo");
+    if (this.capturedByValue(currentOwner,sid)) return;
+    if (this.leaseOrigins.has(sid)) for (const at of this.leaseOrigins.get(sid) ?? []) this.conflict(at,module,id,mode,currentOwner,position);
+    for (let at: number = this.fixedLeases; at < this.leases.length; at = at + 1) if (this.leases[at].root == sid) this.conflict(at,module,id,mode,currentOwner,position);
+  }
+  conflict(at: number, module: number, id: number, mode: string, currentOwner: number, position: number): void {
+    const lease: BorrowLease = this.leases[at];
+    if (lease.end <= lease.begin || (lease.mode != "ref" && mode == "read")) return;
+    if (this.bytesView(lease.symbol) && this.viewSource(module,id)) return;
+    let live: boolean = lease.module == module && lease.owner == currentOwner && (lease.begin) <= position && position <= lease.end;
+    for (const site of this.sites) {
+      const offset: number = nodeBegin(this.node(site.module,site.node));
+      if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= offset && offset <= lease.end) live = true;
+    }
+    if (live) this.report(module,id,"E4207: acceso a la fuente durante un préstamo activo");
+  }
+  capturedByValue(owner: number, sid: number): boolean { return owner >= 0 && this.valueCaptures.has(owner*this.binding.symbols.length+sid); }
+  // Capturas y préstamos ya son definitivos al empezar el flujo.
+  indexFlow(): void {
+    this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = this.leases.length;
+    for (const c of this.result.captures) if (c.mode == "value") this.valueCaptures.add(this.vertex(c.module,c.closure)*this.binding.symbols.length+c.symbol);
+    for (let at: number = 0; at < this.leases.length; at = at + 1) {
+      let list: number[] = this.leaseOrigins.get(this.leases[at].root) ?? []; list.push(at); this.leaseOrigins.set(this.leases[at].root,list);
     }
   }
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
@@ -831,7 +848,7 @@ export class SafetyAnalyzer {
     }
     if (this.binding.symbols[sid].kind == "receiver") return this.root(module,this.childOf(module,id,EdgeRole.Object));
     if (this.owner(this.binding.symbols[sid].scope) == this.vertex(this.effects.summaries[summaryId].module,this.effects.summaries[summaryId].node)) return -1;
-    for (const c of this.result.captures) if (c.module == this.effects.summaries[summaryId].module && c.closure == this.effects.summaries[summaryId].node && c.symbol == sid && c.mode == "value") return -1;
+    if (this.capturedByValue(this.vertex(this.effects.summaries[summaryId].module,this.effects.summaries[summaryId].node),sid)) return -1;
     return sid;
   }
   summaryPosition(summaryId: number, symbol: number, module: number, id: number): number {
@@ -1368,6 +1385,7 @@ export class SafetyAnalyzer {
   }
   flow(): void {
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = true; // capturas y efectos ya son definitivos
+    this.indexFlow();
     const globalProfile=profileBegin();
     let globals: SafetyState = new SafetyState(this.binding.symbols.length);
     globals.localsZero = true; // todas las variables locales empiezan sin inicializar
