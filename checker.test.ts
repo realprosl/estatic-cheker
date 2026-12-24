@@ -78,7 +78,7 @@ const invalid:[string,string,RegExp][]=[
  ['variable','const n:number="x";',/incompatible/],
  ['assignment','let n=1; n="x";',/incompatible/],
  ['constant','const n=1; n=2;',/inmutable/],
- ['condition','if(1)print(1);',/incompatible/],
+ ['condition','if(print(2))print(1);',/no sirve como condición/],
  ['return','function f():number{return "x";}',/incompatible/],
  ['bareReturn','function f():number{return;}',/incompatible/],
  ['missingReturn','function f(b:boolean):number{if(b)return 1;}',/rutas/],
@@ -2485,4 +2485,19 @@ test('checker: dos funciones o métodos con los mismos parámetros (#489)',()=>{
  check('function k(a:string):string;function k(a:number):string;function k(a:string|number):string{return "k";}');
  check('function z(a:number):void{function i(b:number):void{} i(a);} function z(a:string):void{function i(b:number):void{} i(1);}');
  check('function a(x:number):number{return x;} function a(...x:number[]):number{return x.length;} function b<T extends string>(x:T):T{return x;} function b<T extends number>(x:T):T{return x;}');
+});
+// Sintaxis de TypeScript (#532).
+for(const [name,source,pattern] of [
+ ["flecha sin tipos ni contexto",'const f=(x)=>x+1;',/'x' necesita tipo/],
+ ["la flecha devuelve otra cosa",'function g(cb:(n:number)=>string):string{return cb(1);} g((n)=>n);',/se esperaba '\(number\)=>string'/],
+ ["sobran parámetros",'function g(cb:(n:number)=>string):string{return cb(1);} g((a,b)=>"x");',/'b' necesita tipo/],
+ ["callback de un campo sin comprobar",'interface O{cb?:(n:number)=>void} function k(o:O):void{o.cb(1);}',/'cb' puede no estar/],
+ ["condición sin valor",'if(print("x"))print(1);',/no sirve como condición/],
+ ["campo readonly de un tipo objeto",'const t:{readonly a:number}={a:1};t.a=2;',/inmutable/],
+ ["|| no asegura el valor",'function l(s:string|undefined):number{if(s||true)return s.length;return 0;}',/no declara el miembro 'length'/],
+ ["genérica con otro tipo",'interface Caja<T>{item:T} const c:Caja<number>={item:"a"};',/E3001/],
+] as const)test(`checker: sintaxis de TypeScript (#532): ${name}`,()=>error(source,pattern));
+test('checker: sintaxis de TypeScript (#532): lo comprobado con if (x) y con !x',()=>{
+ check('function f(x?:string):number{if(!x)return 0;return x.length;} interface O{a?:{b?:string}} function g(o:O):string{if(o.a?.b)return o.a.b;return "";} function h(x:string|undefined):string{const y=x||"d";return y.toUpperCase();} function i(x:{n:number}|undefined):number{return x&&x.n>1?x.n:0;}');
+ check('interface Caja<T>{item:T;otra?:Caja2<T>} interface Caja2<T>{item:T} type Par<A,B>={a:A;b:B};type Res<T>={ok:true;value:T}|{ok:false;error:string};function f<T>(x:T):Par<T,{y:T}>{return {a:x,b:{y:x}};} const r:Res<Caja<number>>={ok:true,value:{item:1}};if(r.ok)print(r.value.item);print(f(1).b.y);');
 });

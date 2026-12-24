@@ -176,6 +176,13 @@ export class NativeComptime {
     if (v.kind == "number") return numberToString(v.scalar); if (v.kind == "boolean") return v.scalar == 1 ? "true" : "false";
     this.fail(module,id,"COMPTIME_UNSUPPORTED","conversión de agregado a string"); return "";
   }
+  // Verdadero o falso con las reglas de JavaScript.
+  truthy(value: number): boolean {
+    const v = this.values[value];
+    if (v.kind == "string") return v.text.length > 0; if (v.kind == "integer") return v.bits != 0;
+    if (v.kind == "number") return v.scalar < 0 || v.scalar > 0; if (v.kind == "boolean") return v.scalar != 0;
+    if (v.kind == "optional") return v.entries.length > 0 && this.truthy(v.entries[0]); return v.kind != "void";
+  }
   binary(module: number, id: number, left: number, right: number, op: string): number {
     const a = this.values[left]; const b = this.values[right];
     if (op == "===") return this.binary(module,id,left,right,"=="); if (op == "!==") return this.binary(module,id,left,right,"!=");
@@ -304,16 +311,18 @@ export class NativeComptime {
     if (n.kind == NodeKind.BinaryExpression) {
       const left: number = this.eval(module,bindingChild(n,EdgeRole.Left),environment,mode); const op: string = n.get(AttributeKind.Operator);
       if (op == "instanceof") { const right: string = this.checked.files[module].types[bindingChild(n,EdgeRole.Right)]; const target: string = right.slice(6,right.length); const actual: string = this.values[left].typeName; return this.put(constantBoolean(actual == target || (target == "number" && numericType(actual))),module,id); }
-      if (op == "&&" && this.values[left].scalar == 0) return left; if (op == "||" && this.values[left].scalar != 0) return left;
+      if (op == "&&" && !this.truthy(left)) return left; if (op == "||" && this.truthy(left)) return left;
       if (op == "??") { if (this.values[left].kind == "optional") { if (this.values[left].entries.length > 0) return this.values[left].entries[0]; } else return left; return this.eval(module,bindingChild(n,EdgeRole.Right),environment,mode); }
       const right: number = this.eval(module,bindingChild(n,EdgeRole.Right),environment,mode); if (op == "&&" || op == "||") return right;
       return this.binary(module,id,left,right,op);
     }
-    if (n.kind == NodeKind.TernaryExpression) { const condition: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); return this.eval(module,bindingChild(n,this.values[condition].scalar != 0 ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); }
+    if (n.kind == NodeKind.TernaryExpression) { const condition: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); return this.eval(module,bindingChild(n,this.truthy(condition) ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); }
     if (n.kind == NodeKind.UnaryExpression) {
       const value: number = this.eval(module,bindingChild(n,EdgeRole.Operand),environment,mode); const v = this.values[value]; const op: string = n.get(AttributeKind.Operator);
       if (op == "typeof") return this.put(constantString(v.kind == "integer" || v.kind == "number" ? "number" : v.kind == "void" ? "undefined" : v.kind == "function" ? "function" : v.kind == "string" || v.kind == "boolean" ? v.kind : "object"),module,id);
-      if (op == "!") return this.put(constantBoolean(v.scalar == 0),module,id);
+      if (op == "!") return this.put(constantBoolean(!this.truthy(value)),module,id);
+      if (op == "void") return 0;
+      if (op == "value!") { if (v.kind != "optional") return value; if (v.entries.length > 0) return v.entries[0]; }
       if (op == "+") return this.convert(value,name,module,id);
       if (op == "-" && v.kind == "number") return this.put(constantCast(constantNumber(-v.scalar),name),module,id);
       if (op == "-") { const zero = v.kind == "integer" ? constantInteger("0",name) : constantNumber(0,name); return this.put(constantNumeric(zero,v,"-",name),module,id); }
@@ -646,12 +655,12 @@ export class NativeComptime {
     if (n.kind == NodeKind.ExpressionStatement) { this.eval(module,bindingChild(n,EdgeRole.Expression),environment,mode); return; }
     if (n.kind == NodeKind.ReturnStatement) { this.returned = this.eval(module,bindingChild(n,EdgeRole.Value),environment,mode); this.signal = "return"; return; }
     if (n.kind == NodeKind.BreakStatement || n.kind == NodeKind.ContinueStatement) { this.signal = (n.kind == NodeKind.BreakStatement ? "break" : "continue"); return; }
-    if (n.kind == NodeKind.IfStatement) { const value: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); this.walk(module,bindingChild(n,this.values[value].scalar != 0 ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); return; }
+    if (n.kind == NodeKind.IfStatement) { const value: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); this.walk(module,bindingChild(n,this.truthy(value) ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); return; }
     if (n.kind == NodeKind.WhileStatement || n.kind == NodeKind.ForStatement) {
       const loop: number = this.environment(environment); const init: number = bindingChild(n,EdgeRole.Initializer);
       if (init >= 0) { if (this.node(module,init).kind == NodeKind.VariableDeclaration) this.reserve(loop,this.binding.files[module].declarations[init]); if (isExpressionNodeKind(this.node(module,init).kind)) this.eval(module,init,loop,mode); else this.walk(module,init,loop,mode); }
       while (this.step(module,id)) {
-        const condition: number = bindingChild(n,EdgeRole.Condition); if (condition >= 0 && this.values[this.eval(module,condition,loop,mode)].scalar == 0) break;
+        const condition: number = bindingChild(n,EdgeRole.Condition); if (condition >= 0 && !this.truthy(this.eval(module,condition,loop,mode))) break;
         this.walk(module,bindingChild(n,EdgeRole.Body),loop,mode); if (this.signal == "return") return; if (this.signal == "break") { this.signal = ""; break; } this.signal = "";
         this.eval(module,bindingChild(n,EdgeRole.Increment),loop,mode);
       } return;
