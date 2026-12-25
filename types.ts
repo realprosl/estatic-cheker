@@ -167,7 +167,7 @@ export function memoryMode(text: string): string {
   for (let at: number = open; at < size; at = at + 1) {
     const code: number = text.charCodeAt(at);
     if (code == 60) depth = depth + 1;
-    if (code == 62) { depth = depth - 1; if (depth == 0) return at == size - 1 ? name : ""; }
+    if (code == 62 && text.charCodeAt(at-1) != 61) { depth = depth - 1; if (depth == 0) return at == size - 1 ? name : ""; }
   } return "";
 }
 export function memoryInner(text: string): string { const mode: string = memoryMode(text); return mode == "" ? text : text.slice(mode.length+1,text.length-1); }

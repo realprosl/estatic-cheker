@@ -630,6 +630,8 @@ export class EffectAnalyzer {
     for (const c of this.checked.captures) if (c.module == this.summaries[target].module && c.closure == this.summaries[target].node && c.symbol == sid && c.mode == "value") return -1;
     return sid;
   }
+  // Un número o un texto que llega a lo que captura una closure no es algo que se pueda llamar.
+  mayHoldFunction(sid: number): boolean { let text: string = memoryValue(this.checked.symbolTypes[sid]); while (text.endsWith("[]")) text = text.slice(0,text.length-2); return !primitiveType(text); }
   retain(summaryId: number, vertex: number): void {
     if (summaryId < 0 || vertex < 0) return;
     for (const origin of this.points[vertex].origins) if (!this.summaries[summaryId].retains.includes(origin)) { this.summaries[summaryId].retains.push(origin); this.changed = true; }
@@ -710,7 +712,7 @@ export class EffectAnalyzer {
       }
     }
     for (const call of this.calls) if (call.owner >= 0 && !this.builtin(call.module,call.node)) {
-      for (const origin of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(origin) && !this.summaries[call.owner].invokes.includes(origin)) this.summaries[call.owner].invokes.push(origin);
+      for (const origin of this.callOrigins(call.module,call.node)) if (this.mayHoldFunction(origin) && this.summaries[call.owner].parameters.includes(origin) && !this.summaries[call.owner].invokes.includes(origin)) this.summaries[call.owner].invokes.push(origin);
       for (const callback of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(callback)) for (const parameter of this.summaries[call.owner].parameters) if (borrowedType(this.checked.symbolTypes[parameter])) this.obligation(call.owner,call.node,callback,parameter,memoryMode(this.checked.symbolTypes[parameter]));
       if (this.arrayCallback(call.module,call.node) >= 0) for (const callback of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(callback)) this.obligation(call.owner,call.node,callback,this.root(call.module,this.childOf(call.module,call.node,EdgeRole.Object)),"constRef");
       const targets: number[] = this.executionTargets(call.module,call.node);

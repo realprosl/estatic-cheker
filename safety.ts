@@ -86,7 +86,8 @@ export class SafetyAnalyzer {
   // Para access(), que se llama en cada lectura y escritura: capturas por valor (función y
   // símbolo) y préstamos del programa por origen. Los de las llamadas en curso van detrás,
   // desde fixedLeases.
-  valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
+  // Variables que comparten su función y las closures que salen de ella: viven mientras viva alguna.
+  sharedSymbols: Set<number>; valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
   visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
@@ -98,7 +99,7 @@ export class SafetyAnalyzer {
     this.visits = 0; this.traceContracts = environment("ESTATIC_FLOW_CONTRACTS_TRACE") == "1"; this.rootModule = -1; this.deferFlow = false; this.flowFailed = false; this.bodyDeps = new Map<number,boolean>(); this.crossContracts = environment("ESTATIC_FLOW_CONTRACTS") == "2" ? 2 : environment("ESTATIC_FLOW_CONTRACTS") == "1" ? 1 : 0; this.collectFlow=false;this.findings=[];
     this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
-    this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
+    this.sharedSymbols = new Set<number>(); this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
     this.visibilityIndexed = false; this.publicSymbols = []; this.publicVisited = new Set<number>(); this.typeRefStart = []; this.typeRefs = [];
   }
   index(): void {
@@ -628,6 +629,7 @@ export class SafetyAnalyzer {
         }
       }
     }
+    this.shareEscaping(stores);
     let risk: number[] = []; for (let i: number = 0; i < this.nodes + this.binding.symbols.length; i = i + 1) risk.push(-1);
     let pending: number[] = []; for (const seed of this.seeds) if (risk[seed] < 0) { risk[seed] = seed; pending.push(seed); }
     for (let at: number = 0; at < pending.length; at = at + 1) for (const e of this.edges) if (e.source == pending[at] && risk[e.target] < 0) { risk[e.target] = risk[e.source]; pending.push(e.target); }
@@ -638,10 +640,52 @@ export class SafetyAnalyzer {
       let reached: number[] = [seed];
       for (let at: number = 0; at < reached.length; at = at+1) for (const edge of this.edges) if (edge.source == reached[at] && !reached.includes(edge.target)) reached.push(edge.target);
       for (const store of stores) if (reached.includes(store.vertex)) for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) {
-        const scope: number = this.binding.symbols[capture.symbol].scope;
-        if (this.owner(scope) == this.owner(store.scope) && !this.within(store.scope,scope)) this.report(store.module,store.node,"E4210: un frame o closure almacenado fuera del bloque sobrevive a una captura por referencia");
+        if (this.storedOutside(store,capture)) this.report(store.module,store.node,"E4210: un frame o closure almacenado fuera del bloque sobrevive a una captura por referencia");
       }
     }
+  }
+  // ¿Se guarda la closure fuera del bloque donde se declara lo que captura?
+  storedOutside(store: constRef<LifetimeStore>, capture: constRef<NativeCapture>): boolean {
+    const scope: number = this.binding.symbols[capture.symbol].scope; return this.owner(scope) == this.owner(store.scope) && !this.within(store.scope,scope);
+  }
+  usedAhead(capture: constRef<NativeCapture>): boolean {
+    const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; if (s.kind != "VariableDeclaration" || s.module != capture.module || this.owner(s.scope) != this.owner(this.binding.files[capture.module].nodeScopes[this.binding.files[capture.module].parents[capture.closure]])) return false;
+    const text: string = this.result.symbolTypes[capture.symbol]; if (functionClose(text) < 0 || text.includes("@")) return false;
+    return nodeBegin(this.node(capture.module,capture.closure)) < nodeEnd(this.node(s.module,s.node));
+  }
+  // Una closure que modifica lo que captura y sobrevive a la función lo comparte con ella (#534).
+  // `this` y los préstamos no se pueden compartir así: siguen siendo un error.
+  shareEscaping(stores: constRef<LifetimeStore[]>): void {
+    let sites: Set<number> = new Set<number>(); for (const site of this.escapes) sites.add(site.vertex);
+    let done: Set<number> = new Set<number>();
+    for (const seed of this.seeds) {
+      if (done.has(seed)) continue; done.add(seed); let escapes: boolean = false;
+      let reached: number[] = [seed]; let seen: Set<number> = new Set<number>(); seen.add(seed);
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      let captured: number[] = []; let possible: boolean = true;
+      for (const capture of this.result.captures) if (this.vertex(capture.module,capture.closure) == seed) {
+        captured.push(capture.symbol); const text: string = this.result.symbolTypes[capture.symbol]; const kind: string = this.binding.symbols[capture.symbol].kind;
+        if ((!localBinding(kind) && kind != "Parameter") || borrowedType(text) || this.transferType(text) || text.includes("@")) possible = false;
+        if (!escapes && capture.mode == "reference") for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
+      }
+      if (escapes && possible) for (const symbol of captured) this.sharedSymbols.add(symbol);
+    }
+    // Una closure que se usa a sí misma, o a otra declarada después: al crearla su variable aún no
+    // tiene valor. Si ninguna sale de la función, la variable se vacía al terminar (scoped): así no
+    // queda el ciclo de la closure que se guarda a sí misma.
+    let scoped: Set<number> = new Set<number>();
+    for (const capture of this.result.captures) if (this.usedAhead(capture) && !this.sharedSymbols.has(capture.symbol)) { this.sharedSymbols.add(capture.symbol); scoped.add(capture.symbol); }
+    if (this.sharedSymbols.size == 0) return;
+    for (const capture of this.result.captures) if (scoped.has(capture.symbol)) {
+      let reached: number[] = [this.vertex(capture.module,capture.closure)]; let seen: Set<number> = new Set<number>(); seen.add(reached[0]); let escapes: boolean = false;
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
+      if (escapes) scoped.delete(capture.symbol);
+    }
+    for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.sharedSymbols.has(this.result.captures[c].symbol)) this.result.captures[c].mode = scoped.has(this.result.captures[c].symbol) ? "scoped" : "shared";
+    let left: number[] = [];
+    for (const seed of this.seeds) { let borrowed: boolean = false; for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) borrowed = true; if (borrowed) left.push(seed); }
+    this.seeds = left;
   }
   indexVisibility(): void {
     if (this.visibilityIndexed) return; this.visibilityIndexed = true;
@@ -800,10 +844,12 @@ export class SafetyAnalyzer {
       let list: number[] = this.leaseOrigins.get(this.leases[at].root) ?? []; list.push(at); this.leaseOrigins.set(this.leases[at].root,list);
     }
   }
+  // Desde una closure que comparte la variable, la función que la declara puede haber terminado.
+  outlivedBy(module: number, id: number, sid: number): boolean { return this.sharedSymbols.has(sid) && this.owner(this.binding.files[module].nodeScopes[id]) != this.owner(this.binding.symbols[sid].scope); }
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
     if (sid < 0 || (this.binding.symbols[sid].module) < 0) return;
     const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
-    if (this.slot(state,sid) == 0) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
+    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
       const site: string = this.moveLines[sid] >= 0 ? " en la línea " + numberToString(this.moveLines[sid]) : "";
@@ -998,7 +1044,7 @@ export class SafetyAnalyzer {
       let live: boolean = lease.module == module && lease.owner == this.owner(this.binding.files[module].nodeScopes[id]) && (lease.begin) <= nodeBegin(this.node(module,id)) && (nodeBegin(this.node(module,id))) <= lease.end;
       for (const site of this.sites) if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= nodeBegin(this.node(site.module,site.node)) && (nodeBegin(this.node(site.module,site.node))) <= lease.end) live = true;
       if (live) {
-        const current: number = this.owner(this.binding.files[module].nodeScopes[id]); let reachable: boolean = this.owner(this.binding.symbols[lease.root].scope) < 0;
+        const current: number = this.owner(this.binding.files[module].nodeScopes[id]); let reachable: boolean = this.owner(this.binding.symbols[lease.root].scope) < 0 || this.sharedSymbols.has(lease.root);
         for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args && this.root(module,edge.node) == lease.root) reachable = true;
         for (const target of this.effects.callTargets(module,id)) if (this.effects.opaque(this.effects.summaries[target].module,this.effects.summaries[target].node)) {
           if (this.owner(this.binding.symbols[lease.root].scope) == current) reachable = true;
@@ -1230,7 +1276,7 @@ export class SafetyAnalyzer {
       const field: number = this.constructorField(module,id);
       if (field >= 0 && this.slot(state,field) != 1) this.report(module,id,"Lectura de campo antes de inicializar '" + this.binding.symbols[field].name + "'");
     }
-    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id) {
+    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && this.usedAhead(c))) {
       this.read(module,id,c.symbol,state);
       if (this.substitutions.length > 0 && (this.transferType(this.result.symbolTypes[c.symbol]) || borrowedType(this.resolved(this.result.symbolTypes[c.symbol])))) this.report(module,id,"E4209: una instancia genérica no puede ocultar captura de ownership");
     } return; }
@@ -1250,7 +1296,7 @@ export class SafetyAnalyzer {
         this.putSlot(state,field,1);
       }
       const sid: number = this.root(module,target);
-      if (sid >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression && this.slot(state,sid) == 0) this.report(module,target,"E4001: escritura antes de inicializar");
+      if (sid >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression && this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid)) this.report(module,target,"E4001: escritura antes de inicializar");
       this.access(module,target,sid,"write");
       this.writePaths(module,target,state); this.initializePath(state,this.projectionKey(module,target));
       if (this.kindOf(module,target) == NodeKind.IdentifierExpression && sid >= 0) this.putSlot(state,sid,1);
@@ -1619,7 +1665,10 @@ export class SafetyAnalyzer {
     profileEnd("effects",effectsProfile);
     const provenanceProfile=profileBegin();
     if (this.trace) progressDetail("frontend: provenance and visibility");
-    this.provenance(); this.visibility(); profileEnd("provenance-visibility",provenanceProfile); if (this.trace) progressDetail("frontend: flow"); this.flow(); this.result.borrows = this.leases; return this.result;
+    this.provenance();
+    // Lo compartido lo ven otras closures aunque solo lo lean: los efectos se rehacen contando con ello.
+    if (this.sharedSymbols.size > 0) { this.effects = new EffectAnalyzer(this.graph,this.binding,this.result); this.effects.trace = this.trace; this.effects.analyze(); this.result.files = this.effects.checked.files; this.result.effects = this.effects.summaries; }
+    this.visibility(); profileEnd("provenance-visibility",provenanceProfile); if (this.trace) progressDetail("frontend: flow"); this.flow(); this.result.borrows = this.leases; return this.result;
   }
 }
 export function validateSafety(graph: ModuleGraph, binding: BindingResult, result: ref<CheckResult>, trace: boolean = false): void {

@@ -73,7 +73,8 @@ prestado sin autorizar accesos ocultos a la misma fuente por otro alias.
 
 Los consumidores conocidos que sólo invocan un callback permiten closures con
 captura por referencia durante la llamada. Guardarlas globalmente, devolverlas
-fuera de su ámbito o pasarlas a un consumidor opaco conserva E4210. No hace falta
+fuera de su ámbito o pasarlas a un consumidor opaco las pasa a modo `shared`, o da E4210 si
+capturan `this` o un préstamo. No hace falta
 cambiar la sintaxis ni añadir una anotación pública en esta etapa.
 Una definición sin llamadores concretos puede conservar obligaciones simbólicas;
 no debe interpretarse su tabla como autorización para invocar cualquier callback

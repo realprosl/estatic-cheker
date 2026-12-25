@@ -16,6 +16,8 @@ function run(f:ReturnType<typeof fixture>,status=0){const p=spawnSync(binary,[f.
 }const g=JSON.parse(p.stdout);g.diagnostics.forEach(assertDiagnostic);g.binding.diagnostics.forEach(assertDiagnostic);assert.equal(g.success,status===0);return g;}
 function check(source:string,files:Record<string,string>={}){return run(fixture(source,files));}
 function error(source:string,pattern:RegExp,files:Record<string,string>={}){const g=run(fixture(source,files),1);assert.ok(g.diagnostics.some((d:any)=>d.phase==="checker"&&pattern.test(`${d.code}: ${d.message}`)),JSON.stringify(g.diagnostics));return g;}
+// Se acepta porque la closure comparte la variable con su función (#534).
+function shares(source:string){const g=check(source);assert.ok(g.captures.some((c:any)=>c.mode==="shared"),JSON.stringify(g.captures));}
 function types(g:any,kind:string){return g.files.flatMap((f:any)=>f.ast.nodes.map((n:any,i:number)=>n.kind===kind?f.types[i]:null).filter((x:any)=>x!==null));}
 const valid:Record<string,string>={
  updates:'let i=0;i++;++i;i--;--i;for(let j=0;j<3;j++){}let xs=[1];xs[0]++;class C{x:number=0;inc():number{return ++this.x;}}let c=new C();c.inc();',
@@ -285,13 +287,6 @@ const safetyInvalid:[string,string,RegExp][]=[
  ['memoryCast',box+'let b=new Box();const p=b as ptr<Box>;',/E4301/],
  ['closureBorrow',box+'function f(b:constRef<Box>):()=>number{return ():number=>b.value;}',/E4209/],
  ['closureOwner',box+'function f(p:ptr<Box>):()=>number{return ():number=>p.value;}',/E4209/],
- ['directEscape','function f():()=>number{let x=0;return ():number=>{x+=1;return x;};}',/E4210/],
- ['aliasEscape','function f():()=>number{let x=0;const g=():number=>{x+=1;return x;};const h=g;return h;}',/E4210/],
- ['arrayEscape','type Reader=()=>number;function f():Reader[]{let x=0;const g=():number=>{x+=1;return x;};return [g];}',/E4210/],
- ['pushEscape','type Reader=()=>number;function f():Reader[]{let x=0;const g=():number=>{x+=1;return x;};let a:Reader[]=[];a.push(g);return a;}',/E4210/],
- ['transitiveEscape','function f():()=>number{let x=0;const g=():number=>{x+=1;return x;};return ():number=>g();}',/E4210/],
- ['globalEscape','let global:()=>number=():number=>1;function f():void{let x=0;const g=():number=>{x+=1;return x;};global=g;}',/E4210/],
- ['topLevelBlockToGlobal','let global:()=>number=():number=>1;for(let i=0;i<2;i=i+1){let x=0;const g=():number=>{x+=1;return x;};global=g;}',/E4210/],
 
  ['indirectTdz','const n=f();let x=1;function f():number{return x;}',/E4001/],
  ['defaultTdz','function f(x:number=y,y:number=1):number{return x;}',/E4001/],
@@ -333,11 +328,7 @@ test('native safety: hidden callee reads retain the original file',()=>{const g=
 test('native safety: branch with transfer and return does not poison continuation',()=>check(box+'function f(p:ptr<Box>,b:boolean):number{if(b){const q=move(p);return 1;}return p.value;}'));
 test('native safety: short circuit may transfer ownership',()=>error(box+'function consume(p:ptr<Box>):boolean{return true;}function f(p:ptr<Box>,b:boolean):number{const ok=b&&consume(move(p));return p.value;}',/E4103/));
 test('native safety: constant short circuit skips ownership transfer',()=>check(box+'function consume(p:ptr<Box>):boolean{return true;}let p:ptr<Box> = new Box();const ok=false&&consume(move(p));print(p.value);'));
-test('native safety: aliases do not erase closure risk through cycles',()=>error('function f():()=>number{let x=0;const risky=():number=>{x+=1;return x;};let a:()=>number=():number=>1;let b=a;a=b;b=risky;return a;}',/E4210/));
-test('native safety: unsafe array extraction retains provenance',()=>error('type Reader=()=>number;function f():Reader{let x=0;const a:Reader[]=[():number=>{x+=1;return x;}];return a[0];}',/E4210/));
-test('native safety: callback field of a returned interface retains provenance',()=>error('interface I{run:()=>number;}function f():I{let x=0;const g=():number=>{x+=1;return x;};const i:I={run:g};return i;}',/E4210/));
 test('native safety: local closure captures callee aliases by identity',()=>{const g=check('function f(x:number):()=>number{const a=():number=>x;return ():number=>a();}');assert.equal(g.captures.length,2);assert.ok(g.captures.every((c:any)=>c.mode==='value'));});
-test('native safety: nested mutation marks all transported captures as references',()=>error('function f():()=>number{let x=0;let y=0;return ():number=>{const inc=():number=>{x+=1;y+=1;return x+y;};return inc();};}',/E4210/));
 test('native safety: local mutation still records reference capture without escape',()=>{const g=check('function f():number{let x=0;const inc=():number=>{x+=1;return x;};return inc();}');assert.equal(g.captures[0].mode,'reference');});
 test('native safety: NLL ranges distinguish uses on the same line',()=>{const g=check(safetyValid.nll);assert.equal(g.borrows.length,2);assert.ok(g.borrows[0].end<g.borrows[1].begin);});
 test('native safety: a shared lease blocks a later mutable call',()=>error(box+'function consume(x:ref<Box>):void{}function f():void{let b=new Box();const r=constRef(b);consume(b);print(r.value);}',/E4207/));
@@ -349,7 +340,7 @@ test('native safety: field initializer may read a global initialized before cons
 test('native effects: reassigned safe callables are resolved',()=>check('let f:()=>number=():number=>1;const g=():number=>2;f=g;print(f());'));
 test('native safety: interface method calls do not dereference a missing body',()=>check('interface I{get():number;}function f(i:I):number{return i.get();}'));
 for(const name of ['move','borrowedParameter','sharedParameter','sharedBorrows','localClosure','returnedReader','globalClosure','fullRoutes'])test(`native safety accepts ${name}`,()=>{check(safetyValid[name]);});
-for(const name of ['useMoved','doubleMove','movePlain','maybeMove','borrowField','borrowReturn','overlap','closureBorrow','directEscape','aliasEscape'])test(`native safety rejects ${name}`,()=>{const [,source]=safetyInvalid.find(([key])=>key===name)!;run(fixture(source),1);});
+for(const name of ['useMoved','doubleMove','movePlain','maybeMove','borrowField','borrowReturn','overlap','closureBorrow'])test(`native safety rejects ${name}`,()=>{const [,source]=safetyInvalid.find(([key])=>key===name)!;run(fixture(source),1);});
 test('native safety: unions cannot hide a borrowed lifetime',()=>error(box+'function f():void{let b=new Box();const r:ref<Box>|number=ref(b);}',/E4203/));
 test('native safety: generic substitution cannot hide owner copying',()=>error(box+'function id<T>(x:T):T{return x;}let p:ptr<Box> = new Box();const q=id(move(p));',/E4101/));
 
@@ -364,9 +355,7 @@ test('native safety: generic function arrays preserve callable element identity'
 
 for(const [name,source] of Object.entries({
  receiver:'class C{s:string;f:()=>string;constructor(s:string){this.s=s;this.f=():string=>this.s;}}',
- local:'class C{f:()=>number;constructor(){let n=0;this.f=():number=>{n+=1;return n;};}}',
  push:'class C{hs:(()=>void)[]=[];n:number=0;on():void{this.hs.push(():void=>{this.n+=1;});}}',
- parameter:'class C{f:()=>number;constructor(f:()=>number){this.f=f;}}function g(o:ref<C>):void{let n=0;o.f=():number=>{n+=1;return n;};}',
 }))test(`native safety: una closure con referencias no se guarda en un campo que vive más que la función: ${name} (estatic_ts#529)`,()=>error(source,/E4210/));
 test('native safety: un campo admite closures con copias y callbacks recibidos (estatic_ts#529)',()=>check('class C{f:()=>number;g:(s:string)=>void;constructor(k:number,g:(s:string)=>void){this.f=():number=>k*2;this.g=g;}}const c=new C(2,(s:string):void=>print(s));c.g("x");print(c.f());'));
 test('native safety: known push may retain a reference closure within its own local scope',()=>check('type Reader=()=>number;function f():number{let x=0;const g=():number=>{x+=1;return x;};let a:Reader[]=[];a.push(g);const h=a[0];return h();}'));
@@ -402,10 +391,6 @@ const effectValid:Record<string,string>={
 };
 for(const[name,source]of Object.entries(effectValid))test(`native effects accepts ${name}`,()=>check(source));
 const effectInvalid:[string,string,RegExp][]=[
- ['retained','let saved:()=>number=():number=>1;function keep(f:()=>number):void{saved=f;}function use():void{let n=0;keep(():number=>{n+=1;return n;});}',/E4210/],
- ['transitiveRetained','let saved:()=>number=():number=>1;function keep(f:()=>number):void{saved=f;}function outer(f:()=>number):void{keep(f);}function use():void{let n=0;outer(():number=>{n+=1;return n;});}',/E4210/],
- ['nestedRetained','let saved:()=>number=():number=>1;function keep(f:()=>number):void{const g=():void=>{saved=f;};g();}function use():void{let n=0;keep(():number=>{n+=1;return n;});}',/E4210/],
- ['identityEscape','function identity(f:()=>number):()=>number{return f;}function use():()=>number{let n=0;return identity(():number=>{n+=1;return n;});}',/E4210/],
  ['globalOwnerTarget',box+'let p:ptr<Box> = new Box();let f=():number=>1;const g=():number=>{const q=move(p);return q.value;};f=g;print(f());print(p.value);',/E4102|E4103/],
  ['targetLoan','let n=1;let f=():number=>1;const write=():number=>{n=2;return n;};f=write;function use():number{const r=constRef(n);const x=f();return r+x;}',/E4207/],
  ['borrowCallback',box+'let b=new Box();function apply(x:ref<Box>,f:()=>number):number{return f()+x.value;}const write=():number=>{b.value=2;return 1;};print(apply(b,write));',/E4207/],
@@ -451,7 +436,6 @@ test('native effects composes summaries beyond the precise-call expansion limit'
 });
 test('native effects resolves imported callback aliases',()=>check('import {reader as f} from "./barrel";print(f());',{'barrel.ets':'export {reader} from "./lib";','lib.ets':'export const reader=():number=>1;'}));
 test('native effects joins alternative ownership effects conservatively',()=>error(box+'let p:ptr<Box> = new Box();const a=():number=>1;const b=():number=>{const q=move(p);return q.value;};const f=true?a:b;print(f());print(p.value);',/E4103|E4102/));
-test('native effects preserves opaque interface callback retention',()=>error('interface I{keep(cb:()=>number):void;}function use(i:I):void{let n=0;i.keep(():number=>{n+=1;return n;});}',/E4210/));
 
 // Native numeric coverage: values must be checked in the C++ frontend, not
 // accepted merely because the lexer retained an opaque raw token.
@@ -730,7 +714,6 @@ for(const [name,source] of Object.entries({
  indirectMutation:'let a=[1,2];function f():void{a.push(3);}for(const x of a){f();}',
  maybeMoved:box+'let p:ptr<Box> = new Box();for(const x of [1]){const q=move(p);}print(p.value);',
  repeatedMove:box+'let p:ptr<Box> = new Box();for(const x of [1,2]){const q=move(p);}',
- closureEscape:'function f():()=>number{let n=0;const a=[():number=>{n+=1;return n;}];for(const cb of a){return cb;}return ():number=>0;}',
 }))test(`native iteration rejects ${name}`,()=>run(fixture(source),1));
 test('native iteration binding has resolved element type',()=>{
  const g=check('for(const x of ["a","b"]){print(x);}');
@@ -758,8 +741,6 @@ for(const [name,source] of Object.entries({
  noArray:'const [a]=1;',
  tdz:'print(a);const [a]=[1];',
  laterDefault:'const [a:number=b,b:number=1]=[];',
- readonlyCapture:'function f():()=>number{let [x]=[1];return ():number=>{x+=1;return x;};}',
- closureCarrier:'function f():()=>number{let n=0;const [cb]=[():number=>{n+=1;return n;}];return cb;}',
 }))test(`native destructuring rejects ${name}`,()=>run(fixture(source),1));
 test('native destructuring publishes types for each binding',()=>{
  const g=check('const [a,b]=[1,"s"];');
@@ -811,7 +792,6 @@ for(const [name,source] of Object.entries({
  functionBoundary:'switch(1){case 1:function f():void{break;}break;}',
  maybeMove:box+'let p:ptr<Box> = new Box();switch(1){case 1:{const q=move(p);break;}default:break;}print(p.value);',
  fallthroughMove:box+'let p:ptr<Box> = new Box();switch(1){case 1:{const q=move(p);}case 2:print(p.value);break;default:break;}',
- namedEscape:'function f():()=>number{let n=0;function g():number{n+=1;return n;}return g;}',
 }))test(`native switch and nested captures reject ${name}`,()=>run(fixture(source),1));
 test('native switch exposes canonical labels for later consumers',()=>{
  const g=check('switch(1){case 0x1:break;default:break;}');assert.ok(g.files[0].caseValues.includes('number:1'));
@@ -861,7 +841,6 @@ for(const [name,source] of Object.entries({
  incompatible:'interface I{x:number;}class C{x:string="s";}const i:I=new C();',
  intersectionMissing:'interface A{x:number;}interface B{y:string;}const a:A&B={x:1};',
  intersectionWrong:'interface A{x:number;}interface B{y:string;}const a:A&B={x:1,y:2};',
- intersectionEscape:'interface A{cb:()=>number;}interface B{x:number;}function f():A&B{let n=0;const a:A&B={cb:():number=>{n+=1;return n;},x:1};return a;}',
  callableWrong:'const f:(x:string)=>number=(x:number):number=>x;',
 }))test(`native structural types reject ${name}`,()=>run(fixture(source),1));
 
@@ -890,7 +869,6 @@ for(const [name,source] of Object.entries({
  chainWrite:box+'let b:Optional<Box> = optionalSome(new Box());b?.value=optionalSome(2);',
  void:'const o=optionalSome(print(1));',
  exactOverflow:'const o:Optional<u64> = optionalSome(18446744073709551616);',
- callbackEscape:'function f():()=>number{let n=0;const o=optionalSome(():number=>{n+=1;return n;});return o.value();}',
 }))test(`native optional/result rejects ${name}`,()=>run(fixture(source),1));
 test('native satisfies checks without adding a conversion to the expression',()=>{
  const g=check('const n:i8=1;const x=n satisfies number;');const f=g.files[0];const id=f.ast.nodes.findIndex((n:any)=>n.kind==='SatisfiesExpression');assert.equal(f.types[id],'i8');assert.equal(f.conversions[id],'');
@@ -930,8 +908,6 @@ for(const [name,source] of Object.entries({
  }))test(`native builtin contracts reject ${name}`,()=>run(fixture(source),1));
 test("process.argv y process.argc son propiedades como en Node",()=>{const g=check('import process from "estatic:process"; const args:string[]=process.argv;const n:number=process.argc;for(let i:number=0;i<process.argc;i++)print(process.argv[i]);const user:string[]=process.argv.slice(2);print(user.length);print([1,2,3].slice(1,2).length);');assert.equal(g.diagnostics.length,0);});
 for(const member of ["argv","argc"])test(`process.${member}() se rechaza: es una propiedad`,()=>error(`import process from "estatic:process"; print(process.${member}());`,/es una propiedad, no una función|no es invocable/));
-test("retained Node stream callbacks reject mutable stack captures",()=>error('import process from "estatic:process"; function f():void{let count=0;process.stdin.on("data",(chunk:string):void=>{count=count+1;});}',/E4210/));
-test("retained ChildProcess callbacks reject mutable stack captures",()=>error('import child_process from "estatic:child_process"; function f():void{let codeOut=0;const child=child_process.spawn("cat",[]);child.on("close",(code:number):void=>{codeOut=code;});}',/E4210/));
 test('native effects preserve external effects separately from symbol reads',()=>{
  const g=check('function inner():void{console.log("x");}function outer():void{inner();}');assert.equal(effect(g,'inner').external,true);assert.equal(effect(g,'outer').external,true);
 });
@@ -949,7 +925,6 @@ test('native block return inference preserves the inferred signature',()=>{
  const g=check('const f=(x:number)=>{return x+1;};');assert.deepEqual(types(g,'ArrowFunctionExpression'),['(number)=>number']);
 });
 test('native block return inference rejects incomplete return paths',()=>error('const f=(b:boolean)=>{if(b)return 1;};',/rutas/));
-test('native block return inference retains escape checking',()=>error('function f():()=>number{let n=0;return ()=>{n+=1;return n;};}',/E4210/));
 test('native fixed arrays distinguish tuple elements from tuple syntax',()=>check('type Pair=[number,string];const a:Pair[2]=[[1,"a"],[2,"b"]];const t:Pair=a[0];const s:string=t[1];'));
 test('native dynamic arrays preserve tuple element types',()=>check('type Pair=[number,string];const a:Pair[]=[[1,"a"]];const t:Pair=a[0];const s:string=t[1];'));
 test('native tuples preserve fixed array members',()=>check('const a:[number[2],string]=[[1,2],"s"];const n:number[2]=a[0];'));
@@ -971,7 +946,6 @@ for(const [name,source] of Object.entries({
  positionalAfter:'function f(x:number,y:number):void{}f(y:1,2);',
  positionalDuplicate:'function f(x:number,y:number):void{}f(1,x:2);',
  overflow:'function f(x:i8,y:number):void{}f(y:1,x:128);',
- callbackEscape:'let stored:()=>number=():number=>0;function f(n:number,cb:()=>number):void{stored=cb;}function g():void{let x=1;f(cb:():number=>{x+=1;return x;},n:0);}',
  aliasBorrow:box+'function f(a:ref<Box>,b:constRef<Box>):void{}let p:ptr<Box> = new Box();f(b:constRef(p),a:ref(p));',
  movedOrder:box+'function f(x:number,p:ptr<Box>):void{}let p:ptr<Box> = new Box();f(p:move(p),x:p.value);',
 }))test(`native named arguments reject ${name}`,()=>run(fixture(source),1));
@@ -1010,7 +984,6 @@ for(const [name,source] of Object.entries({
 test('native rest callbacks retain effects when invoked by iteration',()=>{
  const g=check('type Fn=()=>number;function apply(...callbacks:Fn[]):number{let total=0;for(const cb of callbacks){total+=cb();}return total;}function run():number{let n=0;apply(():number=>{n+=1;return n;},():number=>{n+=2;return n;});return n;}print(run());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(effect(g,'run').writes.includes(sid));
 });
-test('native rest callbacks cannot escape through global aggregate storage',()=>error('type Fn=()=>number;let saved:Fn[]=[];function retain(...callbacks:Fn[]):void{saved=callbacks;}function run():void{let n=0;retain(():number=>{n+=1;return n;});}',/E4210/));
 for(const [name,source] of Object.entries({
  map:'let m:Map<string,number> = new Map<string,number>();m.set("a",1);print(m.has("a"));print(m.size);m.delete("a");m.clear();',
  contextual:'let m:Map<string,number> = new Map();m.set("a",1);',
@@ -1050,9 +1023,7 @@ for(const [name,source] of Object.entries({
  constructor:'let m=new Map<string,number>(1);',
  classKey:box+'let m=new Map<Box,number>();',
  ownerValue:box+'let m=new Map<string,ptr<Box>>();let p:ptr<Box> = new Box();m.set("s",p);',
- capturedEscape:'type Fn=()=>number;let m=new Map<string,Fn>();function f():void{let n=0;m.set("s",():number=>{n+=1;return n;});}',
 }))test(`native Map/Set rejects ${name}`,()=>run(fixture(source),1));
-test('native array push cannot retain a reference closure in global storage',()=>error('type Fn=()=>number;let saved:Fn[]=[];function f():void{let n=0;saved.push(():number=>{n+=1;return n;});}',/E4210/));
 test('native readonly collection properties cannot be assigned',()=>error('let a=[1,2];a.length=1;',/readonly/));
 for(const [name,source] of Object.entries({
  direct:'class C{readonly x:number;constructor(){this.x=1;}}const c=new C();print(c.x);',
@@ -1105,12 +1076,10 @@ for(const [name,source] of Object.entries({
  sortReturn:'let a=[2,1];a.sort((x:number,y:number):boolean=>x>y);',
  mutation:'let a=[1,2];a.forEach((x:number):void=>{a.push(x);});',
  indirectMutation:'let a=[1,2];function mutate(x:number):void{a.push(x);}a.forEach(mutate);',
- returnedReference:'type Fn=()=>number;function f():Fn[]{let n=0;const a=[1];return a.map((x:number):Fn=>():number=>{n+=x;return n;});}',
 }))test(`native array callbacks reject ${name}`,()=>run(fixture(source),1));
 test('native array callback effects propagate through consumers',()=>{
  const g=check('function f():number{let n=0;const a=[1,2];a.forEach((x:number):void=>{n+=x;});return n;}print(f());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(effect(g,'f').writes.includes(sid));
 });
-test('native map identity cannot hide a reference callback escape',()=>error('type Fn=()=>number;function f():Fn[]{let n=0;const cb:Fn=():number=>{n+=1;return n;};const a:Fn[]=[cb];return a.map((fn:Fn):Fn=>fn);}',/E4210/));
 test('native overload values choose the contextual signature and its effects',()=>{
  const g=check('let n=0;function f(x:number):number{return x;}function f(x:string):string{n+=1;return x;}function run():number{const cb:(x:number)=>number=f;return cb(1);}print(run());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(!effect(g,'run').writes.includes(sid));const f=g.files[0];const node=f.ast.nodes.findIndex((n:any,i:number)=>n.kind==='IdentifierExpression'&&f.signatures[i]==='(number)=>number');assert.ok(node>=0);assert.ok(f.selected[node]>=0);
 });
@@ -1144,7 +1113,6 @@ test('native union payload callbacks preserve effects',()=>{
 test('native union record callbacks preserve effects',()=>{
  const g=check('union U={kind:"Action";cb:()=>number}|{kind:"None"};let n=0;function run():number{const u:U={kind:"Action",cb:():number=>{n+=1;return n;}};const cb:()=>number=u.cb;return cb();}print(run());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(effect(g,'run').writes.includes(sid));
 });
-test('native union callbacks cannot hide a reference capture on return',()=>error('union U=Action(()=>number)|None;function f():U{let n=0;return Action(():number=>{n+=1;return n;});}',/E4210/));
 test('native union narrowing distributes across remaining variants',()=>check('union U={kind:"A";a:number}|{kind:"B";b:number}|{kind:"C";c:number};function f(u:U):number{if(u.kind=="A")return u.a;if(u.kind=="B")return u.b;return u.c;}'));
 
 for(const [name,source] of Object.entries({
@@ -1166,14 +1134,12 @@ for(const [name,source] of Object.entries({
  wrongType:'const n=match(1,[whenType<string>(():number=>2)]);',
 }))test(`native match rejects ${name}`,()=>run(fixture(source),1));
 test('native match composes callback effects',()=>{const g=check('let n=0;function f():number{return match(1,[when(1,():number=>{n+=1;return n;}),otherwise(():number=>0)]);}print(f());');const sid=g.binding.symbols.findIndex((s:any)=>s.name==='n');assert.ok(effect(g,'f').writes.includes(sid));});
-test('native match preserves escaping callback return provenance',()=>error('type Fn=()=>number;function f():Fn{let n=0;return match(1,[otherwise(():Fn=>():number=>{n+=1;return n;})]);}',/E4210/));
 
 test('native tuple spread checks each contextual position',()=>check('const a:[number,string]=[1,"s"];const b:[boolean,number,string]=[true,...a];'));
 test('native tuple spread rejects an incompatible contextual position',()=>error('const a:[number,string]=[1,"s"];const b:[boolean,string,number]=[true,...a];',/incompatible/));
 test('native fixed spread preserves repeated positions in heterogeneous inference',()=>{const g=check('const a:number[2]=[1,2];const b=[true,...a];const n:number=b[2];');const s=g.binding.symbols.findIndex((s:any)=>s.name==='b');assert.equal(g.symbolTypes[s],'[boolean,number,number]');});
 
 test('native match callback writes respect an active loan',()=>error('let n=0;const loan=constRef(n);match(1,[otherwise(():number=>{n+=1;return n;})]);print(loan);',/E4207/));
-test('native match returned subject callbacks preserve capture provenance',()=>error('type Fn=()=>number;function f():Fn{let n=0;const cb:Fn=():number=>{n+=1;return n;};return match(cb,[otherwise((fn:Fn):Fn=>fn)]);}',/E4210/));
 
 for(const [name,source] of Object.entries({
  and:'union U={ok:true;value:number}|{ok:false;error:string};function f(u:U):boolean{return u.ok&&u.value>0;}',
@@ -1357,8 +1323,6 @@ for(const [name,source,pattern] of [
  ['bodyAtAwait','class B{}let p:ptr<B> = new B();async function f():Promise<void>{const q=move(p);}const t=f();const q=move(p);await t;',/E4102/],
  ['defaultAtCall','class B{}async function f(x:ptr<B> = move(p)):Promise<void>{}const t=f();let p:ptr<B> = new B();await t;',/E4001/],
  ['noDefaultReplay','class B{}let p:ptr<B> = new B();async function f(x:ptr<B> = move(p)):Promise<void>{}const t=f();await t;const q=move(p);',/E4102/],
- ['escapingFrame','async function use(cb:()=>number):Promise<number>{return cb();}function make():Promise<number>{let n=0;return use(():number=>{n+=1;return n;});}',/E4210/],
- ['spawnFrame','async function use(cb:()=>void):Promise<void>{cb();}function f():void{let n=0;spawn(use(():void=>{n+=1;}));}',/E4210/],
  ['detachedOwner','class B{}let p:ptr<B> = new B();async function f():Promise<void>{const q=move(p);}spawn(f());',/E4204/],
 ] as const)test(`native async rejects ${name}`,()=>error(source,pattern));
 test('native async separates creation and deferred body effects',()=>{
@@ -1378,7 +1342,6 @@ test('native async publishes task provenance and awaited callable targets',()=>{
 
 test('native async may create a task during a loan that ends before awaiting',()=>check('async function work():Promise<void>{await sleep(1);}async function run():Promise<void>{let n=0;const r=constRef(n);const t=work();print(r);await t;}'));
 test('native async result does not inherit an unrelated frame reference capture',()=>check('type F=()=>number;async function work(cb:()=>number):Promise<F>{cb();return ():number=>1;}async function outer():Promise<F>{let n=0;const t=work(():number=>{n+=1;return n;});return await t;}'));
-test('native async returned callback retains the capture of its input',()=>error('type F=()=>number;async function identity(cb:F):Promise<F>{return cb;}async function outer():Promise<F>{let n=0;return await identity(():number=>{n+=1;return n;});}',/E4210/));
 test('native async rejects use after consuming a task field',()=>error('class H{t:Promise<void> = sleep(1);}let h=new H();await h.t;await h.t;',/E4102/));
 test('native async restores a consumed task field explicitly',()=>check('class H{t:Promise<void> = sleep(1);}let h=new H();await h.t;h.t=sleep(1);await h.t;'));
 test('native async joins possibly consumed tasks across branches',()=>error('const t=sleep(1);if(true){await t;}await t;',/E4102/));
@@ -1401,13 +1364,11 @@ for(const [name,source,pattern] of [
 
 test('native async ends a loan used only to create the awaited task',()=>check('function make(n:number):Promise<void>{return sleep(n);}async function test():Promise<void>{let n=1;const r=constRef(n);await make(r);n=2;}'));
 
-test('native async rejects a task frame escaping the block of a reference capture',()=>error('async function use(cb:()=>void):Promise<void>{cb();}async function run():Promise<void>{let t=sleep(1);{let n=0;t=use(():void=>{n+=1;});}await t;}',/E4210/));
 test('native async permits a reference frame awaited inside its block',()=>check('async function use(cb:()=>void):Promise<void>{cb();}async function run():Promise<void>{{let n=0;const t=use(():void=>{n+=1;});await t;}}'));
 
 test('native async does not waive the return of a synchronous Task factory',()=>error('function make():Promise<void>{}',/rutas/));
 test('native async requires a return after a possibly empty for-await',()=>error('async function make(xs:Promise<number>[]):Promise<number>{for await(const n of xs){return n;}}',/rutas/));
 test('native async external task creation keeps unknown effects',()=>error('class B{}let p:ptr<B> = new B();async function external():Promise<void>;const t=external();',/E4104/));
-test('native async external code cannot silently retain a local reference closure',()=>error('async function external(cb:()=>void):Promise<void>;async function run():Promise<void>{let n=0;const t=external(():void=>{n+=1;});await t;}',/E4210/));
 
 test('native async summaries preserve origins stored in a returned task frame',()=>{
  const g=check('async function use(cb:()=>number):Promise<number>{return cb();}function factory(cb:()=>number):Promise<number>{return use(cb);}');
@@ -1805,7 +1766,6 @@ for(const[name,source,pattern]of [
  ['ownerCopy','class B{}class C{p:ptr<B>;}let p:ptr<B> = new B();const c=new C(p);',/E4101/],
  ['ownerUseAfterMove','class B{}class C{p:ptr<B>;}let p:ptr<B> = new B();const c=new C(move(p));print(p);',/E4102/],
  ['uninitializedOwner','class B{}class C{x:number=1;p:ptr<B>;}const c=new C();',/E4100/],
- ['callbackEscape','class C{cb:()=>number;}function f():C{let n=0;return new C(():number=>{n+=1;return n;});}',/E4210/],
 ] as const)test(`frontend parity composition constructor rejects ${name}`,()=>error(source,pattern));
 test('frontend parity composition constructors publish field and argument correspondence',()=>{
  const g=check('class C{x:i32;y:string;}const c=new C(y:"x",x:1);');const file=g.files[0];const id=file.ast.nodes.findIndex((n:any)=>n.kind==='NewExpression');assert.equal(file.constructionFields[id].length,2);assert.deepEqual(file.constructionFields[id].map((sid:number)=>g.binding.symbols[sid].name),['x','y']);assert.equal(file.signatures[id],`(i32,string)=>${namedType(g,'c')}`);const args=file.ast.nodes[id].edges.filter((e:any)=>e.role==='args');assert.deepEqual(args.map((e:any)=>file.argumentParameters[e.node]),[1,0]);
@@ -1851,8 +1811,7 @@ for(const [name,body,expected] of [
 for(const [name,source,pattern] of [
  ['ownerCopy','class B{}let o:Optional<ptr<B>> =optionalSome(new B());o.map((p:ptr<B>):number=>1);',/E4101/],
  ['borrowedCapture','class B{}let p:ptr<B> =new B();const o:Optional<number> =optionalSome(1);const read=ref(p);o.map((n:number):number=>{const q=move(p);return n;});print(read);',/E4207|E4104|E4210/],
- ['conditionalMove','class B{}let p:ptr<B> =new B();const o:Optional<number> =optionalSome(1);o.map((n:number):number=>{const q=move(p);return n;});print(p);',/E4102|E4103|E4104/],
- ['returnedClosure','function f():Optional<()=>number>{let n=0;const o:Optional<number> =optionalSome(1);return o.map((x:number):()=>number=>():number=>{n+=x;return n;});}',/E4210/]
+ ['conditionalMove','class B{}let p:ptr<B> =new B();const o:Optional<number> =optionalSome(1);o.map((n:number):number=>{const q=move(p);return n;});print(p);',/E4102|E4103|E4104/]
 ] as const)test(`frontend parity Optional methods safety ${name}`,()=>error(source,pattern));
 test('frontend parity Optional methods executes callback at most once',()=>check('class B{}let p:ptr<B> =new B();const o:Optional<number> =optionalSome(1);o.map((n:number):number=>{const q=move(p);return n;});'));
 
@@ -1998,9 +1957,7 @@ for(const [name,source,pattern] of [
  ['arity','createCancellation(1);',/builtin compatible/],
  ['argument','cancel(1);',/builtin compatible/],
  ['callback','setTimeout((n:number):void=>{},1);',/builtin compatible/],
- ['timerCapture','function f():void{let n=0;setTimeout(():void=>{n+=1;},1);}',/E4210/],
  ['timeout sentinel','import { timeout } from "estatic:async";async function w():Promise<number>{return 1;}async function f():Promise<void>{await timeout(w(),1,"x");}',/Ninguna firma compatible/],
- ['routeCapture','import http from "estatic:http"; function f():void{let n=0;const app=http.express();app.get("/",(req:Request,res:Response):void=>{n+=1;});}',/E4210/],
  ['comptimeIO','const n=comptime(():string=>compilerRoot());',/COMPTIME_FORBIDDEN_EFFECT/],
 ] as const)test(`frontend closure runtime catalog rejects ${name}`,()=>error(source,pattern));
 // Ya no son globales ni tipos del compilador: los rechaza el binder.
@@ -2223,7 +2180,7 @@ test('frontend closure recursive summaries still reject hidden alias access',()=
 test('frontend closure value summaries preserve deeply skipped defaults',()=>check('class C{x:number;constructor(x:number=later){this.x=x;}}function a():C{return new C(1);}function b():C{return a();}function c():C{return b();}const result=c();const later=2;print(result.x);'));
 test('process streams accept async callbacks with the same capture rules (#199)',()=>{
  check('import process from "estatic:process";process.stdin.on("data",async (c:string):Promise<void> =>{await sleep(1);print(c);});process.stdin.on("end",async ():Promise<void> =>{print("fin");});');
- error('import process from "estatic:process";function main():void{let n:number=0;process.stdin.on("data",async (c:string):Promise<void> =>{await sleep(1);n=n+1;});}main();',/E4210/);
+ shares('import process from "estatic:process";function main():void{let n:number=0;process.stdin.on("data",async (c:string):Promise<void> =>{await sleep(1);n=n+1;});}main();');
 });
 test('a default evaluated two calls away still conflicts with a caller lease (#344)',()=>{
  error('let G:number[]=[1];function bump():number{G.push(1);return G.length;}function g(x:number=bump()):number{return x;}function f():number{return g();}function main():void{const r=constRef(G);print(f());print(r.length);}main();',/E4207/);
@@ -2501,3 +2458,57 @@ test('checker: sintaxis de TypeScript (#532): lo comprobado con if (x) y con !x'
  check('function f(x?:string):number{if(!x)return 0;return x.length;} interface O{a?:{b?:string}} function g(o:O):string{if(o.a?.b)return o.a.b;return "";} function h(x:string|undefined):string{const y=x||"d";return y.toUpperCase();} function i(x:{n:number}|undefined):number{return x&&x.n>1?x.n:0;}');
  check('interface Caja<T>{item:T;otra?:Caja2<T>} interface Caja2<T>{item:T} type Par<A,B>={a:A;b:B};type Res<T>={ok:true;value:T}|{ok:false;error:string};function f<T>(x:T):Par<T,{y:T}>{return {a:x,b:{y:x}};} const r:Res<Caja<number>>={ok:true,value:{item:1}};if(r.ok)print(r.value.item);print(f(1).b.y);');
 });
+// Closures que modifican una variable y sobreviven a la función que la declara (antes, E4210).
+for(const[name,source]of [
+ ["directEscape",'function f():()=>number{let x=0;return ():number=>{x+=1;return x;};}'],
+ ["aliasEscape",'function f():()=>number{let x=0;const g=():number=>{x+=1;return x;};const h=g;return h;}'],
+ ["arrayEscape",'type Reader=()=>number;function f():Reader[]{let x=0;const g=():number=>{x+=1;return x;};return [g];}'],
+ ["pushEscape",'type Reader=()=>number;function f():Reader[]{let x=0;const g=():number=>{x+=1;return x;};let a:Reader[]=[];a.push(g);return a;}'],
+ ["transitiveEscape",'function f():()=>number{let x=0;const g=():number=>{x+=1;return x;};return ():number=>g();}'],
+ ["globalEscape",'let global:()=>number=():number=>1;function f():void{let x=0;const g=():number=>{x+=1;return x;};global=g;}'],
+ ["topLevelBlockToGlobal",'let global:()=>number=():number=>1;for(let i=0;i<2;i=i+1){let x=0;const g=():number=>{x+=1;return x;};global=g;}'],
+ ["native safety: aliases do not erase closure risk through cycles",'function f():()=>number{let x=0;const risky=():number=>{x+=1;return x;};let a:()=>number=():number=>1;let b=a;a=b;b=risky;return a;}'],
+ ["native safety: unsafe array extraction retains provenance",'type Reader=()=>number;function f():Reader{let x=0;const a:Reader[]=[():number=>{x+=1;return x;}];return a[0];}'],
+ ["native safety: callback field of a returned interface retains provenance",'interface I{run:()=>number;}function f():I{let x=0;const g=():number=>{x+=1;return x;};const i:I={run:g};return i;}'],
+ ["native safety: nested mutation marks all transported captures as references",'function f():()=>number{let x=0;let y=0;return ():number=>{const inc=():number=>{x+=1;y+=1;return x+y;};return inc();};}'],
+ ["retained",'let saved:()=>number=():number=>1;function keep(f:()=>number):void{saved=f;}function use():void{let n=0;keep(():number=>{n+=1;return n;});}'],
+ ["transitiveRetained",'let saved:()=>number=():number=>1;function keep(f:()=>number):void{saved=f;}function outer(f:()=>number):void{keep(f);}function use():void{let n=0;outer(():number=>{n+=1;return n;});}'],
+ ["nestedRetained",'let saved:()=>number=():number=>1;function keep(f:()=>number):void{const g=():void=>{saved=f;};g();}function use():void{let n=0;keep(():number=>{n+=1;return n;});}'],
+ ["identityEscape",'function identity(f:()=>number):()=>number{return f;}function use():()=>number{let n=0;return identity(():number=>{n+=1;return n;});}'],
+ ["native effects preserves opaque interface callback retention",'interface I{keep(cb:()=>number):void;}function use(i:I):void{let n=0;i.keep(():number=>{n+=1;return n;});}'],
+ ["retained Node stream callbacks reject mutable stack captures",'import process from "estatic:process"; function f():void{let count=0;process.stdin.on("data",(chunk:string):void=>{count=count+1;});}'],
+ ["retained ChildProcess callbacks reject mutable stack captures",'import child_process from "estatic:child_process"; function f():void{let codeOut=0;const child=child_process.spawn("cat",[]);child.on("close",(code:number):void=>{codeOut=code;});}'],
+ ["native block return inference retains escape checking",'function f():()=>number{let n=0;return ()=>{n+=1;return n;};}'],
+ ["native rest callbacks cannot escape through global aggregate storage",'type Fn=()=>number;let saved:Fn[]=[];function retain(...callbacks:Fn[]):void{saved=callbacks;}function run():void{let n=0;retain(():number=>{n+=1;return n;});}'],
+ ["native array push cannot retain a reference closure in global storage",'type Fn=()=>number;let saved:Fn[]=[];function f():void{let n=0;saved.push(():number=>{n+=1;return n;});}'],
+ ["native map identity cannot hide a reference callback escape",'type Fn=()=>number;function f():Fn[]{let n=0;const cb:Fn=():number=>{n+=1;return n;};const a:Fn[]=[cb];return a.map((fn:Fn):Fn=>fn);}'],
+ ["native union callbacks cannot hide a reference capture on return",'union U=Action(()=>number)|None;function f():U{let n=0;return Action(():number=>{n+=1;return n;});}'],
+ ["native match preserves escaping callback return provenance",'type Fn=()=>number;function f():Fn{let n=0;return match(1,[otherwise(():Fn=>():number=>{n+=1;return n;})]);}'],
+ ["native match returned subject callbacks preserve capture provenance",'type Fn=()=>number;function f():Fn{let n=0;const cb:Fn=():number=>{n+=1;return n;};return match(cb,[otherwise((fn:Fn):Fn=>fn)]);}'],
+ ["escapingFrame",'async function use(cb:()=>number):Promise<number>{return cb();}function make():Promise<number>{let n=0;return use(():number=>{n+=1;return n;});}'],
+ ["spawnFrame",'async function use(cb:()=>void):Promise<void>{cb();}function f():void{let n=0;spawn(use(():void=>{n+=1;}));}'],
+ ["native async returned callback retains the capture of its input",'type F=()=>number;async function identity(cb:F):Promise<F>{return cb;}async function outer():Promise<F>{let n=0;return await identity(():number=>{n+=1;return n;});}'],
+ ["native async rejects a task frame escaping the block of a reference capture",'async function use(cb:()=>void):Promise<void>{cb();}async function run():Promise<void>{let t=sleep(1);{let n=0;t=use(():void=>{n+=1;});}await t;}'],
+ ["native async external code cannot silently retain a local reference closure",'async function external(cb:()=>void):Promise<void>;async function run():Promise<void>{let n=0;const t=external(():void=>{n+=1;});await t;}'],
+ ["callbackEscape",'class C{cb:()=>number;}function f():C{let n=0;return new C(():number=>{n+=1;return n;});}'],
+ ["timerCapture",'function f():void{let n=0;setTimeout(():void=>{n+=1;},1);}'],
+ ["routeCapture",'import http from "estatic:http"; function f():void{let n=0;const app=http.express();app.get("/",(req:Request,res:Response):void=>{n+=1;});}'],
+ ["campo del constructor",'class C{f:()=>number;constructor(){let n=0;this.f=():number=>{n+=1;return n;};}}'],
+ ["campo de otro objeto",'class C{f:()=>number;constructor(f:()=>number){this.f=f;}}function g(o:ref<C>):void{let n=0;o.f=():number=>{n+=1;return n;};}'],
+ ["closureEscape",'function f():()=>number{let n=0;const a=[():number=>{n+=1;return n;}];for(const cb of a){return cb;}return ():number=>0;}'],
+ ["readonlyCapture",'function f():()=>number{let [x]=[1];return ():number=>{x+=1;return x;};}'],
+ ["closureCarrier",'function f():()=>number{let n=0;const [cb]=[():number=>{n+=1;return n;}];return cb;}'],
+ ["namedEscape",'function f():()=>number{let n=0;function g():number{n+=1;return n;}return g;}'],
+ ["intersectionEscape",'interface A{cb:()=>number;}interface B{x:number;}function f():A&B{let n=0;const a:A&B={cb:():number=>{n+=1;return n;},x:1};return a;}'],
+ ["callbackEscape 2",'function f():()=>number{let n=0;const o=optionalSome(():number=>{n+=1;return n;});return o.value();}'],
+ ["callbackEscape 3",'let stored:()=>number=():number=>0;function f(n:number,cb:()=>number):void{stored=cb;}function g():void{let x=1;f(cb:():number=>{x+=1;return x;},n:0);}'],
+ ["capturedEscape",'type Fn=()=>number;let m=new Map<string,Fn>();function f():void{let n=0;m.set("s",():number=>{n+=1;return n;});}'],
+ ["returnedClosure",'function f():Optional<()=>number>{let n=0;const o:Optional<number> =optionalSome(1);return o.map((x:number):()=>number=>():number=>{n+=x;return n;});}'],
+ ["returnedReference",'type Fn=()=>number;function f():Fn[]{let n=0;const a=[1];return a.map((x:number):Fn=>():number=>{n+=x;return n;});}'],
+] as const)test(`closure compartida: ${name}`,()=>shares(source));
+for(const[name,source]of Object.entries({
+  this:'class C{n:number=0;f():()=>number{return ():number=>{this.n+=1;return this.n;};}}',
+  prestamo:'function f(a:ref<number[]>):()=>void{return ():void=>{a.push(1);};}',
+}))test(`una closure que sale no puede llevarse ${name}`,()=>error(source,/E4210/));
+test('una closure que se usa a sí misma no se guarda si no sale de la función',()=>{const g=check('function f():number{const fact=(n:number):number=>n<=1?1:n*fact(n-1);return fact(5);}');assert.deepEqual(g.captures.map((c:any)=>c.mode),['scoped']);});
+test('una variable de una closure no se lee antes de declararse',()=>error('function f():void{print(x);const x=1;const g=():void=>{print(x);};g();}',/E4001/));
