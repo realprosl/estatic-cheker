@@ -12,12 +12,15 @@ import { attachModuleRecords } from "./module-records";
 import { evaluateNativeComptime } from "./comptime";
 import { rewriteOperatorCall } from "./operators";
 import { validateSafety } from "./safety";
+import { Throwers, mixedModes } from "./throwers";
 import { resourceType, resourceSubstitution, resourceFields, ResourceFields } from "./ownership";
 import { nativeNumericLiteral, nativeUnaryPromotion, nativeBinaryPromotion, nativeIntegerText, nativeInteger64 } from "./numeric";
 
 export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
+  // Lo que puede lanzar, si el programa mezcla módulos con excepciones y sin ellas (#533).
+  throwers: Throwers;
   // #213: rutas de acceso estrechadas (x.cause, this.a.b). Cada ruta tiene un id
   // negativo en narrowedSymbols: -(posición en narrowedPaths) - 2.
   narrowedPaths: string[]; narrowableRoots: number[];
@@ -51,7 +54,7 @@ export class NativeChecker {
   // estatic_ts#506: retorno esperado por el contexto de cada arrow sin anotar ("módulo:nodo").
   arrowReturns: Map<string,string>;
   constructor(graph: ModuleGraph, binding: BindingResult) {
-    this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
+    this.throwers = new Throwers(new ModuleGraph(""),new BindingResult()); this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
@@ -612,6 +615,12 @@ export class NativeChecker {
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) if (this.narrowedSymbols[at] >= -1) { symbols.push(this.narrowedSymbols[at]); types.push(this.narrowedTypes[at]); }
     this.narrowedSymbols = symbols; this.narrowedTypes = types;
   }
+  interfaceType(text: string): boolean { const sid: number = this.nominalSymbol(text); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceDeclaration"; }
+  // Una interfaz con métodos guarda el valor entero, con su clase.
+  dynamicInterface(text: string): boolean {
+    if (!this.interfaceType(text)) return false; const symbol = this.binding.symbols[this.nominalSymbol(text)];
+    for (const edge of this.node(symbol.module,symbol.node).edges) if (edge.role == EdgeRole.Methods) return true; return false;
+  }
   flowType(sid: number, module: number, id: number): string {
     for (let at: number = this.narrowedSymbols.length - 1; at >= 0; at = at - 1) if (this.narrowedSymbols[at] == sid) return this.narrowedTypes[at];
     const declared: string = this.symbolType(sid,module,id);
@@ -626,6 +635,11 @@ export class NativeChecker {
     if (n.kind == NodeKind.WhileStatement) { const condition: number = bindingChild(n,EdgeRole.Condition); return condition >= 0 && this.kindOf(module,condition) == NodeKind.LiteralExpression && this.node(module,condition).get(AttributeKind.Value) == "true" && !this.containsBreak(module,bindingChild(n,EdgeRole.Body)); }
     if (n.kind == NodeKind.BlockStatement) { for (const edge of n.edges) if (edge.role == EdgeRole.Statements && this.alwaysReturns(module,edge.node)) return true; }
     if (n.kind == NodeKind.IfStatement) return this.alwaysReturns(module,bindingChild(n,EdgeRole.ThenBranch)) && this.alwaysReturns(module,bindingChild(n,EdgeRole.ElseBranch));
+    if (n.kind == NodeKind.ThrowStatement) return true;
+    if (n.kind == NodeKind.TryStatement) {
+      if (this.alwaysReturns(module,bindingChild(n,EdgeRole.Finalizer))) return true; const handler: number = bindingChild(n,EdgeRole.Handler);
+      return this.alwaysReturns(module,bindingChild(n,EdgeRole.Body)) && (handler < 0 || this.alwaysReturns(module,handler));
+    }
     if (n.kind == NodeKind.SwitchStatement) {
       if (!this.hasDefault(module,id) && this.result.files[module].matchCoverage[id] != "total") return false;
       let clauses: number[] = []; for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) clauses.push(edge.node);
@@ -1036,7 +1050,11 @@ export class NativeChecker {
       const source: number = bindingChild(n,EdgeRole.Left); if (this.kindOf(module,source) != NodeKind.IdentifierExpression) return;
       const sid: number = this.reference(module,source); const receiver: string = this.result.files[module].types[bindingChild(n,EdgeRole.Right)]; const target: string = receiver.slice(6,receiver.length); const nominal: number = this.nominalSymbol(target);
       let parts: string[] = [];
-      for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && this.nominalSymbol(value) == nominal); if (matches == truth) parts.push(part); }
+      for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && this.nominalSymbol(value) == nominal);
+        // De una interfaz se pasa a la clase; si no lo es, sigue siendo la interfaz. instanceof Error es siempre cierto.
+        if (!matches && value != "" && this.dynamicInterface(target) && this.compatible(value,target)) { if (truth) parts.push(part); }
+        else if (!matches && nominal >= 0 && this.dynamicInterface(value) && this.compatible(target,value)) parts.push(truth ? target : part);
+        else if (matches == truth) parts.push(part); }
       this.narrowedSymbols.push(sid); this.narrowedTypes.push(parts.length == 0 ? "!never" : joinTypes(parts,"|")); return;
     }
     if (n.kind == NodeKind.BinaryExpression && ["==","!=","===","!=="].includes(n.get(AttributeKind.Operator))) {
@@ -1609,6 +1627,11 @@ export class NativeChecker {
       for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) { this.narrowClause(module,id,edge.node); for (const item of this.node(module,edge.node).edges) if (item.role == EdgeRole.Body) this.inferReturns(module,item.node,values,context); this.narrowedSymbols = symbols; this.narrowedTypes = types; }
       this.afterSwitch(module,id); return;
     }
+    if (n.kind == NodeKind.TryStatement) {
+      const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
+      for (const role of [EdgeRole.Body,EdgeRole.Handler,EdgeRole.Finalizer]) { const part: number = bindingChild(n,role); if (part < 0) continue; if (role != EdgeRole.Body) this.invalidate(module,id); this.inferReturns(module,part,values,context); this.narrowedSymbols = symbols; this.narrowedTypes = types; }
+      this.invalidate(module,id); return;
+    }
     if (n.kind == NodeKind.IfStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
       const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
@@ -1832,7 +1855,7 @@ export class NativeChecker {
   }
   // Nombres de los miembros declarados de un tipo nominal (para sugerencias).
   // Array.isArray(x), Array.of(...items) y Array.from(fuente, mapFn?) con la firma de TypeScript.
-  // Promise.all/race/any/allSettled/resolve. Sin excepciones una promesa no se
+  // Promise.all/race/any/allSettled/resolve. Sin --exceptions una promesa no se
   // rechaza: any es race y allSettled da Result<T, Error>[] (todos correctos).
   promiseStaticCall(module: number, id: number, method: string, expected: string): string {
     let args: number[] = []; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
@@ -2926,6 +2949,7 @@ export class NativeChecker {
       // String(x): texto de un string, number, entero o boolean, como en JavaScript.
       if (args.length != 1) { this.report(module,id,"String requiere un argumento"); return "!error"; }
       const value: string = memoryValue(actual[0]); const input: string = literalType(value) ? literalKind(value) : value;
+      if (value == "!never") return "string"; // rama a la que no se llega: no se baja
       if (input != "string" && input != "boolean" && input != "number" && input != "symbol" && !numericType(input)) { this.report(module,id,"String(x) acepta string, number o boolean, no " + this.displayType(actual[0])); return "!error"; }
       this.result.files[module].signatures[id] = "(" + input + ")=>string"; return "string";
     }
@@ -3126,18 +3150,30 @@ export class NativeChecker {
     }
     if (this.result.files[module].states[id] == 1) { this.report(module,id,"Inferencia circular; añade una anotación de tipo"); return "!error"; }
     this.result.files[module].states[id] = 1; this.depth = this.depth + 1;
-    let valueType: string = this.dispatchExpression(module,id,expected); if (lent != "") valueType = this.lentLiteral(module,id,valueType,lent);
+    let valueType: string = this.dispatchExpression(module,id,this.throwers.length() > 0 && genericBase(expected) == "Result" && this.settles(module,id) ? "" : expected);
+    if (this.throwers.length() > 0 && this.settles(module,id)) valueType = this.settle(module,id,valueType); if (lent != "") valueType = this.lentLiteral(module,id,valueType,lent);
     if (this.kindOf(module,id) == NodeKind.MemberExpression && (genericBase(memoryValue(valueType)) == "Optional" || splitTypes(memoryValue(valueType),"|").length > 1 || this.unionType(valueType))) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
     const last: NodeKind = this.kindOf(module,id);
     if (last == NodeKind.CallExpression || last == NodeKind.MemberCallExpression || last == NodeKind.NewExpression) this.forgetCalled(module,id);
     this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2; return valueType;
+  }
+  // Frontera entre modos (#533): lo que puede lanzar llega como Result<T, Error> al código sin excepciones.
+  settles(module: number, id: number): boolean {
+    const kind: NodeKind = this.kindOf(module,id); if (this.graph.modules[module].exceptions || ![NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression].includes(kind)) return false;
+    return this.throwers.reaches(module,id,this.result.files[module].selectedModules[id],this.result.files[module].selected[id]);
+  }
+  settle(module: number, id: number, valueType: string): string {
+    if (valueType.startsWith("!") || valueType == "never") return valueType;
+    if (borrowedType(valueType)) { this.report(module,id,"E4503: Esta función puede lanzar y devuelve una referencia: no cabe en un Result<T, Error>"); return "!error"; }
+    this.result.files[module].settled.set(id,valueType); const waits: boolean = genericBase(valueType) == "Promise"; const value: string = waits ? genericArguments(valueType)[0] : valueType;
+    const result: string = "Result<" + (value == "void" ? "boolean" : value) + "," + this.annotation(module,id,"Error") + ">"; return waits ? "Promise<" + result + ">" : result;
   }
   // Identificadores y literales son la mayoría: no pasan por expressionInner, cuyo
   // marco es enorme.
   dispatchExpression(module: number, id: number, expected: string): string {
     const kind: NodeKind = this.kindOf(module,id);
     if (kind == NodeKind.IdentifierExpression) return this.identifierExpression(module,id,expected);
-    if (kind == NodeKind.LiteralExpression) return this.literalExpression(module,id,expected);
+    if (kind == NodeKind.LiteralExpression) return this.attributeOf(module,id,AttributeKind.Form) == "caught" ? this.annotation(module,id,"Error") : this.literalExpression(module,id,expected);
     return this.expressionInner(module,id,expected);
   }
   literalExpression(module: number, id: number, expected: string): string {
@@ -3331,7 +3367,10 @@ export class NativeChecker {
         this.expression(module,leftId,""); let name: string = this.attributeOf(module,rightId,AttributeKind.Name); let types: string[] = [];
         for (const attr of this.node(module,rightId).attributes) if (attr.name == AttributeKind.TypeArgument) types.push(attr.value);
         if (types.length > 0) name = name+"<"+types.join(",")+">";
-        const target: string = this.annotation(module,rightId,name); const sid: number = this.nominalSymbol(target);
+        const target: string = this.annotation(module,rightId,name); const sid: number = this.nominalSymbol(target); const left: string = memoryValue(this.result.files[module].types[leftId]);
+        // e instanceof Error: Error es una interfaz; se sabe sin mirar el valor si su tipo ya la cumple.
+        if (this.dynamicInterface(target) && left != "" && (left == "!never" || (splitTypes(left,"|").length == 1 && genericBase(left) != "Optional" && this.compatible(left,target)))) { this.result.files[module].types[rightId] = "class:" + target; this.result.files[module].states[rightId] = 2; return "boolean"; }
+        if (this.interfaceType(left) && !this.dynamicInterface(left)) this.report(module,leftId,"Una interfaz sin métodos no recuerda la clase de su valor: instanceof necesita una clase, una unión o una interfaz con métodos");
         if ((!primitiveType(target) || target == "void") && (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration")) this.report(module,rightId,"instanceof requiere una clase o un tipo primitivo como destino");
         this.result.files[module].types[rightId] = "class:" + target; this.result.files[module].states[rightId] = 2; return "boolean";
       }
@@ -3846,6 +3885,19 @@ export class NativeChecker {
       if (this.kindOf(module,expression) == NodeKind.CallExpression) this.narrowPredicate(module,expression,true,true);
       return;
     }
+    if (kind == NodeKind.ThrowStatement || kind == NodeKind.TryStatement) {
+      if (!this.graph.modules[module].exceptions) this.report(module,id,"E4501: '" + (kind == NodeKind.ThrowStatement ? "throw" : "try") + "' necesita el modo con excepciones\nayuda: compila con --exceptions o pon \"compiler\": { \"exceptions\": true } en estatic.config.json; sin él, devuelve Result<T, Error>" + catalogArg("palabra",kind == NodeKind.ThrowStatement ? "throw" : "try"));
+      if (kind == NodeKind.ThrowStatement) {
+        const value: number = bindingChild(n,EdgeRole.Value); const wanted: string = this.annotation(module,id,"Error"); const thrown: string = this.expression(module,value,"");
+        if (!this.compatible(memoryValue(thrown),wanted)) this.report(module,value,"E4502: Solo se puede lanzar un Error, no '" + this.displayType(thrown) + "'\nayuda: throw new Error(…)" + catalogArg("tipo",this.displayType(thrown)));
+        this.result.files[module].types[id] = wanted; return;
+      }
+      this.result.files[module].types[id] = this.annotation(module,id,"Error");
+      // Lo que se sabía antes vale al entrar en cada parte, menos lo que el try pueda haber cambiado.
+      const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
+      for (const role of [EdgeRole.Body,EdgeRole.Handler,EdgeRole.Finalizer]) { const part: number = bindingChild(n,role); if (part < 0) continue; if (role != EdgeRole.Body) this.invalidate(module,id); this.statement(module,part,returns,loop); this.narrowedSymbols = symbols; this.narrowedTypes = types; }
+      this.invalidate(module,id); return;
+    }
     // El cuerpo se repite: lo que cambia dentro ya no se sabe al empezar otra vuelta.
     if (kind == NodeKind.WhileStatement || kind == NodeKind.ForStatement || kind == NodeKind.ForOfStatement || kind == NodeKind.ForInStatement) this.invalidate(module,id);
     if (kind == NodeKind.ForOfStatement || kind == NodeKind.ForInStatement) {
@@ -4012,6 +4064,7 @@ export class NativeChecker {
     for (const diagnostic of this.binding.diagnostics) this.result.diagnostics.push(diagnostic);
     if (!this.binding.success) return this.result;
     for (const s of this.binding.symbols) { this.result.symbolTypes.push(""); this.symbolStates.push(0); }
+    if (mixedModes(this.graph)) this.throwers = new Throwers(this.graph,this.binding);
     for (const m of this.graph.modules) this.result.files.push(new TypedFile(m.cached.result.ast.nodes.length));
     const statementsProfile = profileBegin();
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) {

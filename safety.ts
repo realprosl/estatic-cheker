@@ -73,7 +73,7 @@ function setSafetyPath(state: ref<SafetyState>, projectionKey: string, value: nu
 export class SafetyAnalyzer {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; effects: EffectAnalyzer; arguments: SafetyArgument[];
   offsets: number[]; nodes: number; edges: SafetyEdge[]; seeds: number[]; escapes: EscapeSite[]; owners: number[]; trace: boolean; resourceTypes: Map<string,boolean>; resourceIndex: ResourceFields; valueTypes: Map<string,boolean>; carrierTypes: Map<string,boolean>; plainTypes: Map<string,boolean>; defaultReads: Map<number,boolean>; valueDefaults: Map<number,boolean>;
-  substitutions: string[]; substitutionTypes: string[]; memoryPath: string[]; borrowSources: number[]; leases: BorrowLease[]; breaks: SafetyState[]; continues: SafetyState[]; returns: SafetyState[]; sites: SafetyCallSite[];
+  substitutions: string[]; substitutionTypes: string[]; memoryPath: string[]; borrowSources: number[]; leases: BorrowLease[]; tries: SafetyState[]; breaks: SafetyState[]; continues: SafetyState[]; returns: SafetyState[]; sites: SafetyCallSite[];
   visits: number; traceContracts: boolean; crossContracts: number; rootModule: number; deferFlow: boolean; flowFailed: boolean; bodyDeps: Map<number,boolean>; collectFlow:boolean; findings:FlowFinding[]; moveLines: number[];
   // Índices para no recorrer todos los símbolos en cada llamada analizada:
   // símbolos de cada función (por vértice, en orden de sid) y nodos que son
@@ -90,7 +90,7 @@ export class SafetyAnalyzer {
   visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
-    this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) this.moveLines.push(-1);
+    this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.tries = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) this.moveLines.push(-1);
     for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; }
     for (const s of binding.symbols) this.borrowSources.push(-1);
     this.owners = []; for (const scope of binding.scopes) this.owners.push(-2); this.trace = false; this.resourceTypes = new Map<string,boolean>(); this.resourceIndex = new ResourceFields(); this.valueTypes = new Map<string,boolean>(); this.carrierTypes = new Map<string,boolean>(); this.plainTypes = new Map<string,boolean>();
@@ -1338,7 +1338,29 @@ export class SafetyAnalyzer {
     }
     state = exits; if (state.exit == "unreachable") state.exit = "return";
   }
+  // Dentro de un try cualquier sentencia puede lanzar: al catch se llega con el estado de antes o
+  // el de después de cada una, y lo que se mueve en una de ellas puede estar movido.
   walk(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
+    if (this.tries.length == 0) { this.walkStatement(module,id,state,active); return; }
+    if (id < 0 || state.exit != "") return; this.mayThrow(state); this.walkStatement(module,id,state,active); this.mayThrow(state);
+  }
+  mayThrow(state: constRef<SafetyState>): void {
+    let reached: SafetyState = state; reached.exit = "";
+    for (let at: number = 0; at < this.tries.length; at = at+1) { const collected: SafetyState = this.tries[at]; this.tries[at] = this.join(collected,reached); }
+  }
+  tryStatement(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
+    const n: rc<AstNode> = this.node(module,id); const handler: number = bindingChild(n,EdgeRole.Handler); const last: number = bindingChild(n,EdgeRole.Finalizer);
+    // Dos recolectores: lo que puede llegar al catch y lo que puede llegar al finally.
+    this.tries.push(state); if (handler >= 0) this.tries.push(state);
+    this.walk(module,bindingChild(n,EdgeRole.Body),state,active);
+    if (handler >= 0) {
+      let caught: SafetyState = this.tries[this.tries.length-1]; caught.exit = ""; this.tries.pop(); this.walk(module,handler,caught,active);
+      if (state.exit != "" && caught.exit != "") state.exit = "return"; else state = this.join(state,caught);
+    }
+    let any: SafetyState = this.tries[this.tries.length-1]; any.exit = ""; this.tries.pop();
+    if (last >= 0) { this.walk(module,last,any,active); if (any.exit != "") { state = any; state.exit = "return"; } else if (state.exit == "") this.walk(module,last,state,active); }
+  }
+  walkStatement(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
     if (id < 0 || state.exit != "") return; const n: rc<AstNode> = this.node(module,id);
     if (this.substitutions.length > 0) {
       if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && !borrowedType(this.result.files[module].types[id])) this.transferValue(module,bindingChild(n,EdgeRole.Initializer));
@@ -1367,6 +1389,8 @@ export class SafetyAnalyzer {
       return;
     }
     if (n.kind == NodeKind.ReturnStatement) { this.expression(module,bindingChild(n,EdgeRole.Value),state,active); this.fieldsInitialized(module,id,state); this.returns.push(state); state.exit = "return"; return; }
+    if (n.kind == NodeKind.ThrowStatement) { this.expression(module,bindingChild(n,EdgeRole.Value),state,active); this.mayThrow(state); state.exit = "return"; return; }
+    if (n.kind == NodeKind.TryStatement) { this.tryStatement(module,id,state,active); return; }
     if (n.kind == NodeKind.IfStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.expression(module,condition,state,active); const known: string = this.constant(module,condition);
       let yes: SafetyState = state; let no: SafetyState = state;
@@ -1488,7 +1512,7 @@ export class SafetyAnalyzer {
         const sid: number = this.binding.files[m].declarations[edge.node]; if (sid >= 0) { this.putSlot(state,sid,1); if (this.parameterProperty(m,edge.node) && this.transferType(this.result.symbolTypes[sid])) this.putSlot(state,sid,2); }
       }
       const body: number = bindingChild(n,EdgeRole.Body); if (body < 0) return;
-      this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = [];
+      this.tries = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = [];
       if (this.kindOf(m,body) == NodeKind.BlockStatement) {
         this.walk(m,body,state,[owner]);
         if (state.exit == "") this.fieldsInitialized(m,id,state);
