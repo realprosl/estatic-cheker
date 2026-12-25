@@ -38,6 +38,11 @@ export class Throwers {
   }
   throws(module: number, id: number): boolean {
     const n: rc<AstNode> = this.node(module,id); if (n.kind == NodeKind.ThrowStatement) return true; if (isCallableNodeKind(n.kind)) return false;
+    if (n.kind == NodeKind.NewExpression && n.get(AttributeKind.ClassName).startsWith("Promise")) for (const edge of n.edges) if (edge.role == EdgeRole.Args && isCallableNodeKind(this.node(module,edge.node).kind)) {
+      // Con reject, o si lanza la propia función, la promesa puede fallar.
+      const body: number = bindingChild(this.node(module,edge.node),EdgeRole.Body); let count: number = 0; for (const child of this.node(module,edge.node).edges) if (child.role == EdgeRole.Params) count = count + 1;
+      if (count > 1 || (body >= 0 && this.throws(module,body))) return true;
+    }
     const caught: boolean = n.kind == NodeKind.TryStatement && bindingChild(n,EdgeRole.Handler) >= 0;
     if ([NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression].includes(n.kind) && this.reaches(module,id,-1,-1)) return true;
     for (const edge of n.edges) if (!(caught && edge.role == EdgeRole.Body) && this.throws(module,edge.node)) return true;
