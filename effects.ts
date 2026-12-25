@@ -50,7 +50,12 @@ export class EffectAnalyzer {
   // originIndex: número de orden de cada parámetro (los únicos orígenes posibles).
   // borrowRoots: raíz del último préstamo de cada símbolo (-1 si no tiene).
   borrowRoots: number[]; originIndex: number[]; originCount: number; outgoingHeads: number[]; outgoingNext: number[]; edgeQueued: boolean[]; agenda: EffectAgenda; deferredAgenda: EffectAgenda; propagating: boolean; edgeCursor: number; edgeVisits: number;
+  // Quién puede estar detrás de un método de interfaz: por nombre, los métodos de clase y las
+  // funciones escritas en un literal de objeto; undecided, los nombres que además guardan una
+  // función que no se sabe cuál es.
+  providers: Map<string,number[]>; undecided: Map<string,boolean>; contracts: Map<number,number[]>;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
+    this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>();
     this.graph = graph; this.binding = binding; this.checked = checked; this.offsets = []; this.nodes = 0;
     this.points = []; this.summaries = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
     this.originIndex = []; this.originCount = 0; this.borrowRoots = []; for (const s of binding.symbols) { this.originIndex.push(-1); this.borrowRoots.push(-1); } for (const b of checked.borrows) if (b.symbol >= 0) this.borrowRoots[b.symbol] = b.root; this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
@@ -318,6 +323,60 @@ export class EffectAnalyzer {
     const selected: number = this.checked.files[module].selected[id]; const selectedModule: number = this.checked.files[module].selectedModules[id];
     return selected >= 0 && this.childOf(selectedModule,selected,EdgeRole.Body) >= 0 && this.functionIndex(selectedModule,selected) >= 0;
   }
+  provide(name: string, target: number): void {
+    const found: Optional<number[]> = this.providers.get(name); let list: number[] = found.isPresent() ? found.value() : [];
+    if (target >= 0 && !list.includes(target)) { list.push(target); this.providers.set(name,list); }
+  }
+  collectProviders(): void {
+    for (let at: number = 0; at < this.summaries.length; at = at+1) if (this.summaries[at].phase != "creation" && this.kindOf(this.summaries[at].module,this.summaries[at].node) == NodeKind.ClassMethod) this.provide(this.attributeOf(this.summaries[at].module,this.summaries[at].node,AttributeKind.Name),at);
+    for (let m: number = 0; m < this.graph.modules.length; m = m+1) for (let id: number = 0; id < this.checked.files[m].types.length; id = id+1) {
+      if (this.binding.files[m].nodeScopes[id] < 0) continue;
+      const kind: NodeKind = this.kindOf(m,id);
+      if (kind == NodeKind.ObjectProperty) {
+        const name: string = this.attributeOf(m,id,AttributeKind.Key); const value: number = this.childOf(m,id,EdgeRole.Value); if (value < 0) continue;
+        if (this.kindOf(m,value) == NodeKind.ArrowFunctionExpression) this.provide(name,this.functionIndex(m,value));
+        else if (this.checked.files[m].types[value].indexOf("=>",0) >= 0) this.undecided.set(name,true);
+      }
+      if (kind == NodeKind.AssignmentExpression) {
+        const target: number = this.childOf(m,id,EdgeRole.Target);
+        if (target >= 0 && this.kindOf(m,target) == NodeKind.MemberExpression && this.checked.files[m].types[target].indexOf("=>",0) >= 0) this.undecided.set(this.attributeOf(m,target,AttributeKind.Property),true);
+      }
+      if (kind == NodeKind.ClassField || kind == NodeKind.Parameter) {
+        const sid: number = this.binding.files[m].declarations[id];
+        if (sid >= 0 && this.checked.symbolTypes[sid].indexOf("=>",0) >= 0 && (kind == NodeKind.ClassField || this.attributeOf(m,id,AttributeKind.ParameterProperty) == "true")) this.undecided.set(this.binding.symbols[sid].name,true);
+      }
+    }
+  }
+  provided(name: string, owner: number): boolean {
+    if (this.undecided.has(name)) return true;
+    const found: Optional<number[]> = this.providers.get(name); if (!found.isPresent()) return false;
+    // Un literal de objeto vale siempre; de una clase tiene que ser un método suyo.
+    for (const target of found.value()) if (owner < 0 || this.binding.files[this.summaries[target].module].parents[this.summaries[target].node] == this.binding.files[this.summaries[owner].module].parents[this.summaries[owner].node] && this.summaries[target].module == this.summaries[owner].module || this.kindOf(this.summaries[target].module,this.summaries[target].node) != NodeKind.ClassMethod) return true;
+    return false;
+  }
+  // Un método de interfaz ejecuta el de alguna de las clases del programa que la cumplen: no
+  // puede haber otras. Vacío si no se sabe con certeza cuáles son.
+  implementers(method: number): number[] {
+    const known: Optional<number[]> = this.contracts.get(method); if (known.isPresent()) return known.value();
+    let result: number[] = []; const symbol = this.binding.symbols[method]; const found: Optional<number[]> = this.providers.get(symbol.name);
+    let native: boolean = false; const contract: number = this.binding.files[symbol.module].parents[symbol.node];
+    for (const edge of this.node(symbol.module,contract).edges) if (edge.role == EdgeRole.Decorators) native = true;
+    if (!native && !this.undecided.has(symbol.name) && found.isPresent()) {
+      let required: string[] = [];
+      for (const edge of this.node(symbol.module,contract).edges) if (this.kindOf(symbol.module,edge.node) == NodeKind.InterfaceMethod && this.attributeOf(symbol.module,edge.node,AttributeKind.Optional) != "true") required.push(this.attributeOf(symbol.module,edge.node,AttributeKind.Name));
+      for (const target of found.value()) {
+        let complete: boolean = true;
+        if (this.kindOf(this.summaries[target].module,this.summaries[target].node) == NodeKind.ClassMethod) for (const name of required) if (!this.provided(name,target)) complete = false;
+        if (complete) result.push(target);
+      }
+    }
+    this.contracts.set(method,result); return result;
+  }
+  // La llamada va a un método de interfaz del que se conocen todas las implementaciones.
+  dispatched(module: number, id: number): boolean {
+    if (this.kindOf(module,id) != NodeKind.MemberCallExpression) return false;
+    const sid: number = this.member(module,id); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && this.implementers(sid).length > 0;
+  }
   callTargets(module: number, id: number): number[] {
     let result: number[] = []; const n: rc<AstNode> = this.node(module,id);
     if (this.suspensionNode(module,id)) {
@@ -336,6 +395,10 @@ export class EffectAnalyzer {
     }
     const sid: number = n.kind == NodeKind.MemberCallExpression ? this.member(module,id) : this.reference(module,id);
     if (sid >= 0) for (const target of this.points[this.symbol(sid)].targets) if (!result.includes(target)) result.push(target);
+    if (sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && !this.implemented(this.binding.symbols[sid].module,this.binding.symbols[sid].node)) {
+      const possible: number[] = this.implementers(sid); for (const target of possible) if (!result.includes(target)) result.push(target);
+      if (possible.length > 0) return result;
+    }
     if (result.length == 0 && selected >= 0) { const summaryId: number = this.functionIndex(selectedModule,selected); if (summaryId >= 0) result.push(summaryId); }
     return result;
   }
@@ -370,6 +433,7 @@ export class EffectAnalyzer {
         this.functionIndices[this.vertex(m,id)] = this.summaries.length; this.summaries.push(summary);
       }
     }
+    this.collectProviders();
     const bodyCount: number = this.summaries.length;
     for (let target: number = 0; target < bodyCount; target = target+1) if (this.asynchronous(target)) {
       const body = this.summaries[target]; let creation: EffectSummary = new EffectSummary(body.module,body.node);
