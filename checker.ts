@@ -18,6 +18,8 @@ import { nativeNumericLiteral, nativeUnaryPromotion, nativeBinaryPromotion, nati
 
 export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
+  // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
+  sharing: boolean;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
   // Lo que puede lanzar, si el programa mezcla módulos con excepciones y sin ellas (#533).
   throwers: Throwers;
@@ -56,7 +58,7 @@ export class NativeChecker {
   constructor(graph: ModuleGraph, binding: BindingResult) {
     this.throwers = new Throwers(new ModuleGraph(""),new BindingResult()); this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
-    this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
+    this.sharing = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
@@ -350,6 +352,7 @@ export class NativeChecker {
     if (genericBase(expected) == "weak" && memoryMode(actual) == "rc") return memoryInner(actual) == genericArguments(expected)[0];
     if (genericBase(expected) == "Optional" && genericBase(actual) != "Optional" && this.compatible(actual,genericArguments(expected)[0])) return true;
     if (typeCompatible(actual,expected)) return true;
+    if (this.sharing && ((genericBase(expected) == "weak" && genericArguments(expected)[0] == actual) || this.sameObject(actual,expected))) return true;
     // Un rc<Dog> se comparte como rc<Animal> si Dog tiene lo que pide Animal: es el mismo objeto.
     if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && this.interfaceType(memoryInner(expected)) && this.compatible(memoryInner(actual),memoryInner(expected));
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
@@ -408,6 +411,30 @@ export class NativeChecker {
       const s = this.binding.symbols[sid]; return this.attributeOf(s.module,s.node,AttributeKind.Underlying) == expected;
     } return false;
   }
+  // Con --ref-objects un Dog[] vale como Animal[] sin copiarlo: es el mismo array. Solo si las dos
+  // vistas guardan lo mismo: un number[] no puede ser a la vez un (number | string)[].
+  sameObject(actual: string, expected: string): boolean {
+    if (actual == expected) return true; const a: string = memoryMode(actual) == "readonly" ? memoryInner(actual) : actual; const e: string = memoryMode(expected) == "readonly" ? memoryInner(expected) : expected;
+    if (a == e) return true; if (memoryMode(actual) == "readonly" && memoryMode(expected) != "readonly") return false;
+    if (functionClose(a) >= 0 || functionClose(e) >= 0) {
+      if (functionClose(a) < 0 || functionClose(e) < 0) return false; const from: string[] = functionParams(a); const to: string[] = functionParams(e); if (from.length != to.length) return false;
+      for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(to[at],from[at])) return false; return this.sameObject(functionReturn(a),functionReturn(e));
+    }
+    if (a.endsWith("[]") && e.endsWith("[]")) return this.sameObject(semanticElement(a),semanticElement(e));
+    let from: string[] = []; let to: string[] = [];
+    if (semanticTuple(a) && semanticTuple(e)) { from = splitTypes(a.slice(1,a.length-1),","); to = splitTypes(e.slice(1,e.length-1),","); }
+    else if (["Map","Set","Optional","Promise"].includes(genericBase(a)) && genericBase(a) == genericBase(e)) { from = genericArguments(a); to = genericArguments(e); }
+    else return this.objectType(a) && this.objectType(e) && this.compatible(a,e);
+    if (from.length != to.length) return false; for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(from[at],to[at])) return false; return true;
+  }
+  // Una clase, una interfaz o una unión de ellas.
+  objectType(text: string): boolean {
+    const parts: string[] = splitTypes(text,"|"); if (parts.length > 1) { for (const part of parts) if (!this.objectType(part)) return false; return true; }
+    const all: string[] = splitTypes(text,"&"); if (all.length > 1) return this.objectType(all[0]);
+    const sid: number = this.nominalSymbol(text); return sid >= 0 && ["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[sid].kind);
+  }
+  // Lo que en ese modo se comparte: además, arrays, tuplas, Map y Set.
+  sharedObject(text: string): boolean { return text.endsWith("[]") || semanticTuple(text) || ["Map","Set"].includes(genericBase(text)) || functionClose(text) >= 0 || this.objectType(text); }
   // Un valor recién hecho (new, un literal, lo que devuelve una llamada) puede pasar a ser compartido:
   // nadie más lo tiene. Una variable no: sería una copia que parece el mismo objeto.
   freshShared(module: number, id: number, actual: string, expected: string): boolean {
@@ -1218,7 +1245,14 @@ export class NativeChecker {
   }
   annotation(module: number, id: number, input: string): string {
     if ((this.depth) > 128) { this.report(module,id,"Límite de resolución de tipos excedido"); return "!error"; }
-    this.depth = this.depth + 1; const result: string = this.annotationInner(module, id, input.trim()); this.depth = this.depth - 1; return result;
+    this.depth = this.depth + 1; let result: string = this.annotationInner(module, id, input.trim()); this.depth = this.depth - 1;
+    if (this.graph.modules[module].refObjects) result = this.sharedAnnotation(module,id,result); return result;
+  }
+  // Con --ref-objects todo objeto se comparte ya: rc<T> es T. Un préstamo o un dueño único no tienen sentido.
+  sharedAnnotation(module: number, id: number, text: string): string {
+    const mode: string = memoryMode(text); if (mode == "" || mode == "readonly") return text;
+    if (mode == "rc" || mode == "constRc") return memoryInner(text);
+    this.report(module,id,"E4211: Con --ref-objects los objetos ya se comparten: no se usa '" + mode + "<T>'" + catalogArg("modo",mode)); return "!error";
   }
   // #227: C extends P ? X : Y. Distributivo (C era un parámetro del alias): se evalúa
   // por cada miembro de la unión (T | undefined incluye undefined) y se juntan los
@@ -1892,7 +1926,11 @@ export class NativeChecker {
       else if (s.kind == "receiver") {
         let scope: number = s.scope;
         while (scope >= 0 && this.binding.scopes[scope].kind != "ClassDeclaration") scope = this.binding.scopes[scope].parent;
-        if (scope >= 0) valueType = this.nominal(this.binding.files[s.module].declarations[this.binding.scopes[scope].node]);
+        if (scope >= 0) {
+          const owner: number = this.binding.files[s.module].declarations[this.binding.scopes[scope].node]; valueType = this.nominal(owner);
+          // `this` puede guardarse o devolverse: su tipo lleva los parámetros de la clase.
+          if (this.graph.modules[s.module].refObjects) { let inputs: string[] = []; for (const p of this.genericParameters(owner)) inputs.push("@" + numberToString(this.binding.files[s.module].declarations[p])); if (inputs.length > 0) valueType = valueType + "<" + inputs.join(",") + ">"; }
+        }
       } else if (s.kind == "TypeAliasDeclaration") valueType = this.annotation(s.module,s.node,n.get(AttributeKind.Type));
       else if (s.kind == "VariableDeclaration" || s.kind == "UsingDeclaration") {
         valueType = this.annotation(s.module,s.node,n.get(AttributeKind.DeclaredType));
@@ -3251,13 +3289,13 @@ export class NativeChecker {
       return this.result.files[module].types[id];
     }
     if (this.result.files[module].states[id] == 1) { this.report(module,id,"Inferencia circular; añade una anotación de tipo"); return "!error"; }
-    this.result.files[module].states[id] = 1; this.depth = this.depth + 1;
+    this.result.files[module].states[id] = 1; this.depth = this.depth + 1; const outerSharing: boolean = this.sharing; this.sharing = this.graph.modules[module].refObjects;
     let valueType: string = this.dispatchExpression(module,id,this.throwers.length() > 0 && genericBase(expected) == "Result" && this.settles(module,id) ? "" : expected);
     if (this.throwers.length() > 0 && this.settles(module,id)) valueType = this.settle(module,id,valueType); if (lent != "") valueType = this.lentLiteral(module,id,valueType,lent);
     if (this.kindOf(module,id) == NodeKind.MemberExpression && (genericBase(memoryValue(valueType)) == "Optional" || splitTypes(memoryValue(valueType),"|").length > 1 || this.unionType(valueType))) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
     const last: NodeKind = this.kindOf(module,id);
     if (last == NodeKind.CallExpression || last == NodeKind.MemberCallExpression || last == NodeKind.NewExpression) this.forgetCalled(module,id);
-    this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2; return valueType;
+    this.sharing = outerSharing; this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2; return valueType;
   }
   // Frontera entre modos (#533): lo que puede lanzar llega como Result<T, Error> al código sin excepciones.
   settles(module: number, id: number): boolean {
@@ -3453,7 +3491,7 @@ export class NativeChecker {
           if (sourceCount > 1) this.report(module,edge.node,"El constructor de colección acepta como mucho un argumento"); else this.requireType(module,edge.node,memoryValue(actual),source);
         }
         const key: string = genericArguments(valueType)[0]; const keySymbol: number = this.nominalSymbol(key);
-        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
+        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !(this.sharing && this.sharedObject(key)) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
@@ -3535,7 +3573,7 @@ export class NativeChecker {
         if (numericType(left) && numericType(right)) {
           const promoted: string = nativeBinaryPromotion(left,right,op);
           this.requireType(module,leftId,left,promoted); this.requireType(module,rightId,right,promoted);
-        } else if (!this.compatible(left,right)) this.report(module,id,"Tipos incompatibles en la comparación");
+        } else if (!this.compatible(left,right) && !(this.sharing && this.compatible(right,left))) this.report(module,id,"Tipos incompatibles en la comparación");
         return "boolean";
       }
       if (op == "&&" || op == "||") { this.requireType(module,id,left,"boolean"); this.requireType(module,id,right,"boolean"); return "boolean"; }
@@ -3900,6 +3938,7 @@ export class NativeChecker {
     }
   }
   statement(module: number, id: number, returns: string, loop: number): void {
+    this.sharing = this.graph.modules[module].refObjects;
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
     if (kind == NodeKind.ModuleHeaderDeclaration) return;
     if (kind == NodeKind.Program || kind == NodeKind.BlockStatement) {

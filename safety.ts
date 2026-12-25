@@ -135,6 +135,8 @@ export class SafetyAnalyzer {
   attributeOf(module: number, id: number, name: AttributeKind): string { return this.graph.modules[module].cached.result.ast.nodes[id].get(name); }
   childOf(module: number, id: number, role: EdgeRole): number { for (const edge of this.graph.modules[module].cached.result.ast.nodes[id].edges) if (edge.role == role) return edge.node; return -1; }
   report(module: number, id: number, message: string): void {
+    // Con --ref-objects no hay préstamos de objetos: todo lo que se comparte tiene su contador.
+    if (this.graph.modules[module].refObjects) for (const code of ["E4101","E4104","E4203","E4204","E4206","E4207","E4208","E4209","E4210"]) if (message.startsWith(code)) return;
     // Durante los flujos por función, cada hallazgo se anota con la función raíz
     // (antes de deduplicar) y se publica después, agrupado por módulo (#344).
     if (this.collectFlow) { this.findings.push(new FlowFinding(module,id,message,this.rootModule)); if (this.deferFlow) return; }
@@ -686,6 +688,43 @@ export class SafetyAnalyzer {
     let left: number[] = [];
     for (const seed of this.seeds) { let borrowed: boolean = false; for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) borrowed = true; if (borrowed) left.push(seed); }
     this.seeds = left;
+  }
+  // Con --ref-objects una closure ve siempre el valor actual de lo que captura, como en JavaScript.
+  // Lo que no cambia se copia (un objeto, su referencia); lo que cambia se comparte.
+  shareObjects(): void {
+    let on: boolean = false; for (const module of this.graph.modules) if (module.refObjects) on = true; if (!on) return;
+    let assigned: Set<number> = new Set<number>(); let used: Map<number,boolean> = new Map<number,boolean>();
+    for (let m: number = 0; m < this.graph.modules.length; m = m+1) if (this.graph.modules[m].refObjects) for (let id: number = 0; id < this.result.files[m].types.length; id = id+1) {
+      const kind: NodeKind = this.kindOf(m,id); if (![NodeKind.AssignmentExpression,NodeKind.CompoundAssignmentExpression,NodeKind.UpdateExpression].includes(kind)) continue;
+      const target: number = this.childOf(m,id,EdgeRole.Target); if (this.kindOf(m,target) == NodeKind.IdentifierExpression) assigned.add(this.reference(m,target));
+    }
+    // Una closure que solo se llama y no sale de la función no necesita que su variable la sobreviva.
+    for (const reference of this.binding.references) if (reference.target >= 0 && reference.space == "value" && !reference.deferred && reference.node >= 0 && this.graph.modules[reference.module].refObjects) {
+      const kind: NodeKind = this.kindOf(reference.module,reference.node); if (kind != NodeKind.CallExpression) used.set(reference.target,true);
+    }
+    let shared: Set<number> = new Set<number>(); let kept: Set<number> = new Set<number>();
+    for (const capture of this.result.captures) if (this.graph.modules[capture.module].refObjects) {
+      const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; if (s.kind == "receiver" || s.kind == "FunctionDeclaration") continue;
+      const later: boolean = nodeBegin(this.node(capture.module,capture.closure)) < nodeEnd(this.node(s.module,s.node)) && s.kind != "Parameter";
+      if (later && capture.mode == "scoped" && !used.has(capture.symbol) && !assigned.has(capture.symbol) && this.onlyOwn(capture)) { kept.add(capture.symbol); continue; }
+      if (later || assigned.has(capture.symbol)) { if (this.immediate(capture.module,capture.closure) && !later) continue; shared.add(capture.symbol); }
+    }
+    for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.graph.modules[this.result.captures[c].module].refObjects) {
+      const symbol: number = this.result.captures[c].symbol; const receiver: boolean = this.binding.symbols[symbol].kind == "receiver";
+      if (shared.has(symbol)) { this.sharedSymbols.add(symbol); this.result.captures[c].mode = "shared"; }
+      else if (kept.has(symbol)) this.sharedSymbols.add(symbol);
+      else { this.sharedSymbols.delete(symbol); this.result.captures[c].mode = !receiver && assigned.has(symbol) ? "reference" : "value"; }
+    }
+  }
+  // La closure solo la capturan ella misma y nadie más.
+  onlyOwn(capture: constRef<NativeCapture>): boolean {
+    const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; const value: number = this.childOf(s.module,s.node,EdgeRole.Initializer); if (value != capture.closure || this.attributeOf(s.module,value,AttributeKind.IsAsync) == "true" || this.attributeOf(s.module,value,AttributeKind.Async) == "true") return false;
+    for (const other of this.result.captures) if (other.symbol == capture.symbol && other.closure != capture.closure) return false; return true;
+  }
+  // El callback escrito en xs.map(…) y los demás métodos de array: termina antes que la llamada.
+  immediate(module: number, closure: number): boolean {
+    const call: number = this.binding.files[module].parents[closure]; if (call < 0 || this.kindOf(module,closure) != NodeKind.ArrowFunctionExpression || this.kindOf(module,call) != NodeKind.MemberCallExpression) return false;
+    return this.result.files[module].members[call] < 0 && memoryValue(this.result.files[module].receivers[call]).endsWith("[]") && ["map","filter","forEach","reduce","reduceRight","some","every","find","findIndex","findLast","findLastIndex","sort","toSorted","flatMap"].includes(this.attributeOf(module,call,AttributeKind.Method));
   }
   indexVisibility(): void {
     if (this.visibilityIndexed) return; this.visibilityIndexed = true;
@@ -1276,7 +1315,7 @@ export class SafetyAnalyzer {
       const field: number = this.constructorField(module,id);
       if (field >= 0 && this.slot(state,field) != 1) this.report(module,id,"Lectura de campo antes de inicializar '" + this.binding.symbols[field].name + "'");
     }
-    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && this.usedAhead(c))) {
+    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && (this.graph.modules[module].refObjects || this.usedAhead(c)))) {
       this.read(module,id,c.symbol,state);
       if (this.substitutions.length > 0 && (this.transferType(this.result.symbolTypes[c.symbol]) || borrowedType(this.resolved(this.result.symbolTypes[c.symbol])))) this.report(module,id,"E4209: una instancia genérica no puede ocultar captura de ownership");
     } return; }
@@ -1665,7 +1704,7 @@ export class SafetyAnalyzer {
     profileEnd("effects",effectsProfile);
     const provenanceProfile=profileBegin();
     if (this.trace) progressDetail("frontend: provenance and visibility");
-    this.provenance();
+    this.provenance(); this.shareObjects();
     // Lo compartido lo ven otras closures aunque solo lo lean: los efectos se rehacen contando con ello.
     if (this.sharedSymbols.size > 0) { this.effects = new EffectAnalyzer(this.graph,this.binding,this.result); this.effects.trace = this.trace; this.effects.analyze(); this.result.files = this.effects.checked.files; this.result.effects = this.effects.summaries; }
     this.visibility(); profileEnd("provenance-visibility",provenanceProfile); if (this.trace) progressDetail("frontend: flow"); this.flow(); this.result.borrows = this.leases; return this.result;
