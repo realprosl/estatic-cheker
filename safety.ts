@@ -1242,7 +1242,7 @@ export class SafetyAnalyzer {
       } else if (this.kindOf(module,target) != NodeKind.IdentifierExpression || n.kind != NodeKind.AssignmentExpression) this.expression(module,target,state,active);
       if (field >= 0) {
         const f = this.binding.symbols[field];
-        if (this.attributeOf(f.module,f.node,AttributeKind.Readonly) == "true" && this.slot(state,field) != 0) this.report(module,target,"Campo readonly ya inicializado en alguna ruta: '" + f.name + "'");
+        if (this.attributeOf(f.module,f.node,AttributeKind.Readonly) == "true" && this.attributeOf(f.module,f.node,AttributeKind.Optional) != "true" && this.slot(state,field) != 0) this.report(module,target,"Campo readonly ya inicializado en alguna ruta: '" + f.name + "'");
         this.putSlot(state,field,1);
       }
       const sid: number = this.root(module,target);

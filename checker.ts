@@ -615,6 +615,37 @@ export class NativeChecker {
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) if (this.narrowedSymbols[at] >= -1) { symbols.push(this.narrowedSymbols[at]); types.push(this.narrowedTypes[at]); }
     this.narrowedSymbols = symbols; this.narrowedTypes = types;
   }
+  // class A implements I e interface A extends B: que lo declarado se cumpla de verdad. No hace falta
+  // escribirlo para que A valga como I; solo adelanta el error a la declaración (estatic_ts#535).
+  contracts(module: number, id: number): void {
+    const n: rc<AstNode> = this.node(module,id); const isClass: boolean = n.kind == NodeKind.ClassDeclaration; let own: string = "";
+    for (const attribute of n.attributes) if (attribute.name == AttributeKind.Implements || (attribute.name == AttributeKind.Extends && !isClass)) {
+      if (own == "") {
+        const sid: number = this.binding.files[module].declarations[id]; own = this.nominal(sid); const params: number[] = this.genericParameters(sid);
+        if (params.length > 0) { let names: string[] = []; for (const p of params) names.push("@" + numberToString(this.binding.files[module].declarations[p])); own = own + "<" + names.join(",") + ">"; }
+      }
+      const wanted: string = this.annotation(module,id,attribute.value); if (wanted.startsWith("!")) continue; const target: number = this.nominalSymbol(wanted);
+      if (target < 0 || !["InterfaceDeclaration","ClassDeclaration"].includes(this.binding.symbols[target].kind)) { this.report(module,id,"'" + this.displayType(wanted) + "' no es una interfaz"); continue; }
+      const problem: string = this.contractProblem(own,wanted);
+      if (problem != "") this.report(module,id,"E3011: '" + n.get(AttributeKind.Name) + "' no cumple '" + this.displayType(wanted) + "': " + problem);
+    }
+  }
+  contractProblem(actual: string, wanted: string): string {
+    const owner = this.binding.symbols[this.nominalSymbol(wanted)];
+    for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) {
+      const field: rc<AstNode> = this.node(owner.module,edge.node); const name: string = field.get(AttributeKind.Name); const access: string = field.get(AttributeKind.Access);
+      if (name == "constructor" || access == "private" || access == "protected" || field.get(AttributeKind.IsStatic) == "true") continue;
+      const required: string = this.instantiateMember(wanted,this.symbolType(this.binding.files[owner.module].declarations[edge.node],owner.module,edge.node));
+      const member: number = this.memberSymbol(actual,name); if (member < 0) { if (field.get(AttributeKind.Optional) == "true" || field.get(AttributeKind.Optional) == "rest") continue; return "le falta '" + name + "' (" + this.displayType(required) + ")"; }
+      const source = this.binding.symbols[member]; const declaration: rc<AstNode> = this.node(source.module,source.node);
+      if (declaration.get(AttributeKind.Access) == "private" || declaration.get(AttributeKind.Access) == "protected") return "'" + name + "' es privado";
+      if (declaration.get(AttributeKind.IsStatic) == "true") return "'" + name + "' es static";
+      let generic: boolean = false; for (const part of field.edges) if (part.role == EdgeRole.TypeParameters) generic = true; if (generic) continue;
+      const supplied: string = this.instantiateMember(actual,this.symbolType(member,source.module,source.node));
+      if (!this.compatible(supplied,required)) return "'" + name + "' es '" + this.displayType(supplied) + "' y se esperaba '" + this.displayType(required) + "'";
+    }
+    return this.compatible(actual,wanted) || this.binding.symbols[this.nominalSymbol(wanted)].kind == "ClassDeclaration" ? "" : "sus miembros no encajan";
+  }
   interfaceType(text: string): boolean { const sid: number = this.nominalSymbol(text); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceDeclaration"; }
   // Una interfaz con métodos guarda el valor entero, con su clase.
   dynamicInterface(text: string): boolean {
@@ -1465,6 +1496,17 @@ export class NativeChecker {
       const fieldType: string = this.instantiateMember(base,this.symbolType(member,this.binding.symbols[member].module,this.binding.symbols[member].node));
       if (required && genericBase(fieldType) == "Optional") return genericArguments(fieldType)[0];
       return fieldType;
+    }
+    // Método heredado por una interfaz (interface A extends B): el tipo sale del método de B.
+    if (text.startsWith("$paramof$") || text.startsWith("$returnof$")) {
+      const input: boolean = text.startsWith("$paramof$"); let tail: string = text.slice(input ? 9 : 10,text.length); let position: number = 0;
+      if (input) { const mark: number = tail.indexOf("$",0); for (let at: number = 0; at < mark; at = at + 1) position = position * 10 + tail.charCodeAt(at) - 48; tail = tail.slice(mark+1,tail.length); }
+      const split: number = tail.indexOf("$",0); const base: string = this.annotation(module,id,tail.slice(split+1,tail.length)); if (base.startsWith("!")) return base;
+      const member: number = this.memberSymbol(base,tail.slice(0,split)); if (member < 0) return "!error";
+      const signature: string = this.instantiateMember(base,this.symbolType(member,this.binding.symbols[member].module,this.binding.symbols[member].node)); if (functionClose(signature) < 0) return "!error";
+      if (!input) return functionReturn(signature); const params: string[] = functionParams(signature); if (position >= params.length) return "!error";
+      const found: string = params[position].startsWith("...") ? params[position].slice(3,params[position].length) : params[position];
+      return this.attributeOf(module,id,AttributeKind.Optional) == "true" && genericBase(found) == "Optional" ? genericArguments(found)[0] : found;
     }
     // #223: campo de la interfaz sintética de un literal sin tipo: el tipo de su valor.
     if (text.startsWith("$valueof$")) { let node: number = 0; for (let at: number = 9; at < text.length; at = at + 1) node = node * 10 + text.charCodeAt(at) - 48;
@@ -4008,6 +4050,7 @@ export class NativeChecker {
     if (kind == NodeKind.BreakStatement || kind == NodeKind.ContinueStatement) { if (loop == 0 && (kind == NodeKind.ContinueStatement || this.switches == 0)) this.report(module,id,nodeKindName(kind) + " fuera de su contexto de bucle/switch"); return; }
     if (!this.literalsReady && kind == NodeKind.InterfaceDeclaration && this.literalInterface(module,id)) { this.deferredModules.push(module); this.deferredNodes.push(id); return; }
     if (kind == NodeKind.ClassDeclaration || kind == NodeKind.InterfaceDeclaration) {
+      if (n.get(AttributeKind.Extends) != "" || n.get(AttributeKind.Implements) != "") this.contracts(module,id);
       for (const edge of n.edges) {
         if (edge.role == EdgeRole.TypeParameters) { const p: rc<AstNode> = this.node(module,edge.node); if (p.get(AttributeKind.Variadic) == "true") this.report(module,id,"Los packs de tipos sólo se admiten en funciones"); }
         if (edge.role == EdgeRole.Fields) {
