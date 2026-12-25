@@ -1565,6 +1565,8 @@ export class NativeChecker {
     if (functionClose(target) < 0) return;
     let returns: string = functionReturn(target);
     if (this.asynchronous(module,id)) { if (genericBase(returns) != "Promise") return; returns = genericArguments(returns)[0]; }
+    // Donde se espera () => void, () => xs.push(1) vale: su valor se descarta, como en TypeScript.
+    if (returns == "void" && !this.asynchronous(module,id) && this.kindOf(module,this.childOf(module,id,EdgeRole.Body)) != NodeKind.BlockStatement) { this.arrowReturns.set(key,returns); return; }
     if (returns == "" || returns == "void" || returns == "never" || returns.includes("@") || returns.includes("!") || borrowedType(returns)) return;
     this.arrowReturns.set(key,returns);
   }
@@ -1593,7 +1595,8 @@ export class NativeChecker {
       if (body >= 0 && this.kindOf(module,body) == NodeKind.BlockStatement) {
         let values: string[] = []; this.inferReturns(module,body,values,context);
         if (values.length == 0) returns = "void"; else returns = joinTypes(values,"|");
-      } else returns = this.returnedType(module,body,context);
+      } else if (context == "void") { returns = this.expression(module,body,"") == "never" ? "never" : "void"; }
+      else returns = this.returnedType(module,body,context);
       this.narrowedSymbols = symbols; this.narrowedTypes = types;
     }
     if (this.asynchronous(module,id)) {
@@ -1881,6 +1884,33 @@ export class NativeChecker {
     if (method == "allSettled") result = semanticArray("Result<" + element + "," + this.annotation(module,id,"Error") + ">");
     this.result.files[module].signatures[id] = "(" + input + ")=>Promise<" + result + ">"; this.result.files[module].argumentParameters[args[0]] = 0;
     return "Promise<" + result + ">";
+  }
+  // new Promise((resolve, reject) => …). La función se llama en el momento, como en JavaScript.
+  // T sale de new Promise<T> o de lo que se espera; sin nada que lo diga, es void.
+  promiseConstruct(module: number, id: number, raw: string, expected: string): string {
+    let args: number[] = []; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
+    if (args.length != 1) { this.report(module,id,"new Promise requiere una función: new Promise<T>((resolve, reject) => …)"); return "!error"; }
+    const valueType: string = raw != "Promise" ? this.annotation(module,id,raw) : genericBase(memoryValue(expected)) == "Promise" ? memoryValue(expected) : "Promise<void>";
+    if (genericBase(valueType) != "Promise") return "!error";
+    const value: string = genericArguments(valueType)[0]; const executor: rc<AstNode> = this.node(module,args[0]); let count: number = 1;
+    if (executor.kind == NodeKind.ArrowFunctionExpression) { count = 0; for (const edge of executor.edges) if (edge.role == EdgeRole.Params) count = count + 1; }
+    if (count > 2) { this.report(module,args[0],"La función de new Promise recibe como mucho resolve y reject"); return "!error"; }
+    if (count == 2 && !this.graph.modules[module].exceptions) { this.report(module,args[0],"E4501: 'reject' necesita el modo con excepciones\nayuda: compila con --exceptions o pon \"compiler\": { \"exceptions\": true } en estatic.config.json; sin él, devuelve Result<T, Error>" + catalogArg("palabra","reject")); }
+    const resolve: string = "(" + (value == "void" ? "" : value) + ")=>void";
+    const wanted: string = "(" + (count == 0 ? "" : count == 1 ? resolve : resolve + ",(" + this.annotation(module,id,"Error") + ")=>void") + ")=>void";
+    const actual: string = this.expression(module,args[0],wanted); this.requireType(module,args[0],memoryValue(actual),wanted);
+    if (raw == "Promise" && value == "void" && genericBase(memoryValue(expected)) != "Promise" && this.resolvesValue(module,args[0])) this.report(module,id,"Sin un tipo, new Promise es Promise<void> y resolve no recibe nada\nayuda: escribe new Promise<T>(…)");
+    this.result.files[module].signatures[id] = "(" + wanted + ")=>" + valueType; this.result.files[module].argumentParameters[args[0]] = 0; return valueType;
+  }
+  // ¿Llama la función a su primer parámetro con algún argumento?
+  resolvesValue(module: number, executor: number): boolean {
+    const first: number = bindingChild(this.node(module,executor),EdgeRole.Params); const sid: number = first < 0 ? -1 : this.binding.files[module].declarations[first]; if (sid < 0) return false;
+    let pending: number[] = [executor];
+    for (let at: number = 0; at < pending.length; at = at + 1) {
+      const n: rc<AstNode> = this.node(module,pending[at]); if (n.kind == NodeKind.CallExpression && this.reference(module,pending[at]) == sid && bindingChild(n,EdgeRole.Args) >= 0) return true;
+      for (const edge of n.edges) pending.push(edge.node);
+    }
+    return false;
   }
   // Object.keys/values/entries de un Record (Map, en orden de inserción) o de un
   // objeto con campos (en orden de declaración); values y entries piden que todos
@@ -2570,7 +2600,7 @@ export class NativeChecker {
     const callback: number = args[0];
     // El retorno que se espera del callback: el argumento de tipo, el acumulador o el
     // elemento del array que pide el contexto (const b: Item[] = a.map(...)) (estatic_ts#506).
-    let wanted: string = reduce ? accumulator : "";
+    let wanted: string = reduce ? accumulator : method == "forEach" ? "void" : "";
     if (method == "map" || method == "flatMap") {
       let target: string = memoryValue(expected); if (genericBase(target) == "Optional") target = genericArguments(target)[0];
       if (explicitTypes.length > 0) wanted = method == "map" ? explicitTypes[0] : semanticArray(explicitTypes[0]);
@@ -3301,6 +3331,7 @@ export class NativeChecker {
     }
     if (kind == NodeKind.NewExpression) {
       const raw: string = this.constructorName(module,id,n.get(AttributeKind.ClassName)); const rawSymbol: number = raw.indexOf("<",0) < 0 ? this.qualifiedType(module,id,raw) : -1;
+      if (raw == "Promise" || raw.startsWith("Promise<")) return this.promiseConstruct(module,id,raw,expected);
       let valueType: string = "";
       if (rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "ClassDeclaration" && this.genericParameters(rawSymbol).length > 0) {
         if (this.nominalSymbol(memoryValue(expected)) == rawSymbol) valueType = memoryValue(expected);
@@ -3861,7 +3892,8 @@ export class NativeChecker {
           this.statement(module,body,bodyReturns,0);
           if (bodyReturns == "never" && !this.alwaysReturns(module,body)) this.report(module,id,"Una función que devuelve never no puede terminar\nayuda: acaba con un bucle infinito (while (true)) o llamando a otra función never, como process.exit");
 
-        } else this.requireType(module,body,this.expression(module,body,bodyReturns),bodyReturns);
+        } else if (bodyReturns == "void" && kind == NodeKind.ArrowFunctionExpression && n.get(AttributeKind.ReturnType) == "" && !this.asynchronous(module,id)) this.expression(module,body,"");
+        else this.requireType(module,body,this.expression(module,body,bodyReturns),bodyReturns);
       } this.yieldTypes.pop(); this.sentTypes.pop(); this.switches = outerSwitches; this.narrowedSymbols = symbols; this.narrowedTypes = types; return;
     }
     if (kind == NodeKind.ReturnStatement) {

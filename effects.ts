@@ -249,10 +249,12 @@ export class EffectAnalyzer {
     return callbacks;
   }
   synchronousCallbacks(module: number, id: number): number[] {
-    const array: number = this.arrayCallback(module,id); if (array >= 0) return [array]; return this.matchCallbacks(module,id);
+    const array: number = this.arrayCallback(module,id); if (array >= 0) return [array]; if (this.promiseNew(module,id)) return [bindingChild(this.node(module,id),EdgeRole.Args)]; return this.matchCallbacks(module,id);
   }
+  // new Promise(f) llama a f en el momento y crea una tarea que, como sleep, no ejecuta nada más.
+  promiseNew(module: number, id: number): boolean { return this.kindOf(module,id) == NodeKind.NewExpression && genericBase(this.checked.files[module].types[id]) == "Promise"; }
   callbackInputs(module: number, id: number): number[] {
-    const n: rc<AstNode> = this.node(module,id); let inputs: number[] = [];
+    const n: rc<AstNode> = this.node(module,id); let inputs: number[] = []; if (n.kind == NodeKind.NewExpression) return inputs;
     if (this.helper(module,id) == "match") return [bindingChild(n,EdgeRole.Args)];
     if (["optionalMap","optionalAndThen"].includes(this.helper(module,id))) return [bindingChild(n,EdgeRole.Args)];
     const method: string = n.get(AttributeKind.Method);
@@ -286,7 +288,7 @@ export class EffectAnalyzer {
       const sources: number[] = this.taskSources(module,this.taskOperand(module,id)); if (sources.length == 0) return this.taskCollection(module,id) || this.kindOf(module,id) == NodeKind.ForOfStatement;
       for (const source of sources) { if (source < 0) return false; const m: number = this.sourceModule(source); const creation: number = source-this.offsets[m]; const helper: string = this.helper(m,creation);
         // #198: también un método builtin (await http.get(...), fs.readFile(...)).
-        if (helper != "sleep" && nativeBuiltinSignatures(helper).length == 0 && !(this.kindOf(m,creation) == NodeKind.MemberCallExpression && this.builtin(m,creation)) && !this.nativeCall(m,creation)) return false; } return true;
+        if (helper != "sleep" && !this.promiseNew(m,creation) && nativeBuiltinSignatures(helper).length == 0 && !(this.kindOf(m,creation) == NodeKind.MemberCallExpression && this.builtin(m,creation)) && !this.nativeCall(m,creation)) return false; } return true;
     }
     if (this.synchronousCallbacks(module,id).length > 0) return false;
     const n: rc<AstNode> = this.node(module,id);
@@ -450,7 +452,7 @@ export class EffectAnalyzer {
     for (const c of this.checked.captures) this.addEdge(this.symbol(c.symbol),this.vertex(c.module,c.closure),false);
     profileEnd("effect-graph-assembly",graphProfile);
     // New call edges and target sets may expose one another. Both are finite.
-    this.changed = true; let graphPass: number = 0;
+    this.changed = true; let graphPass: number = 0; let linked: boolean = false;
     while (this.changed) {
       const linkingProfile=profileBegin();
       graphPass = graphPass+1; if (this.trace) progressDetail("frontend: effect graph pass "+numberToString(graphPass)+", "+numberToString(this.edges.length)+" edges");
@@ -490,12 +492,15 @@ export class EffectAnalyzer {
       }
       }
       for (let callIndex: number = 0; callIndex < this.calls.length; callIndex = callIndex+1) {
-        if (this.calls[callIndex].tasks < 0) this.calls[callIndex].tasks = this.helper(this.calls[callIndex].module,this.calls[callIndex].node) == "sleep" || ([NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(this.kindOf(this.calls[callIndex].module,this.calls[callIndex].node)) && genericBase(this.checked.files[this.calls[callIndex].module].types[this.calls[callIndex].node]) == "Promise") ? 1 : 0;
+        if (this.calls[callIndex].tasks < 0) this.calls[callIndex].tasks = this.helper(this.calls[callIndex].module,this.calls[callIndex].node) == "sleep" || this.promiseNew(this.calls[callIndex].module,this.calls[callIndex].node) || ([NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(this.kindOf(this.calls[callIndex].module,this.calls[callIndex].node)) && genericBase(this.checked.files[this.calls[callIndex].module].types[this.calls[callIndex].node]) == "Promise") ? 1 : 0;
         if (this.calls[callIndex].tasks == 0) continue;
         const call: EffectCall = this.calls[callIndex];
-        if (this.helper(call.module,call.node) == "sleep") this.addTask(this.vertex(call.module,call.node),this.vertex(call.module,call.node));
+        if (this.helper(call.module,call.node) == "sleep" || this.promiseNew(call.module,call.node)) this.addTask(this.vertex(call.module,call.node),this.vertex(call.module,call.node));
         else if ([NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(this.kindOf(call.module,call.node)) && genericBase(this.checked.files[call.module].types[call.node]) == "Promise") {
           const targets: number[] = this.callTargets(call.module,call.node); let unknown: boolean = targets.length == 0 && !this.builtin(call.module,call.node);
+          // const wait = (ms) => sleep(ms): su función aún puede llegar en otra vuelta. Una tarea
+          // desconocida no se puede quitar después, así que se espera a que nada más cambie.
+          if (unknown && !linked) continue;
           for (const target of targets) if (this.summaries[target].unknown) unknown = true;
           if (unknown) this.addTask(this.vertex(call.module,call.node),-this.binding.symbols.length-this.vertex(call.module,call.node)-1);
           else if (targets.length == 0) this.addTask(this.vertex(call.module,call.node),this.vertex(call.module,call.node));
@@ -517,7 +522,7 @@ export class EffectAnalyzer {
         while ((e.origins) < this.points[e.source].origins.length) { this.addOrigin(e.target,this.points[e.source].origins[e.origins]); e.origins = e.origins+1; }
         this.edges[at] = e;
       }
-      this.propagating = false; this.agenda = this.deferredAgenda; this.deferredAgenda = new EffectAgenda();
+      this.propagating = false; this.agenda = this.deferredAgenda; this.deferredAgenda = new EffectAgenda(); if (!this.changed && !linked) { linked = true; this.changed = true; }
       profileEnd("effect-propagation",propagationProfile,"round="+numberToString(graphPass)+" visits="+numberToString(this.edgeVisits));
     }
     profileEnd("effect-graph",graphProfile,"vertices="+numberToString(this.points.length)+" edges="+numberToString(this.edges.length)+" edge_visits="+numberToString(this.edgeVisits)+" rounds="+numberToString(graphPass)+" dense_visits="+numberToString(denseVisits));
