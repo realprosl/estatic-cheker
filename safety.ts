@@ -877,6 +877,7 @@ export class SafetyAnalyzer {
   }
   summary(summaryId: number, module: number, id: number, state: ref<SafetyState>): void {
     const summary = this.effects.summaries[summaryId];
+    if (summary.invokes.length > 0 && this.effects.dispatched(module,id)) { this.unknown(module,id,state); return; }
     if (summary.invokes.length > 0) { this.report(module,id,"E4104: resumen recursivo con callbacks simbólicos todavía no demostrados"); return; }
     if (summary.unknown) this.unknown(module,id,state);
     for (const sid of summary.reads) { const root: number = this.observable(summaryId,sid,module,id); if (root >= 0) this.read(module,this.summaryPosition(summaryId,sid,module,id),root,state); }
@@ -1083,15 +1084,18 @@ export class SafetyAnalyzer {
     if (targets.length == 0) { this.unknown(module,id,state); return; }
     const before: SafetyState = state; let joined: SafetyState = state;
     joined.exit = "unreachable";
+    // Por una interfaz basta el resumen de cada implementación: repetir sus cuerpos cerraría
+    // ciclos que el programa no tiene, y los tipos de la interfaz no son los de la clase.
+    const dispatched: boolean = this.effects.dispatched(module,id);
     for (const summaryId of targets) {
       const summary = this.effects.summaries[summaryId]; let choice: SafetyState = before;
       const target: SafetyTarget = new SafetyTarget(summary.module,summary.node); const owner: number = this.vertex(target.module,target.node);
       if (!this.effects.implemented(target.module,target.node)) this.unknown(module,id,choice);
       else if (this.effects.asynchronous(summaryId)) {
-        if (active.includes(owner) || active.length >= 64) this.summary(summary.creation,module,id,choice);
+        if (dispatched || active.includes(owner) || active.length >= 64) this.summary(summary.creation,module,id,choice);
         else this.invokeTarget(module,id,target,choice,active,"creation");
       }
-      else if (active.includes(owner) || active.length >= 64 || this.valueSummary(summaryId,module,id,choice)) this.summary(summaryId,module,id,choice);
+      else if (dispatched || active.includes(owner) || active.length >= 64 || this.valueSummary(summaryId,module,id,choice)) this.summary(summaryId,module,id,choice);
       // Experimento #344: ESTATIC_FLOW_CONTRACTS=1 resume las llamadas a otros módulos;
       // =2 resume todas (prueba de estrés de lo que el contrato aún no cubre).
       else if (this.crossContracts == 2 || (this.crossContracts == 1 && target.module != module)) this.summary(summaryId,module,id,choice);
