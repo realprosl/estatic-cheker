@@ -350,6 +350,8 @@ export class NativeChecker {
     if (genericBase(expected) == "weak" && memoryMode(actual) == "rc") return memoryInner(actual) == genericArguments(expected)[0];
     if (genericBase(expected) == "Optional" && genericBase(actual) != "Optional" && this.compatible(actual,genericArguments(expected)[0])) return true;
     if (typeCompatible(actual,expected)) return true;
+    // Un rc<Dog> se comparte como rc<Animal> si Dog tiene lo que pide Animal: es el mismo objeto.
+    if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && this.interfaceType(memoryInner(expected)) && this.compatible(memoryInner(actual),memoryInner(expected));
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
     if (literalType(actual) && primitiveType(expected)) return literalKind(actual) == expected;
     // El primitivo ensancha a un literal solo si el tipo literal es el primitivo
@@ -406,6 +408,13 @@ export class NativeChecker {
       const s = this.binding.symbols[sid]; return this.attributeOf(s.module,s.node,AttributeKind.Underlying) == expected;
     } return false;
   }
+  // Un valor recién hecho (new, un literal, lo que devuelve una llamada) puede pasar a ser compartido:
+  // nadie más lo tiene. Una variable no: sería una copia que parece el mismo objeto.
+  freshShared(module: number, id: number, actual: string, expected: string): boolean {
+    if (id < 0 || !sharedType(expected) || memoryMode(actual) != "" || actual == "!error") return false;
+    if (![NodeKind.NewExpression,NodeKind.ArrayLiteralExpression,NodeKind.ObjectLiteralExpression,NodeKind.CallExpression,NodeKind.MemberCallExpression].includes(this.kindOf(module,id))) return false;
+    return this.compatible(actual,memoryInner(expected));
+  }
   requireType(module: number, id: number, actual: string, expected: string): void {
     if (borrowedType(actual) && this.transferType(expected)) this.report(module,id,"E4101: una vista prestada no puede copiarse como owner");
     this.literalRange(module,id,expected);
@@ -413,6 +422,7 @@ export class NativeChecker {
     if ((ownedType(expected) || sharedType(expected)) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
     // #246: new T() también llena un T*? / T^? (Optional<ptr<T>> / Optional<rc<T>>).
     if (genericBase(expected) == "Optional" && (ownedType(genericArguments(expected)[0]) || sharedType(genericArguments(expected)[0])) && actual == memoryInner(genericArguments(expected)[0]) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) { this.result.files[module].conversions[id] = expected; return; }
+    if (this.freshShared(module,id,actual,genericBase(expected) == "Optional" ? genericArguments(expected)[0] : expected)) { this.result.files[module].conversions[id] = expected; return; }
     if (id >= 0 && actual != expected && actual != "!error" && expected != "!error" && expected != "" && this.compatible(actual,expected)) this.result.files[module].conversions[id] = expected;
     if (!this.compatible(actual, expected)) this.report(module, id, "E3001: Tipos incompatibles: se esperaba '" + this.displayType(expected) + "' y se encontró '" + this.displayType(actual) + "'" + catalogArg("esperado", this.displayType(expected)) + catalogArg("encontrado", this.displayType(actual)));
   }
@@ -615,6 +625,17 @@ export class NativeChecker {
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) if (this.narrowedSymbols[at] >= -1) { symbols.push(this.narrowedSymbols[at]); types.push(this.narrowedTypes[at]); }
     this.narrowedSymbols = symbols; this.narrowedTypes = types;
   }
+  // Asignar a un campo solo puede cambiar rutas que pasen por un campo con ese nombre, aunque haya
+  // más referencias al objeto. A una variable o un elemento, cualquiera.
+  forgetAssigned(module: number, target: number): void {
+    if (target < 0 || this.kindOf(module,target) != NodeKind.MemberExpression) { this.forgetPaths(); return; }
+    const member: string = "." + this.attributeOf(module,target,AttributeKind.Member) + "."; let symbols: number[] = []; let types: string[] = [];
+    for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) {
+      const sid: number = this.narrowedSymbols[at]; if (sid < -1 && (this.narrowedPaths[-sid - 2] + ".").indexOf(member,0) >= 0) continue;
+      symbols.push(sid); types.push(this.narrowedTypes[at]);
+    }
+    this.narrowedSymbols = symbols; this.narrowedTypes = types;
+  }
   // class A implements I e interface A extends B: que lo declarado se cumpla de verdad. No hace falta
   // escribirlo para que A valga como I; solo adelanta el error a la declaración (estatic_ts#535).
   contracts(module: number, id: number): void {
@@ -648,6 +669,14 @@ export class NativeChecker {
   }
   interfaceType(text: string): boolean { const sid: number = this.nominalSymbol(text); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceDeclaration"; }
   // Una interfaz con métodos guarda el valor entero, con su clase.
+  presentType(text: string): string { return genericBase(text) == "Optional" ? genericArguments(text)[0] : text; }
+  // Dos compartidos son iguales si son el mismo objeto, también vistos con tipos distintos.
+  sharedComparison(module: number, id: number, leftId: number, rightId: number): string {
+    const left: string = this.presentType(this.result.files[module].types[leftId]); const right: string = this.presentType(this.expression(module,rightId,"")); if (right == "!error") return "boolean";
+    if (!sharedType(right)) { this.report(module,id,"E3012: No se compara un objeto compartido con una copia: '" + this.displayType(left) + "' y '" + this.displayType(right) + "'\nayuda: compara sus campos, o declara los dos como rc<T>"); return "boolean"; }
+    if (memoryInner(left) != memoryInner(right) && !this.compatible(left,right) && !this.compatible(right,left)) this.report(module,id,"Tipos incompatibles en la comparación");
+    return "boolean";
+  }
   dynamicInterface(text: string): boolean {
     if (!this.interfaceType(text)) return false; const symbol = this.binding.symbols[this.nominalSymbol(text)];
     for (const edge of this.node(symbol.module,symbol.node).edges) if (edge.role == EdgeRole.Methods) return true; return false;
@@ -772,7 +801,7 @@ export class NativeChecker {
     if ([NodeKind.CallExpression,NodeKind.MemberCallExpression,NodeKind.NewExpression].includes(n.kind)) this.forgetCalled(module,id);
     if (n.kind == NodeKind.AwaitExpression) this.forgetCalled(module,-1);
     if ([NodeKind.AssignmentExpression,NodeKind.CompoundAssignmentExpression,NodeKind.UpdateExpression].includes(n.kind)) {
-      this.forgetPaths(); const target: number = bindingChild(n,EdgeRole.Target); if (target >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression) this.forgetSymbol(this.reference(module,target));
+      const target: number = bindingChild(n,EdgeRole.Target); this.forgetAssigned(module,target); if (target >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression) this.forgetSymbol(this.reference(module,target));
     }
     for (const edge of n.edges) this.invalidate(module,edge.node);
   }
@@ -1084,7 +1113,7 @@ export class NativeChecker {
       for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && this.nominalSymbol(value) == nominal);
         // De una interfaz se pasa a la clase; si no lo es, sigue siendo la interfaz. instanceof Error es siempre cierto.
         if (!matches && value != "" && this.dynamicInterface(target) && this.compatible(value,target)) { if (truth) parts.push(part); }
-        else if (!matches && nominal >= 0 && this.dynamicInterface(value) && this.compatible(target,value)) parts.push(truth ? target : part);
+        else if (!matches && nominal >= 0 && this.dynamicInterface(value) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
         else if (matches == truth) parts.push(part); }
       this.narrowedSymbols.push(sid); this.narrowedTypes.push(parts.length == 0 ? "!never" : joinTypes(parts,"|")); return;
     }
@@ -1618,6 +1647,7 @@ export class NativeChecker {
     if (context == "" || value == "!error" || value == context) return value;
     if (this.compatible(value,context)) return context;
     if ((ownedType(context) || sharedType(context)) && value == memoryInner(context) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return context;
+    if (this.freshShared(module,id,value,context)) return context;
     const literal: string = id >= 0 ? this.nodeLiteralValue(module,id) : "";
     if (literal != "") for (const part of splitTypes(context,"|")) if (literalType(part) && literalKind(part) == this.nodeLiteralKind(module,id) && literalValue(part) == literal) return context;
     return value;
@@ -3145,7 +3175,7 @@ export class NativeChecker {
         const parameter: string = argumentType(parameters[p],spread);
         const target: string = this.optionalParameter(ownerModule,candidate,p) && genericBase(parameter) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined" ? genericArguments(parameter)[0] : parameter;
         if (candidates.length > 1 && this.otherLiteral(module,this.argumentValue(module,args[a]),target)) matches = false;
-        if (!this.compatible(actual[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,this.argumentValue(module,args[a])))) matches = false;
+        if (!this.compatible(actual[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression) && !this.freshShared(module,this.argumentValue(module,args[a]),actual[a],target) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,this.argumentValue(module,args[a])))) matches = false;
       }
       if (matches) {
         let score: number = rest >= 0 ? -1 : 0; const patterns: string[] = functionParams(signature);
@@ -3292,6 +3322,11 @@ export class NativeChecker {
   }
   expressionInner(module: number, id: number, expected: string): string {
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
+    // El contexto de un literal o un new es el objeto, no cómo se guarda.
+    if ([NodeKind.ArrayLiteralExpression,NodeKind.ObjectLiteralExpression,NodeKind.NewExpression].includes(kind)) {
+      if (genericBase(expected) == "Optional" && sharedType(genericArguments(expected)[0])) expected = genericArguments(expected)[0];
+      if (sharedType(expected)) expected = memoryInner(expected);
+    }
     if (kind == NodeKind.AwaitExpression) {
       this.awaitContext(module,id);
       const value: number = bindingChild(n,EdgeRole.Operand); const input: string = this.expression(module,value,"");
@@ -3418,7 +3453,7 @@ export class NativeChecker {
           if (sourceCount > 1) this.report(module,edge.node,"El constructor de colección acepta como mucho un argumento"); else this.requireType(module,edge.node,memoryValue(actual),source);
         }
         const key: string = genericArguments(valueType)[0]; const keySymbol: number = this.nominalSymbol(key);
-        if ((!primitiveType(key) || key == "void") && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
+        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
@@ -3467,6 +3502,7 @@ export class NativeChecker {
         return this.eitherType(logical == "&&" ? this.falsyType(left) : this.truthyType(left),right);
       }
       let left: string = memoryValue(this.expression(module,leftId,expected == "i64" || expected == "u64" ? expected : ""));
+      if (["==","!=","===","!=="].includes(n.get(AttributeKind.Operator)) && sharedType(this.presentType(this.result.files[module].types[leftId])) && !this.undefinedLiteral(module,rightId) && !this.operatorMethod(left,"==")) return this.sharedComparison(module,id,leftId,rightId);
       if (this.operatorMethod(left,n.get(AttributeKind.Operator))) return this.operatorCall(module,id,n.get(AttributeKind.Operator),leftId,[rightId],expected);
       if (n.get(AttributeKind.Operator) == "!=" && this.operatorMethod(left,"==")) { this.report(module,id,"La clase define '==' pero no '!='\nayuda: añade el método \"!=\"(o): boolean, o escribe !(a == b)"); return "!error"; }
       let right: string = memoryValue(this.expression(module,rightId,(left == "i64" || left == "u64") && this.integerLiteral(module,rightId) ? left : "")); const op: string = n.get(AttributeKind.Operator);
@@ -3570,12 +3606,17 @@ export class NativeChecker {
         }
         if (this.operatorMethod(owner,"[]")) { this.report(module,id,"La clase define \"[]\" pero no \"[]=\": no se puede asignar por índice"); return "!error"; }
       }
-      this.forgetPaths(); let valueType: string = this.expression(module,target,"");
+      // Lo estrechado sigue valiendo hasta que se guarda: cur = cur.next, t.next.n = 5. Solo el propio
+      // destino tiene su tipo declarado.
+      const route: string = this.kindOf(module,target) == NodeKind.MemberExpression ? this.accessPath(module,target) : ""; const own: number = route.indexOf(".",0) >= 0 ? this.pathSymbol(route,this.ownedRoot(module,target)) : -1;
+      const before: number[] = this.narrowedSymbols; const beforeTypes: string[] = this.narrowedTypes; if (own < -1) this.forgetSymbol(own);
+      const kept: number = this.narrowedSymbols.length; let valueType: string = this.expression(module,target,"");
+      if (this.narrowedSymbols.length == kept) { this.narrowedSymbols = before; this.narrowedTypes = beforeTypes; }
       if (kind == NodeKind.CompoundAssignmentExpression && this.operatorMethod(memoryValue(valueType),n.get(AttributeKind.Operator).slice(0,n.get(AttributeKind.Operator).length-1))) {
         const op: string = n.get(AttributeKind.Operator); const base: string = op.slice(0,op.length-1);
         this.report(module,id,"'" + op + "' no se deriva de \"" + base + "\"\nayuda: escribe a = a " + base + " b"); return "!error";
       }
-      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { const sid: number = this.reference(module,target); valueType = this.symbolType(sid,module,target); this.narrowedSymbols.push(sid); this.narrowedTypes.push(valueType); this.result.files[module].types[target] = valueType; }
+      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { valueType = this.symbolType(this.reference(module,target),module,target); this.result.files[module].types[target] = valueType; }
       // Asignar a un ref<T> escribe un T a través de la referencia.
       let assigned: string = memoryMode(valueType) == "ref" ? memoryInner(valueType) : valueType;
       // r[k] = v en un Record (Map) guarda un V; r[k] += 1 no (r[k] es V | undefined).
@@ -3593,7 +3634,8 @@ export class NativeChecker {
           assigned = genericArguments(valueType)[0];
         }
       }
-      const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target);
+      const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target); this.forgetAssigned(module,target);
+      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { this.narrowedSymbols.push(this.reference(module,target)); this.narrowedTypes.push(valueType); }
       if (kind == NodeKind.CompoundAssignmentExpression && !numericType(memoryValue(valueType)) && !(memoryValue(valueType) == "string" && n.get(AttributeKind.Operator) == "+=")) this.report(module,id,"Asignación compuesta inválida"); return valueType;
     }
     if (kind == NodeKind.ArrayLiteralExpression && tupleRest(expected) != "") {
