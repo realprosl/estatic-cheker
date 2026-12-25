@@ -45,7 +45,7 @@ function newClasses(classes: constRef<Map<number,number[]>>, declared: number): 
 const callbackMethods: string[] = ["map","filter","reduce","reduceRight","forEach","find","findIndex","findLast","findLastIndex","some","every","flatMap","sort","toSorted","andThen"];
 export class EffectAnalyzer {
   graph: ModuleGraph; binding: BindingResult; checked: CheckResult;
-  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; functionIndices: number[];
+  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; kept: number[][]; functionIndices: number[];
   edges: EffectEdge[]; calls: EffectCall[]; changed: boolean; owners: number[]; trace: boolean;
   // originIndex: número de orden de cada parámetro (los únicos orígenes posibles).
   // borrowRoots: raíz del último préstamo de cada símbolo (-1 si no tiene).
@@ -57,7 +57,7 @@ export class EffectAnalyzer {
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
     this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>();
     this.graph = graph; this.binding = binding; this.checked = checked; this.offsets = []; this.nodes = 0;
-    this.points = []; this.summaries = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
+    this.points = []; this.summaries = []; this.kept = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
     this.originIndex = []; this.originCount = 0; this.borrowRoots = []; for (const s of binding.symbols) { this.originIndex.push(-1); this.borrowRoots.push(-1); } for (const b of checked.borrows) if (b.symbol >= 0) this.borrowRoots[b.symbol] = b.root; this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
     for (const scope of binding.scopes) this.owners.push(-2);
     for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; for (let node: number = 0; node < m.cached.result.ast.nodes.length; node = node+1) this.functionIndices.push(-1); }
@@ -657,6 +657,27 @@ export class EffectAnalyzer {
       if ((this.summaries[target].unknown && !this.implemented(this.summaries[target].module,this.summaries[target].node)) || (position < this.summaries[target].parameters.length && this.summaries[target].retains.includes(this.summaries[target].parameters[position]))) return true;
     } return false;
   }
+  // Las funciones que se guardan los argumentos en un objeto que les llega: this.lista.push(f), o
+  // r.lista.push(f) con un rc<R>. Aparte de retains, que es un error si la closure toma prestado algo.
+  keepArguments(): void {
+    this.kept = []; for (const summary of this.summaries) this.kept.push([]);
+    for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.checked.files[m].types.length; id = id + 1) {
+      const kind: NodeKind = this.kindOf(m,id); if (kind != NodeKind.AssignmentExpression && !(kind == NodeKind.MemberCallExpression && ["push","set","add","unshift"].includes(this.attributeOf(m,id,AttributeKind.Method)))) continue;
+      const scope: number = this.binding.files[m].nodeScopes[id]; if (scope < 0) continue; const owner: number = this.executionOwner(m,id); if (owner < 0) continue;
+      const target: number = this.childOf(m,id,kind == NodeKind.AssignmentExpression ? EdgeRole.Target : EdgeRole.Object); const root: number = this.root(m,target); if (root < 0) continue;
+      const holder: string = this.binding.symbols[root].kind; if (holder != "receiver" && !(holder == "Parameter" && ["ref","rc"].includes(memoryMode(this.checked.symbolTypes[root])))) continue;
+      for (const e of this.graph.modules[m].cached.result.ast.nodes[id].edges) if (e.role == EdgeRole.Value || e.role == EdgeRole.Args) this.keep(owner,this.vertex(m,e.node));
+    }
+    this.changed = true;
+    while (this.changed) { this.changed = false; for (const call of this.calls) if (call.owner >= 0) { let at: number = 0; for (const e of this.node(call.module,call.node).edges) if (e.role == EdgeRole.Args) { if (this.keepsArgument(call.module,call.node,at)) this.keep(call.owner,this.vertex(call.module,e.node)); at = at + 1; } } }
+  }
+  keep(owner: number, vertex: number): void { for (const origin of this.points[vertex].origins) if (this.summaries[owner].parameters.includes(origin) && !this.kept[owner].includes(origin)) { this.kept[owner].push(origin); this.changed = true; } }
+  keepsArgument(module: number, id: number, position: number): boolean {
+    if (this.kindOf(module,id) != NodeKind.CallExpression && this.kindOf(module,id) != NodeKind.MemberCallExpression) return false; if (this.synchronousCallbacks(module,id).length > 0 || this.builtin(module,id)) return false;
+    let at: number = 0; let parameter: number = position; for (const e of this.node(module,id).edges) if (e.role == EdgeRole.Args) { if (at == position) { parameter = argumentParameter(this.checked.files[module],e.node,position); break; } at = at + 1; }
+    for (const target of this.callTargets(module,id)) if (parameter >= 0 && parameter < this.summaries[target].parameters.length && this.kept[target].includes(this.summaries[target].parameters[parameter])) return true;
+    return false;
+  }
   analyze(): void {
     if (this.trace) progressDetail("frontend: effects graph");
     this.build();
@@ -780,6 +801,7 @@ export class EffectAnalyzer {
       for (let at: number = 0; at < pending.length; at = at + 1) { const target: number = pending[at]; if (target == start) this.summaries[start].recursive = true; if (!seen.includes(target)) { seen.push(target); for (const next of this.summaries[target].callees) pending.push(next); } }
 
     }
+    this.keepArguments();
     profileEnd("effect-summaries",summariesProfile,"functions="+numberToString(this.summaries.length)+" calls="+numberToString(this.calls.length));
   }
 }

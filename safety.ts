@@ -518,7 +518,7 @@ export class SafetyAnalyzer {
     return kind == "Parameter" && ["ref","rc"].includes(memoryMode(this.resolved(this.result.symbolTypes[sid])));
   }
   provenance(): void {
-    let stores: LifetimeStore[] = [];
+    let stores: LifetimeStore[] = []; let kept: Set<number> = new Set<number>();
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
       const n: rc<AstNode> = this.node(m,id); const vertex: number = this.vertex(m,id);
@@ -625,11 +625,12 @@ export class SafetyAnalyzer {
         let argumentIndex: number = 0;
         if (!knownPush || !localPush) for (const edge of n.edges) if (edge.role == EdgeRole.Args) {
           if ((knownPush && !localPush) || this.effects.canRetain(m,id,argumentIndex)) { const pendingPush = new EscapeSite(m,edge.node,this.vertex(m,edge.node),"callback retenido o retención no demostrada"); this.escapes.push(pendingPush); }
+          if (this.effects.keepsArgument(m,id,argumentIndex)) kept.add(this.vertex(m,edge.node));
           argumentIndex = argumentIndex + 1;
         }
       }
     }
-    this.shareEscaping(stores);
+    this.shareEscaping(stores,kept);
     let risk: number[] = []; for (let i: number = 0; i < this.nodes + this.binding.symbols.length; i = i + 1) risk.push(-1);
     let pending: number[] = []; for (const seed of this.seeds) if (risk[seed] < 0) { risk[seed] = seed; pending.push(seed); }
     for (let at: number = 0; at < pending.length; at = at + 1) for (const e of this.edges) if (e.source == pending[at] && risk[e.target] < 0) { risk[e.target] = risk[e.source]; pending.push(e.target); }
@@ -655,13 +656,14 @@ export class SafetyAnalyzer {
   }
   // Una closure que modifica lo que captura y sobrevive a la función lo comparte con ella (#534).
   // `this` y los préstamos no se pueden compartir así: siguen siendo un error.
-  shareEscaping(stores: constRef<LifetimeStore[]>): void {
+  // kept: argumentos que alguien se guarda en un objeto. El objeto puede vivir más: se comparte.
+  shareEscaping(stores: constRef<LifetimeStore[]>, kept: constRef<Set<number>>): void {
     let sites: Set<number> = new Set<number>(); for (const site of this.escapes) sites.add(site.vertex);
     let done: Set<number> = new Set<number>();
     for (const seed of this.seeds) {
       if (done.has(seed)) continue; done.add(seed); let escapes: boolean = false;
       let reached: number[] = [seed]; let seen: Set<number> = new Set<number>(); seen.add(seed);
-      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at]) || kept.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
       let captured: number[] = []; let possible: boolean = true;
       for (const capture of this.result.captures) if (this.vertex(capture.module,capture.closure) == seed) {
         captured.push(capture.symbol); const text: string = this.result.symbolTypes[capture.symbol]; const kind: string = this.binding.symbols[capture.symbol].kind;
@@ -678,7 +680,7 @@ export class SafetyAnalyzer {
     if (this.sharedSymbols.size == 0) return;
     for (const capture of this.result.captures) if (scoped.has(capture.symbol)) {
       let reached: number[] = [this.vertex(capture.module,capture.closure)]; let seen: Set<number> = new Set<number>(); seen.add(reached[0]); let escapes: boolean = false;
-      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at]) || kept.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
       for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
       if (escapes) scoped.delete(capture.symbol);
     }
