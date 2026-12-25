@@ -664,7 +664,7 @@ export class SafetyAnalyzer {
   }
   // La interfaz que el parser crea para un tipo { a: T } o un objeto literal: no tiene nombre que
   // exportar (estatic_ts#501).
-  anonymousType(sid: number): boolean { const s: rc<BindingSymbol> = this.binding.symbols[sid]; return s.kind == "InterfaceDeclaration" && (s.name.startsWith("__Obj_") || s.name.startsWith("__Lit")); }
+  anonymousType(sid: number): boolean { const s: rc<BindingSymbol> = this.binding.symbols[sid]; return s.kind == "InterfaceDeclaration" && (s.name.startsWith("__Obj_") || s.name.startsWith("__Lit") || s.name.startsWith("__Module")); }
   // De un tipo sin nombre solo tienen que ser públicos los tipos de sus campos.
   publicFields(sid: number): void {
     if (this.publicVisited.has(sid)) return; this.publicVisited.add(sid); const s: rc<BindingSymbol> = this.binding.symbols[sid];
