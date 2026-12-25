@@ -79,7 +79,7 @@ export class EffectAnalyzer {
   inertValue(module: number, id: number): boolean {
     const kind: NodeKind = this.kindOf(module,id);
     if (kind == NodeKind.LiteralExpression) return true;
-    if (kind == NodeKind.IdentifierExpression) return this.attributeOf(module,id,AttributeKind.Name) == "undefined";
+    if (kind == NodeKind.IdentifierExpression) return this.attributeOf(module,id,AttributeKind.Name) == "undefined" || this.attributeOf(module,id,AttributeKind.Name) == "null";
     if (kind != NodeKind.UnaryExpression && kind != NodeKind.ArrayLiteralExpression && kind != NodeKind.ObjectLiteralExpression) return false;
     if (kind == NodeKind.UnaryExpression && !["-","+","!","~"].includes(this.attributeOf(module,id,AttributeKind.Operator))) return false;
     for (const edge of this.node(module,id).edges) {
@@ -91,6 +91,8 @@ export class EffectAnalyzer {
   helper(module: number, id: number): string {
     if (this.kindOf(module,id) != NodeKind.CallExpression) return "";
     const sid: number = this.reference(module,id);
+    // Una clase no se llama: solo Number(x), con la de estatic:number, que es la conversión.
+    if (sid >= 0 && this.binding.symbols[sid].kind == "ClassDeclaration" && this.binding.symbols[sid].name == "Number") return "Number";
     return sid >= 0 && (this.binding.symbols[sid].module) < 0 ? this.binding.symbols[sid].name : "";
   }
   owner(scope: number): number {
