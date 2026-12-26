@@ -898,7 +898,7 @@ for(const [name,source] of Object.entries({
 for(const [name,source] of Object.entries({
  retiredLength:'print(length("x"));',
  wrongMath:'print(Math.sqrt("s"));',
- wrongMathArity:'print(Math.min(1));',
+ wrongMathArity:'print(Math.pow(1));',
  unknownMath:'Math.notAMethod();',
  wrongJson:'const j=JSON.parseValue(1);',
  wrongFile:'import fs from "estatic:fs"; const r=fs.readFileSync(1);',

@@ -304,6 +304,12 @@ export class SafetyAnalyzer {
       }
     } return false;
   }
+  // Recorrer objeto.walk(), un método generador, es recorrer el objeto: no se modifica mientras tanto.
+  generatorObject(module: number, id: number): number {
+    if (id < 0 || this.kindOf(module,id) != NodeKind.MemberCallExpression || genericBase(memoryValue(this.result.files[module].types[id])) != "Generator") return id;
+    const member: number = this.result.files[module].members[id]; if (member < 0 || this.binding.symbols[member].node < 0) return id; const method: rc<AstNode> = this.node(this.binding.symbols[member].module,this.binding.symbols[member].node);
+    return method.kind == NodeKind.ClassMethod && method.get(AttributeKind.Generator) == "true" && method.get(AttributeKind.IsStatic) != "true" ? this.childOf(module,id,EdgeRole.Object) : id;
+  }
   resolved(text: string): string {
     let value: string = text;
     for (let at: number = this.substitutions.length-1; at >= 0; at = at-1) value = replaceType(value,this.substitutions[at],this.substitutionTypes[at]);
@@ -382,11 +388,19 @@ export class SafetyAnalyzer {
       const n: rc<AstNode> = this.node(m,id); const sid: number = this.binding.files[m].declarations[id];
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
       if ((n.kind == NodeKind.ForOfStatement || n.kind == NodeKind.ForInStatement) && n.get(AttributeKind.Await) != "true") {
-        const source: number = bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target); const root: number = this.root(m,source);
+        const source: number = bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target); const root: number = this.root(m,this.generatorObject(m,source));
         const binding: number = bindingChild(n,EdgeRole.Binding); const bindingSymbol: number = this.binding.files[m].declarations[binding];
         if (root >= 0 && bindingSymbol >= 0) {
           let lease: BorrowLease = new BorrowLease(m,bindingSymbol,root,this.owner(this.binding.files[m].nodeScopes[id]),nodeBegin(this.node(m,bindingChild(n,EdgeRole.Body))),"constRef");
           lease.end = nodeEnd(this.node(m,bindingChild(n,EdgeRole.Body))); this.leases.push(lease);
+        }
+      }
+      // const it = objeto.walk(): el objeto está prestado hasta el último uso de it.
+      if (n.kind == NodeKind.VariableDeclaration && sid >= 0) {
+        const value: number = bindingChild(n,EdgeRole.Initializer); const object: number = value < 0 ? value : this.generatorObject(m,value); const root: number = object == value ? -1 : this.root(m,object);
+        if (root >= 0) {
+          let lease: BorrowLease = new BorrowLease(m,sid,root,this.owner(this.binding.symbols[sid].scope),nodeEnd(n),"constRef"); lease.end = lease.begin;
+          for (let at: number = 0; at < this.binding.files[m].valueTargets.length; at = at+1) if (this.binding.files[m].valueTargets[at] == sid && nodeEnd(this.node(m,at)) > lease.end) lease.end = nodeEnd(this.node(m,at)); this.leases.push(lease);
         }
       }
       if (n.kind == NodeKind.ArrayLiteralExpression || n.kind == NodeKind.ObjectProperty || n.kind == NodeKind.TernaryExpression) for (const edge of n.edges) if ([EdgeRole.Elements,EdgeRole.Value,EdgeRole.ThenBranch,EdgeRole.ElseBranch].includes(edge.role)) {
@@ -1081,7 +1095,9 @@ export class SafetyAnalyzer {
       const actual = this.arguments[found]; const next: number = this.directRoot(actual.module,actual.node);
       if (next == symbolic) break; symbolic = next; remaining = remaining - 1;
     }
-    for (const lease of this.leases) if (lease.end > lease.begin) {
+    // it.next() avanza el generador que tiene prestado su objeto: ese préstamo es el suyo.
+    const advanced: number = this.kindOf(module,id) == NodeKind.MemberCallExpression && this.attributeOf(module,id,AttributeKind.Method) == "next" ? this.reference(module,this.childOf(module,id,EdgeRole.Object)) : -1;
+    for (const lease of this.leases) if (lease.end > lease.begin && (advanced < 0 || lease.symbol != advanced)) {
       let live: boolean = lease.module == module && lease.owner == this.owner(this.binding.files[module].nodeScopes[id]) && (lease.begin) <= nodeBegin(this.node(module,id)) && (nodeBegin(this.node(module,id))) <= lease.end;
       for (const site of this.sites) if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= nodeBegin(this.node(site.module,site.node)) && (nodeBegin(this.node(site.module,site.node))) <= lease.end) live = true;
       if (live) {
