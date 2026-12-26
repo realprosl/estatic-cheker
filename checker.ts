@@ -896,6 +896,17 @@ export class NativeChecker {
     }
     this.narrowedSymbols = symbols; this.narrowedTypes = types;
   }
+  // Con --ref-objects, como TypeScript: tras x = valor, x tiene el tipo de lo asignado.
+  assignedType(declared: string, value: string): string {
+    if (!this.sharing || value == "undefined" || value.startsWith("!") || genericBase(value) == "Optional" || genericBase(declared) != "Optional") return declared;
+    const inner: string = genericArguments(declared)[0]; return splitTypes(inner,"|").includes(value) ? value : inner;
+  }
+  latestType(symbols: constRef<number[]>, types: constRef<string[]>, sid: number): string { for (let at: number = symbols.length - 1; at >= 0; at = at - 1) if (symbols[at] == sid) return types[at]; return ""; }
+  // Lo que las dos ramas de un if dejan igual de estrechado vale después: if (!x) { x = nuevo; }.
+  joinBranches(a: constRef<number[]>, aTypes: constRef<string[]>, b: constRef<number[]>, bTypes: constRef<string[]>): void {
+    let done: number[] = [];
+    for (const sid of a) if (!done.includes(sid)) { done.push(sid); const left: string = this.latestType(a,aTypes,sid); if (left != "" && left != "!never" && left == this.latestType(b,bTypes,sid)) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(left); } }
+  }
   afterIf(module: number, condition: number, yes: number, no: number): void {
     if (this.leaves(module,yes) && !this.leaves(module,no)) { this.narrowCondition(module,condition,false); this.invalidate(module,no); return; }
     if (this.leaves(module,no) && !this.leaves(module,yes)) { this.narrowCondition(module,condition,true); this.invalidate(module,yes); return; }
@@ -1497,8 +1508,15 @@ export class NativeChecker {
     }
     return joinTypes(parts,"|");
   }
+  // La clase en la que está ese ámbito, con sus parámetros de tipo.
+  ownType(module: number, scope: number): string {
+    while (scope >= 0 && this.binding.scopes[scope].kind != "ClassDeclaration") scope = this.binding.scopes[scope].parent; if (scope < 0) return "";
+    const owner: number = this.binding.files[module].declarations[this.binding.scopes[scope].node]; let inputs: string[] = [];
+    for (const p of this.genericParameters(owner)) inputs.push("@" + numberToString(this.binding.files[module].declarations[p])); return this.nominal(owner) + (inputs.length > 0 ? "<" + inputs.join(",") + ">" : "");
+  }
   annotationInner(module: number, id: number, text: string): string {
     if (text == "") return "";
+    if (text == "this" && this.graph.modules[module].refObjects) { const own: string = this.ownType(module,this.binding.files[module].nodeScopes[id]); if (own != "") return own; }
     const grouped: string = ungroupElement(text); if (grouped != text) return this.annotation(module,id,grouped);
     if (literalType(text)) {
       const kind: string = literalKind(text); const value: string = literalValue(text);
@@ -3921,7 +3939,8 @@ export class NativeChecker {
         }
       }
       const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target); this.forgetAssigned(module,target);
-      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { this.narrowedSymbols.push(this.reference(module,target)); this.narrowedTypes.push(valueType); }
+      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { this.narrowedSymbols.push(this.reference(module,target)); this.narrowedTypes.push(kind == NodeKind.AssignmentExpression ? this.assignedType(valueType,value) : valueType); }
+      else if (this.sharing && own < -1 && this.assignedType(valueType,value) != valueType) { this.narrowedSymbols.push(own); this.narrowedTypes.push(this.assignedType(valueType,value)); }
       if (kind == NodeKind.CompoundAssignmentExpression && !numericType(memoryValue(valueType)) && !(memoryValue(valueType) == "string" && n.get(AttributeKind.Operator) == "+=")) this.report(module,id,"Asignación compuesta inválida"); return valueType;
     }
     if (kind == NodeKind.ArrayLiteralExpression && tupleRest(expected) != "") {
@@ -4228,7 +4247,9 @@ export class NativeChecker {
       if (valueType == "void") this.report(module,id,"Una variable no puede ser void");
       const init: number = bindingChild(n,EdgeRole.Initializer);
       if (init < 0) { if (genericBase(valueType) != "Optional") this.report(module,id,"La variable necesita un valor inicial: solo un T | undefined puede empezar sin valor"); this.result.files[module].types[id] = valueType; return; }
-      this.requireType(module,init,this.expression(module,init,valueType),valueType); this.result.files[module].types[id] = valueType; return;
+      const initial: string = this.expression(module,init,valueType); this.requireType(module,init,initial,valueType); this.result.files[module].types[id] = valueType;
+      this.sharing = this.graph.modules[module].refObjects; if (this.assignedType(valueType,initial) != valueType) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(this.assignedType(valueType,initial)); }
+      return;
     }
     // Deduciendo un retorno: los return de una función o clase de dentro no son los suyos.
     if (returns == "!collect" && (isCallableNodeKind(kind) || kind == NodeKind.ClassDeclaration || kind == NodeKind.InterfaceDeclaration)) return;
@@ -4356,12 +4377,15 @@ export class NativeChecker {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
       const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
       const yes: number = bindingChild(n,EdgeRole.ThenBranch); const no: number = bindingChild(n,EdgeRole.ElseBranch);
-      this.narrowCondition(module,condition,true); if (yes >= 0) this.statement(module,yes,returns,loop);
-      this.narrowedSymbols = symbols; this.narrowedTypes = types; this.narrowCondition(module,condition,false); if (no >= 0) this.statement(module,no,returns,loop);
+      this.narrowCondition(module,condition,true); if (yes >= 0) this.statement(module,yes,returns,loop); const yesSymbols: number[] = this.narrowedSymbols; const yesTypes: string[] = this.narrowedTypes;
+      this.narrowedSymbols = symbols; this.narrowedTypes = types; this.narrowCondition(module,condition,false); if (no >= 0) this.statement(module,no,returns,loop); const noSymbols: number[] = this.narrowedSymbols; const noTypes: string[] = this.narrowedTypes;
       this.narrowedSymbols = symbols; this.narrowedTypes = types;
-      this.afterIf(module,condition,yes,no);
+      this.afterIf(module,condition,yes,no); this.sharing = this.graph.modules[module].refObjects;
+      if (this.sharing && !this.leaves(module,yes) && !this.leaves(module,no)) this.joinBranches(yesSymbols,yesTypes,noSymbols,noTypes);
       return;
     }
+    // En la segunda vuelta puede valer ya otra cosa lo que el bucle asigna.
+    if (this.sharing && [NodeKind.WhileStatement,NodeKind.ForStatement,NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(kind)) this.invalidate(module,id);
     if (kind == NodeKind.WhileStatement || kind == NodeKind.ForStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); if (condition >= 0) this.truth(module,condition);
       const init: number = bindingChild(n,EdgeRole.Initializer); if (init >= 0) this.statement(module,init,returns,loop);
