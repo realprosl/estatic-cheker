@@ -704,6 +704,8 @@ export class NativeChecker {
     if (memoryInner(left) != memoryInner(right) && !this.compatible(left,right) && !this.compatible(right,left)) this.report(module,id,"Tipos incompatibles en la comparación");
     return "boolean";
   }
+  // Con --ref-objects el objeto lleva su clase, también visto como una interfaz solo con campos.
+  remembersClass(text: string): boolean { return this.dynamicInterface(text) || (this.sharing && this.interfaceType(text)); }
   dynamicInterface(text: string): boolean {
     if (!this.interfaceType(text)) return false; const symbol = this.binding.symbols[this.nominalSymbol(text)];
     for (const edge of this.node(symbol.module,symbol.node).edges) if (edge.role == EdgeRole.Methods) return true; return false;
@@ -800,7 +802,9 @@ export class NativeChecker {
   // Tipos estrechados que siguen valiendo tras una llamada (o un await, con id = -1): los de
   // variables que no puede cambiar. Antes se olvidaban todos, hasta con un print.
   forgetCalled(module: number, id: number): void {
-    if (this.narrowedSymbols.length == 0) return;
+    // Con --ref-objects, como TypeScript: una llamada no deshace lo comprobado. Si lo cambió, leerlo
+    // termina con un mensaje: en C++ también se comprueba.
+    if (this.narrowedSymbols.length == 0 || this.sharing) return;
     let lent: number[] = []; let touched: number[] = [];
     if (id >= 0) {
       const n: rc<AstNode> = this.node(module,id); const byReference: boolean = this.callTakesReference(module,id);
@@ -1140,7 +1144,7 @@ export class NativeChecker {
       for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && this.nominalSymbol(value) == nominal);
         // De una interfaz se pasa a la clase; si no lo es, sigue siendo la interfaz. instanceof Error es siempre cierto.
         if (!matches && value != "" && this.dynamicInterface(target) && this.compatible(value,target)) { if (truth) parts.push(part); }
-        else if (!matches && nominal >= 0 && this.dynamicInterface(value) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
+        else if (!matches && nominal >= 0 && this.remembersClass(value) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
         else if (matches == truth) parts.push(part); }
       this.narrowedSymbols.push(sid); this.narrowedTypes.push(parts.length == 0 ? "!never" : joinTypes(parts,"|")); return;
     }
@@ -3414,7 +3418,7 @@ export class NativeChecker {
         if (!present) { this.report(module,id,"'" + n.get(AttributeKind.Method) + "' puede no estar\nayuda: comprueba antes que existe o llama con ?.(…)"); return "!error"; }
         valueType = genericArguments(valueType)[0];
       }
-      if (this.asyncInstanceMethod(module,id)) {
+      if (!this.sharing && this.asyncInstanceMethod(module,id)) {
         // #297: la tarea guarda `this` prestado, así que solo puede vivir mientras quien llama espera.
         const parent: number = this.binding.files[module].parents[id];
         if (kind == NodeKind.MemberExpression || parent < 0 || this.kindOf(module,parent) != NodeKind.AwaitExpression) this.report(module,id,"E4204: un método async de instancia guarda 'this' prestado y hay que esperarlo en la misma expresión\nayuda: escribe 'await objeto." + (kind == NodeKind.MemberExpression ? n.get(AttributeKind.Member) : n.get(AttributeKind.Method)) + "(...)', o usa un método 'static async' que reciba lo que necesita");
@@ -3516,7 +3520,7 @@ export class NativeChecker {
         const target: string = this.annotation(module,rightId,name); const sid: number = this.nominalSymbol(target); const left: string = memoryValue(this.result.files[module].types[leftId]);
         // e instanceof Error: Error es una interfaz; se sabe sin mirar el valor si su tipo ya la cumple.
         if (this.dynamicInterface(target) && left != "" && (left == "!never" || (splitTypes(left,"|").length == 1 && genericBase(left) != "Optional" && this.compatible(left,target)))) { this.result.files[module].types[rightId] = "class:" + target; this.result.files[module].states[rightId] = 2; return "boolean"; }
-        if (this.interfaceType(left) && !this.dynamicInterface(left)) this.report(module,leftId,"Una interfaz sin métodos no recuerda la clase de su valor: instanceof necesita una clase, una unión o una interfaz con métodos");
+        if (this.interfaceType(left) && !this.remembersClass(left)) this.report(module,leftId,"Una interfaz sin métodos no recuerda la clase de su valor: instanceof necesita una clase, una unión o una interfaz con métodos");
         if ((!primitiveType(target) || target == "void") && (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration")) this.report(module,rightId,"instanceof requiere una clase o un tipo primitivo como destino");
         this.result.files[module].types[rightId] = "class:" + target; this.result.files[module].states[rightId] = 2; return "boolean";
       }
