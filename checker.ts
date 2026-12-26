@@ -3588,7 +3588,7 @@ export class NativeChecker {
           if (sourceCount > 1) this.report(module,edge.node,"El constructor de colección acepta como mucho un argumento"); else this.requireType(module,edge.node,memoryValue(actual),source);
         }
         const key: string = genericArguments(valueType)[0]; const keySymbol: number = this.nominalSymbol(key);
-        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
+        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !key.startsWith("@") && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
@@ -3620,7 +3620,10 @@ export class NativeChecker {
       if (n.get(AttributeKind.Operator) == "??") {
         const left: string = this.optionalOperand(module,leftId,this.expression(module,leftId,expected == "" ? "" : "Optional<" + expected + ">")); const parts: string[] = genericArguments(left);
         if (genericBase(left) != "Optional" || parts.length != 1) { this.report(module,leftId,"El operador ?? requiere Optional<T>"); this.expression(module,rightId,""); return "!error"; }
-        this.requireType(module,rightId,this.expression(module,rightId,parts[0]),parts[0]); return parts[0];
+        // x ?? null, x ?? y con y también vacío: sigue siendo un T | undefined.
+        const wide: string = "Optional<" + parts[0] + ">"; const other: string = this.expression(module,rightId,this.undefinedLiteral(module,rightId) ? wide : parts[0]);
+        if (!this.transferType(parts[0]) && (other == "undefined" || (genericBase(memoryValue(other)) == "Optional" && this.compatible(memoryValue(other),wide)))) { this.requireType(module,rightId,memoryValue(other),wide); return wide; }
+        this.requireType(module,rightId,other,parts[0]); return parts[0];
       }
       if (n.get(AttributeKind.Operator) == "&&" || n.get(AttributeKind.Operator) == "||") {
         const logical: string = n.get(AttributeKind.Operator); const asked: boolean = this.truthNodes.has(numberToString(module) + ":" + numberToString(id)); const left: string = this.truth(module,leftId,!asked);
@@ -3634,7 +3637,7 @@ export class NativeChecker {
         if (this.transferType(memoryValue(left)) || this.transferType(wide)) { this.report(module,id,"E4101: '" + logical + "' copiaría un valor con ownership"); return "!error"; }
         if (wide == "never" || wide == "!never") return logical == "||" ? this.truthyType(left) : this.falsyType(left);
         // a && b vale a cuando a es falso, y b si no; a || b, al revés.
-        return this.eitherType(logical == "&&" ? this.falsyType(left) : this.truthyType(left),right);
+        const either: string = this.eitherType(logical == "&&" ? this.falsyType(left) : this.truthyType(left),right); if (right == "undefined") this.requireType(module,rightId,right,either); return either;
       }
       let left: string = memoryValue(this.expression(module,leftId,expected == "i64" || expected == "u64" ? expected : ""));
       if (["==","!=","===","!=="].includes(n.get(AttributeKind.Operator)) && sharedType(this.presentType(this.result.files[module].types[leftId])) && !this.undefinedLiteral(module,rightId) && !this.operatorMethod(left,"==")) return this.sharedComparison(module,id,leftId,rightId);
@@ -3958,6 +3961,10 @@ export class NativeChecker {
       if (expected != "") { this.requireType(module,yesNode,yes,expected); this.requireType(module,noNode,no,expected); return expected; }
       if (yes == no) return yes;
       if (numericType(yes) && numericType(no)) { const promoted: string = nativeBinaryPromotion(yes,no,"+"); this.requireType(module,yesNode,yes,promoted); this.requireType(module,noNode,no,promoted); return promoted; }
+      // c ? null : 3 es un T | undefined.
+      if (yes != "!error" && no != "!error" && (yes == "undefined" || no == "undefined" || genericBase(yes) == "Optional" || genericBase(no) == "Optional") && !this.transferType(yes) && !this.transferType(no)) {
+        const wide: string = this.eitherType(literalType(yes) ? literalKind(yes) : yes,literalType(no) ? literalKind(no) : no); this.requireType(module,yesNode,yes,wide); this.requireType(module,noNode,no,wide); return wide;
+      }
       return joinTypes([yes,no],"|");
     }
     return this.unsupported(module,id,nodeKindName(kind));
@@ -4231,7 +4238,7 @@ export class NativeChecker {
       for (const edge of n.edges) {
         if (edge.role == EdgeRole.TypeParameters) { const p: rc<AstNode> = this.node(module,edge.node); if (p.get(AttributeKind.Variadic) == "true") this.report(module,id,"Los packs de tipos sólo se admiten en funciones"); }
         if (edge.role == EdgeRole.Fields) {
-          const field: rc<AstNode> = this.node(module,edge.node); const inferred: boolean = field.get(AttributeKind.Type).startsWith("$valueof$") && this.binding.files[module].declarations[edge.node] >= 0; const valueType: string = inferred ? this.symbolType(this.binding.files[module].declarations[edge.node],module,edge.node) : this.annotation(module,edge.node,field.get(AttributeKind.Type)); if (valueType == "void" || (inferred && valueType == "undefined")) this.report(module,edge.node,"Un campo no puede ser " + valueType); this.result.files[module].types[edge.node] = valueType;
+          const field: rc<AstNode> = this.node(module,edge.node); const inferred: boolean = field.get(AttributeKind.Type).startsWith("$valueof$") && this.binding.files[module].declarations[edge.node] >= 0; const valueType: string = inferred ? this.symbolType(this.binding.files[module].declarations[edge.node],module,edge.node) : this.annotation(module,edge.node,field.get(AttributeKind.Type)); if (valueType == "void" || (inferred && kind == NodeKind.ClassDeclaration && valueType == "undefined")) this.report(module,edge.node,"Un campo no puede ser " + valueType); this.result.files[module].types[edge.node] = valueType;
           const value: number = bindingChild(field,EdgeRole.DefaultValue); if (value >= 0) this.requireType(module,value,this.expression(module,value,valueType),valueType);
         }
         if (edge.role == EdgeRole.Methods) this.statement(module,edge.node,returns,0);
