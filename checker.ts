@@ -326,6 +326,33 @@ export class NativeChecker {
     for (const member of splitTypes(target,"|")) if (!literalType(member) || literalValue(member) == n.get(AttributeKind.Value)) return false;
     return true;
   }
+  presentComparison(optional: string, value: string): boolean { return genericBase(optional) == "Optional" && genericBase(value) != "Optional" && value != "undefined" && (primitiveType(genericArguments(optional)[0]) || literalType(genericArguments(optional)[0])) && this.compatible(value,optional); }
+  // El tipo que da una sobrecarga a un { … } como argumento, si solo encaja en el de una: en él
+  // un Record o un campo opcional se construyen como si la función no tuviera sobrecargas.
+  overloadLiteral(sid: number, receiver: string, module: number, id: number, position: number, call: constRef<AstNode>): string {
+    let count: number = 0; for (const edge of call.edges) if (edge.role == EdgeRole.Args) count = count + 1;
+    const owner: number = this.binding.symbols[sid].module; const declarations: number[] = this.binding.symbols[sid].declarations; let found: string = "";
+    for (const declaration of declarations) {
+      const parameters: string[] = functionParams(this.instantiateMember(receiver,this.signature(owner,declaration))); if (position < 0 || position >= parameters.length || count > parameters.length || parameters[position].indexOf("@",0) >= 0) continue;
+      let target: string = parameters[position]; if (genericBase(target) == "Optional") target = genericArguments(target)[0]; if (memoryMode(target) != "" || !this.literalFits(module,id,target) || found == target) continue;
+      if (found != "") return ""; found = target;
+    }
+    return found;
+  }
+  literalFits(module: number, id: number, target: string): boolean {
+    const n: rc<AstNode> = this.node(module,id); const record: boolean = genericBase(target) == "Map"; const owner: number = record ? -1 : this.nominalSymbol(target); let keys: string[] = [];
+    if (!record && (owner < 0 || this.binding.symbols[owner].kind != "InterfaceDeclaration")) return false;
+    for (const edge of n.edges) if (edge.role == EdgeRole.Properties) { const key: string = this.attributeOf(module,edge.node,AttributeKind.Key); if (this.kindOf(module,edge.node) != NodeKind.ObjectProperty || key == "") return false; keys.push(key); }
+    if (record) return true; if (this.unknownField(module,id,target)) return false; const declared: rc<BindingSymbol> = this.binding.symbols[owner];
+    for (const edge of this.node(declared.module,declared.node).edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) { const field: rc<AstNode> = this.node(declared.module,edge.node); if (!keys.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") return false; }
+    return true;
+  }
+  // Entre sobrecargas, { withFileTypes: true } no encaja en una interfaz sin ese campo.
+  unknownField(module: number, id: number, target: string): boolean {
+    const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.ObjectLiteralExpression || this.nominalSymbol(target) < 0 || this.memberSymbol(target,"#resto") >= 0) return false;
+    for (const edge of n.edges) if (edge.role == EdgeRole.Properties && this.kindOf(module,edge.node) == NodeKind.ObjectProperty && this.attributeOf(module,edge.node,AttributeKind.Key) != "" && this.memberSymbol(target,this.attributeOf(module,edge.node,AttributeKind.Key)) < 0) return true;
+    return false;
+  }
   compatible(actual: string, expected: string): boolean {
     if (this.compatibilityDepth > 128) return false;
     this.compatibilityDepth = this.compatibilityDepth + 1; const result: boolean = this.compatibleInner(actual,expected); this.compatibilityDepth = this.compatibilityDepth - 1; return result;
@@ -3037,6 +3064,7 @@ export class NativeChecker {
         const source = this.binding.symbols[sid]; let allOptional: boolean = true; for (const declaration of source.declarations) if (!this.optionalParameter(source.module,declaration,position)) allOptional = false;
         if (allOptional) context = genericArguments(context)[0];
       }
+      if (context == "" && argument.kind == NodeKind.ObjectLiteralExpression && sid >= 0 && this.binding.symbols[sid].module >= 0 && callableBinding(this.binding.symbols[sid].kind) && this.binding.symbols[sid].declarations.length > 1) context = this.overloadLiteral(sid,receiver,module,edge.node,position,n);
       args.push(edge.node);
       if (context == "" && this.untypedArrow(module,edge.node)) { deferred.push(args.length - 1); positionsOf.push(position); actual.push(""); }
       else actual.push(this.expression(module,edge.node,context));
@@ -3216,7 +3244,7 @@ export class NativeChecker {
         if ((spread && p != rest) || (p == rest && this.kindOf(module,args[a]) == NodeKind.NamedArgumentExpression)) matches = false;
         const parameter: string = argumentType(parameters[p],spread);
         const target: string = this.optionalParameter(ownerModule,candidate,p) && genericBase(parameter) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined" ? genericArguments(parameter)[0] : parameter;
-        if (candidates.length > 1 && this.otherLiteral(module,this.argumentValue(module,args[a]),target)) matches = false;
+        if (candidates.length > 1 && (this.otherLiteral(module,this.argumentValue(module,args[a]),target) || this.unknownField(module,this.argumentValue(module,args[a]),target))) matches = false;
         if (!this.compatible(actual[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression) && !this.freshShared(module,this.argumentValue(module,args[a]),actual[a],target) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,this.argumentValue(module,args[a])))) matches = false;
       }
       if (matches) {
@@ -3526,6 +3554,8 @@ export class NativeChecker {
       }
       if (n.get(AttributeKind.Operator) == "??") {
         const left: string = this.optionalOperand(module,leftId,this.expression(module,leftId,expected == "" ? "" : "Optional<" + expected + ">")); const parts: string[] = genericArguments(left);
+        // x ?? y con x que siempre está vale x (req.url ?? "/"). No con lista[i], que en JavaScript puede faltar.
+        if (genericBase(left) != "Optional" && !left.startsWith("!") && left != "undefined" && left != "void" && !this.transferType(left) && this.kindOf(module,leftId) != NodeKind.IndexExpression) { const value: string = memoryValue(left); this.requireType(module,rightId,this.expression(module,rightId,value),value); this.result.files[module].signatures[id] = "!present"; return value; }
         if (genericBase(left) != "Optional" || parts.length != 1) { this.report(module,leftId,"El operador ?? requiere Optional<T>"); this.expression(module,rightId,""); return "!error"; }
         this.requireType(module,rightId,this.expression(module,rightId,parts[0]),parts[0]); return parts[0];
       }
@@ -3577,7 +3607,10 @@ export class NativeChecker {
         if (numericType(left) && numericType(right)) {
           const promoted: string = nativeBinaryPromotion(left,right,op);
           this.requireType(module,leftId,left,promoted); this.requireType(module,rightId,right,promoted);
-        } else if (!this.compatible(left,right) && !(this.sharing && this.compatible(right,left))) this.report(module,id,"Tipos incompatibles en la comparación");
+        // x === "a" con x: string | undefined: el valor se compara como T | undefined.
+        } else if (["==","!=","===","!=="].includes(op) && this.presentComparison(left,this.result.files[module].types[rightId])) this.requireType(module,rightId,this.result.files[module].types[rightId],left);
+        else if (["==","!=","===","!=="].includes(op) && this.presentComparison(right,this.result.files[module].types[leftId])) this.requireType(module,leftId,this.result.files[module].types[leftId],right);
+        else if (!this.compatible(left,right) && !(this.sharing && this.compatible(right,left))) this.report(module,id,"Tipos incompatibles en la comparación");
         return "boolean";
       }
       if (op == "&&" || op == "||") { this.requireType(module,id,left,"boolean"); this.requireType(module,id,right,"boolean"); return "boolean"; }
