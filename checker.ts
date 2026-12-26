@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph, claimGraph } from "../modules/index";
-import { tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -20,6 +20,8 @@ export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
   // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
   sharing: boolean;
+  // Variables que un bucle asigna y se han dado por estrechadas al entrar, y las que no lo estaban al volver.
+  assumed: number[]; broken: number[]; loopReady: boolean;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
   // Lo que puede lanzar, si el programa mezcla módulos con excepciones y sin ellas (#533).
   throwers: Throwers;
@@ -74,7 +76,7 @@ export class NativeChecker {
     this.deduced = new Map<string,string>(); this.deduceFailed = new Map<string,string>(); this.deducing = []; this.deducingTypes = []; this.deducingHit = []; this.deducingLowest = 1000000; this.deduceHits = 0;
     this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
-    this.sharing = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
+    this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
@@ -704,6 +706,7 @@ export class NativeChecker {
   // Asignar a un campo solo puede cambiar rutas que pasen por un campo con ese nombre, aunque haya
   // más referencias al objeto. A una variable o un elemento, cualquiera.
   forgetAssigned(module: number, target: number): void {
+    if (this.sharing && target >= 0 && this.kindOf(module,target) == NodeKind.IndexExpression) return;
     if (target < 0 || this.kindOf(module,target) != NodeKind.MemberExpression) { this.forgetPaths(); return; }
     const member: string = "." + this.attributeOf(module,target,AttributeKind.Member) + "."; let symbols: number[] = []; let types: string[] = [];
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) {
@@ -3939,7 +3942,7 @@ export class NativeChecker {
         }
       }
       const value: string = this.expression(module,bindingChild(n,EdgeRole.Value),assigned); this.requireType(module,bindingChild(n,EdgeRole.Value),value,assigned); this.writable(module,target); this.forgetAssigned(module,target);
-      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { this.narrowedSymbols.push(this.reference(module,target)); this.narrowedTypes.push(kind == NodeKind.AssignmentExpression ? this.assignedType(valueType,value) : valueType); }
+      if (this.kindOf(module,target) == NodeKind.IdentifierExpression) { this.narrowedSymbols.push(this.reference(module,target)); this.narrowedTypes.push(kind == NodeKind.AssignmentExpression ? this.assignedType(valueType,value) : valueType); if (this.assumed.length > 0 && kind == NodeKind.AssignmentExpression && this.assumed.includes(this.reference(module,target)) && this.assignedType(valueType,value) == valueType) this.broken.push(this.reference(module,target)); }
       else if (this.sharing && own < -1 && this.assignedType(valueType,value) != valueType) { this.narrowedSymbols.push(own); this.narrowedTypes.push(this.assignedType(valueType,value)); }
       if (kind == NodeKind.CompoundAssignmentExpression && !numericType(memoryValue(valueType)) && !(memoryValue(valueType) == "string" && n.get(AttributeKind.Operator) == "+=")) this.report(module,id,"Asignación compuesta inválida"); return valueType;
     }
@@ -4233,6 +4236,28 @@ export class NativeChecker {
     const valueType: string = declared == "" ? element : declared;
     this.result.files[module].types[binding] = valueType; if (sid >= 0) { this.result.symbolTypes[sid] = valueType; this.symbolStates[sid] = 2; }
   }
+  // Como TypeScript, una variable sigue estrechada en un bucle si todo lo que el bucle le asigna lo
+  // está (n = n.izq tras comprobarlo). Se supone que sí y, si no, el bucle se comprueba otra vez.
+  loopStatement(module: number, id: number, returns: string, loop: number): void {
+    const before: number[] = this.narrowedSymbols; const beforeTypes: string[] = this.narrowedTypes; this.invalidate(module,id); const base: number[] = this.narrowedSymbols; const baseTypes: string[] = this.narrowedTypes; let guesses: number[] = [];
+    for (const sid of before) if (sid >= 0 && !guesses.includes(sid) && this.latestType(base,baseTypes,sid) == "" && this.latestType(before,beforeTypes,sid) != this.symbolType(sid,module,id)) guesses.push(sid);
+    if (guesses.length == 0) { this.loopReady = true; this.statement(module,id,returns,loop); return; }
+    const outer: number[] = this.assumed; const outerBroken: number[] = this.broken; const reported: number = this.result.diagnostics.length; this.assumed = outer.concat(guesses); this.broken = [];
+    for (const sid of guesses) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(this.latestType(before,beforeTypes,sid)); }
+    this.loopReady = true; this.statement(module,id,returns,loop); let wrong: boolean = false; for (const sid of guesses) if (this.broken.includes(sid)) wrong = true;
+    if (wrong) {
+      while (this.result.diagnostics.length > reported) this.result.diagnostics.pop(); this.unchecked(module,id); this.narrowedSymbols = base; this.narrowedTypes = baseTypes;
+      this.assumed = outer; this.loopReady = true; this.statement(module,id,returns,loop);
+    }
+    const found: number[] = this.broken; this.assumed = outer; this.broken = outerBroken; for (const sid of found) if (outer.includes(sid)) this.broken.push(sid);
+  }
+  // Deja un trozo de código como si no se hubiera comprobado.
+  unchecked(module: number, id: number): void {
+    this.result.files[module].states[id] = 0; this.result.files[module].types[id] = ""; this.result.files[module].conversions[id] = ""; this.result.files[module].signatures[id] = ""; this.result.files[module].receivers[id] = ""; this.result.files[module].members[id] = -1; this.result.files[module].selected[id] = -1; this.result.files[module].selectedModules[id] = -1; this.result.files[module].argumentParameters[id] = -1;
+    if (this.result.files[module].settled.has(id)) this.result.files[module].settled.delete(id);
+    const declared: number = this.binding.files[module].declarations[id]; if (declared >= 0 && localBinding(this.binding.symbols[declared].kind)) { this.result.symbolTypes[declared] = ""; this.symbolStates[declared] = 0; }
+    for (const edge of this.node(module,id).edges) this.unchecked(module,edge.node);
+  }
   statement(module: number, id: number, returns: string, loop: number): void {
     this.sharing = this.graph.modules[module].refObjects;
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
@@ -4385,7 +4410,7 @@ export class NativeChecker {
       return;
     }
     // En la segunda vuelta puede valer ya otra cosa lo que el bucle asigna.
-    if (this.sharing && [NodeKind.WhileStatement,NodeKind.ForStatement,NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(kind)) this.invalidate(module,id);
+    if (this.sharing && [NodeKind.WhileStatement,NodeKind.ForStatement,NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(kind)) { if (!this.loopReady) { this.loopStatement(module,id,returns,loop); return; } this.loopReady = false; }
     if (kind == NodeKind.WhileStatement || kind == NodeKind.ForStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); if (condition >= 0) this.truth(module,condition);
       const init: number = bindingChild(n,EdgeRole.Initializer); if (init >= 0) this.statement(module,init,returns,loop);
