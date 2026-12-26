@@ -61,6 +61,8 @@ export class NativeChecker {
   deducing: string[]; deducingTypes: string[]; deducingHit: boolean[]; deducingLowest: number; deduceHits: number;
   // Valores de los return (o yield) que se van viendo y si cada uno dependía de una recursión.
   collectedTypes: string[]; collectedTaints: boolean[];
+  // Los yield vistos: su valor y, si es yield*, el tipo de cada elemento.
+  collectedYields: number[]; collectedElements: string[];
   // Funciones sin retorno deducido y sin ningún error que lo explique (dependen de otra que falla).
   undeducedModules: number[]; undeducedNodes: number[];
   // Lo memorizado mientras se deduce: con una recursión se tipó sin saber su retorno y se rehace.
@@ -68,7 +70,7 @@ export class NativeChecker {
   constructor(graph: ModuleGraph, binding: BindingResult) {
     this.throwers = new Throwers(new ModuleGraph(""),new BindingResult()); this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
     this.deduced = new Map<string,string>(); this.deduceFailed = new Map<string,string>(); this.deducing = []; this.deducingTypes = []; this.deducingHit = []; this.deducingLowest = 1000000; this.deduceHits = 0;
-    this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
+    this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
@@ -1762,14 +1764,14 @@ export class NativeChecker {
     }
     const body: number = this.childOf(module,id,EdgeRole.Body); if (body < 0 || this.attributeOf(module,body,AttributeKind.Form) == "signature") return "!error";
     const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes; const switches: number = this.switches;
-    const collectedTypes: string[] = this.collectedTypes; const collectedTaints: boolean[] = this.collectedTaints; const outerLowest: number = this.deducingLowest;
+    const collectedTypes: string[] = this.collectedTypes; const collectedTaints: boolean[] = this.collectedTaints; const collectedYields: number[] = this.collectedYields; const collectedElements: string[] = this.collectedElements; const outerLowest: number = this.deducingLowest;
     const own: number = this.deducing.length; const generator: boolean = this.attributeOf(module,id,AttributeKind.Generator) == "true";
     this.deducing.push(key); this.deducingTypes.push(""); this.deducingHit.push(false); this.yieldTypes.push(generator ? "!collect" : ""); this.sentTypes.push("");
     const reported: number = this.result.diagnostics.length; const journal: number = this.journalSymbols.length; const nodes: number = this.journalNodes.length; const depth: number = this.depth; this.depth = 0; const keys: number = this.journalKeys.length; const shapes: number = this.literalShapeKeys.length; const queries: number = this.result.queries.length;
     let found: string = ""; let failure: string = ""; let reached: number = 1000000;
     for (let round: number = 0; round < 8 && found == "" && failure == ""; round = round + 1) {
       if (round > 0) this.forgetDeduction(journal,nodes,keys,shapes,queries,reported);
-      this.narrowedSymbols = []; this.narrowedTypes = []; this.switches = 0; this.collectedTypes = []; this.collectedTaints = []; this.deducingLowest = 1000000; this.deducingHit[own] = false;
+      this.narrowedSymbols = []; this.narrowedTypes = []; this.switches = 0; this.collectedTypes = []; this.collectedTaints = []; this.collectedYields = []; this.collectedElements = []; this.deducingLowest = 1000000; this.deducingHit[own] = false;
       this.statement(module,body,"!collect",0);
       if (!generator && this.collectedTypes.length > 0 && !this.alwaysReturns(module,body)) { this.collectedTypes.push("undefined"); this.collectedTaints.push(false); }
       let values: string[] = this.collectedTypes;
@@ -1794,9 +1796,14 @@ export class NativeChecker {
       if (shape == this.returnShape(guess,[])) found = guess; else this.deducingTypes[own] = next;
     }
     if (found == "" && failure == "") failure = "recursive";
+    // Un yield es una expresión y no se vuelve a comprobar: aquí se ajusta su valor al tipo deducido.
+    if (generator && found != "" && reached == 1000000) {
+      const element: string = genericArguments(found)[0]; const yields: number[] = this.collectedYields; const elements: string[] = this.collectedElements;
+      for (let at: number = 0; at < yields.length; at = at + 1) this.requireType(module,yields[at],elements[at] != "" ? elements[at] : this.expression(module,yields[at],element),element);
+    }
     this.depth = depth; if (failure == "recursive") this.forgetDeduction(journal,nodes,keys,shapes,queries,reported);
     this.deducing.pop(); this.deducingTypes.pop(); this.deducingHit.pop(); this.yieldTypes.pop(); this.sentTypes.pop();
-    this.narrowedSymbols = symbols; this.narrowedTypes = types; this.switches = switches; this.collectedTypes = collectedTypes; this.collectedTaints = collectedTaints; this.deducingLowest = reached < outerLowest ? reached : outerLowest;
+    this.narrowedSymbols = symbols; this.narrowedTypes = types; this.switches = switches; this.collectedTypes = collectedTypes; this.collectedTaints = collectedTaints; this.collectedYields = collectedYields; this.collectedElements = collectedElements; this.deducingLowest = reached < outerLowest ? reached : outerLowest;
     if (found == "") { if (reached < 1000000) return "!error"; found = "!error"; this.deduceFailed.set(key,failure); }
     this.deduced.set(key,found); if (this.deducing.length > 0) this.journalKeys.push(key); else { this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; }
     return found;
@@ -3750,13 +3757,13 @@ export class NativeChecker {
       if (genericBase(source) == "Generator") element = genericArguments(source)[0]; else if (source.endsWith("[]")) element = semanticElement(source);
       if (element == "" && source == "!error" && yielded == "!collect") { this.collectedTypes.push("!error"); this.collectedTaints.push(true); return "void"; }
       if (element == "") { if (source != "!error") this.report(module,operand,"yield* necesita un Generator<T> o un array, no '" + this.displayType(source) + "'"); return "void"; }
-      if (yielded == "!collect") { this.collectedTypes.push(element); this.collectedTaints.push(false); return "void"; }
+      if (yielded == "!collect") { this.collectedTypes.push(element); this.collectedTaints.push(false); this.collectedYields.push(operand); this.collectedElements.push(element); return "void"; }
       this.requireType(module,operand,element,yielded); return "void";
     }
     if (kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "yield") {
       const yielded: string = this.yieldTypes.length > 0 ? this.yieldTypes[this.yieldTypes.length-1] : "";
       if (yielded == "") { this.report(module,id,"yield solo puede ir en el cuerpo de un function*"); this.expression(module,bindingChild(n,EdgeRole.Operand),""); return "void"; }
-      const operand: number = bindingChild(n,EdgeRole.Operand); if (yielded == "!collect") { this.collectReturn(module,operand); return "void"; }
+      const operand: number = bindingChild(n,EdgeRole.Operand); if (yielded == "!collect") { this.collectReturn(module,operand); this.collectedYields.push(operand); this.collectedElements.push(""); return "void"; }
       this.requireType(module,operand,this.expression(module,operand,yielded),yielded);
       // #240: con Generator<T, void, N>, yield vale el N de next(v) (undefined si next() no pasó nada).
       const sent: string = this.sentTypes.length > 0 ? this.sentTypes[this.sentTypes.length-1] : "";
