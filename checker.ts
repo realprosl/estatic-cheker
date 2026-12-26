@@ -1880,7 +1880,13 @@ export class NativeChecker {
     }
     if (empty) { let array: boolean = false; for (const part of parts) if (part.endsWith("[]")) array = true; if (!array) return "!error"; }
     if (parts.length == 0) return "void";
-    return absent ? "Optional<" + joinTypes(parts,"|") + ">" : joinTypes(parts,"|");
+    // Una unión escrita ("a" | "b") conserva su texto: el mismo tipo tiene que ser el mismo texto.
+    let joined: string = joinTypes(parts,"|");
+    if (parts.length > 1) for (const item of values) {
+      const value: string = genericBase(item) == "Optional" ? genericArguments(item)[0] : item; if (functionClose(value) >= 0) continue; const own: string[] = splitTypes(value,"|"); let same: boolean = own.length == parts.length;
+      for (const part of own) if (!parts.includes(part)) same = false; if (same) { joined = value; break; }
+    }
+    return absent ? "Optional<" + joined + ">" : joined;
   }
   // ¿Un return de tipo `inner` ya cabe en otro de tipo `outer` sin perder nada? Una clase en una
   // interfaz con métodos que cumple, o un literal con los mismos campos que una interfaz.
