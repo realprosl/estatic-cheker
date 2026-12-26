@@ -3887,7 +3887,7 @@ export class NativeChecker {
           if (sourceCount > 1) this.report(module,edge.node,"El constructor de colección acepta como mucho un argumento"); else this.requireType(module,edge.node,memoryValue(actual),source);
         }
         const key: string = genericArguments(valueType)[0]; const keySymbol: number = this.nominalSymbol(key);
-        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !key.startsWith("@") && !(this.sharing && this.sharedObject(key)) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
+        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !key.startsWith("@") && !(this.sharing && (this.sharedObject(key) || key.startsWith("@"))) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
@@ -4534,7 +4534,7 @@ export class NativeChecker {
       this.invalidate(module,id); return;
     }
     // El cuerpo se repite: lo que cambia dentro ya no se sabe al empezar otra vuelta.
-    if (kind == NodeKind.WhileStatement || kind == NodeKind.ForStatement || kind == NodeKind.ForOfStatement || kind == NodeKind.ForInStatement) this.invalidate(module,id);
+    if (!this.sharing && (kind == NodeKind.WhileStatement || kind == NodeKind.ForStatement || kind == NodeKind.ForOfStatement || kind == NodeKind.ForInStatement)) this.invalidate(module,id);
     if (kind == NodeKind.ForOfStatement || kind == NodeKind.ForInStatement) {
       this.bindLoop(module,id);
       const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
