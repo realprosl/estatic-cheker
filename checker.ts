@@ -4501,6 +4501,8 @@ export class NativeChecker {
       }
       if (items.length == 0) { this.report(module,id,"Un array vacío requiere anotación"); return "!error"; }
       let same: boolean = true; for (const item of items) if (item != items[0]) same = false;
+      // [{ a: 1 }, { b: 2 }] con --any: objetos de formas distintas, cada uno el suyo.
+      if (!same && this.graph.modules[module].anyValues) { let objects: boolean = true; for (const item of items) if (!this.interfaceType(item)) objects = false; if (objects) { for (const edge of n.edges) if (edge.role == EdgeRole.Elements) { if (this.kindOf(module,edge.node) == NodeKind.ObjectLiteralExpression) this.unchecked(module,edge.node); this.requireDynamic(module,edge.node,this.expression(module,edge.node,"any")); } return "any[]"; } }
       if (same) return semanticArray(items[0]);
       const shared: string = this.hierarchy ? this.commonClass(module,id,items) : ""; if (shared != "") return semanticArray(shared);
       // [p.sku, p.price].join(";"): al llamar a un método es un (string | number)[], no una tupla.
