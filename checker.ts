@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph, claimGraph } from "../modules/index";
-import { localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -20,6 +20,8 @@ export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
   // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
   sharing: boolean;
+  // Algún módulo usa --any o --unknown.
+  dynamics: boolean;
   // Variables que un bucle asigna y se han dado por estrechadas al entrar, y las que no lo estaban al volver.
   assumed: number[]; broken: number[]; loopReady: boolean;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
@@ -79,6 +81,7 @@ export class NativeChecker {
     this.deduced = new Map<string,string>(); this.deduceFailed = new Map<string,string>(); this.deducing = []; this.deducingTypes = []; this.deducingHit = []; this.deducingLowest = 1000000; this.deduceHits = 0;
     this.stepped = new Set<number>(); this.steppedReady = false; this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
+    this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
     this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.hierarchy = false; for (const item of graph.modules) if (item.inheritance) this.hierarchy = true; this.parentTypes = new Map<number,string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
@@ -388,6 +391,7 @@ export class NativeChecker {
     // #236: never encaja en cualquier tipo y en never solo encaja never.
     if (actual == "!never" || actual == "never") return true;
     if (expected == "never") return false;
+    if (this.dynamics && actual != expected) { const known: number = this.dynamicFit(actual,expected); if (known >= 0) return known == 1; }
     // #235/#238: una tupla encaja en un readonly T[] si todos sus elementos son T.
     if (semanticTuple(memoryValue(actual)) && memoryMode(expected) == "readonly" && memoryValue(expected).endsWith("[]")) {
       const element: string = semanticElement(memoryValue(expected)); const value: string = memoryValue(actual);
@@ -643,7 +647,7 @@ export class NativeChecker {
     // se codifican con ids internos. En los mensajes del usuario se sustituyen
     // por el nombre del simbolo: "#218" -> "Point", "@219" -> "T".
     // Un literal de tipo ("$lit:string=Hola") se muestra como el literal fuente.
-    let result: string = undefinedDisplay(text);
+    let result: string = undefinedDisplay(text); if (this.dynamics && dynamicMention(result)) result = dynamicDisplay(result);
     if (result.indexOf(literalTypePrefix(),0) >= 0) {
       for (const part of splitTypes(result,"|")) {
         if (!literalType(part)) continue;
@@ -687,6 +691,7 @@ export class NativeChecker {
       if (n.get(AttributeKind.Name) == "this") return "this";
       return "";
     }
+    if (this.dynamics && n.kind == NodeKind.IndexExpression) { const key: rc<AstNode> = this.node(module,bindingChild(n,EdgeRole.Index)); const holder: string = this.accessPath(module,bindingChild(n,EdgeRole.Object)); return holder != "" && key.kind == NodeKind.LiteralExpression && key.get(AttributeKind.LiteralType) == "string" ? holder + "." + key.get(AttributeKind.Value) : ""; }
     if (n.kind != NodeKind.MemberExpression || n.get(AttributeKind.Optional) == "true") return "";
     const base: string = this.accessPath(module,bindingChild(n,EdgeRole.Object));
     return base == "" ? "" : base + "." + n.get(AttributeKind.Member);
@@ -1189,6 +1194,7 @@ export class NativeChecker {
     const target: string = this.annotation(fs.module,fs.node,genericArguments(predicate)[1]); if (target.startsWith("!")) return;
     let current: string = this.flowType(sid,module,id); let absent: boolean = false;
     if (genericBase(memoryValue(current)) == "Optional") { current = genericArguments(memoryValue(current))[0]; absent = true; }
+    if (looseType(memoryValue(current))) { if (truth) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(target); } return; }
     let parts: string[] = [];
     for (const alternative of splitTypes(current,"|")) if (this.compatible(memoryValue(alternative),target) == truth) parts.push(alternative);
     if (truth && parts.length == 0) parts.push(target);
@@ -1212,7 +1218,7 @@ export class NativeChecker {
   }
   // Lo que puede quedar de un valor cuando es falso: "" si nunca lo es (objetos, arrays, funciones).
   falsyType(text: string): string {
-    const plain: string = memoryValue(text); let parts: string[] = [];
+    const plain: string = memoryValue(text); let parts: string[] = []; if (looseType(plain)) return plain;
     if (genericBase(plain) == "Optional") return "Optional<" + this.falsyType(genericArguments(plain)[0]) + ">";
     for (const part of splitTypes(plain,"|")) {
       const owner: number = this.nominalSymbol(part);
@@ -1229,7 +1235,7 @@ export class NativeChecker {
   truthyLiteral(text: string): boolean { const value: string = literalValue(text); return literalKind(text) == "string" ? value != "" : literalKind(text) == "boolean" ? value == "true" : nativeNumericLiteral(value.startsWith("-") ? value.slice(1,value.length) : value).value != 0; }
   // Tipo que admite los dos: uno de ellos si basta, o su unión; Optional si alguno puede faltar.
   eitherType(first: string, second: string): string {
-    let a: string = memoryValue(first); let b: string = memoryValue(second); let absent: boolean = false;
+    let a: string = memoryValue(first); let b: string = memoryValue(second); let absent: boolean = false; if (this.dynamics) { if (a == "any" || b == "any") return "any"; if (looseType(a) || looseType(b)) return "unknown"; }
     if (genericBase(a) == "Optional") { a = genericArguments(a)[0]; absent = true; } if (genericBase(b) == "Optional") { b = genericArguments(b)[0]; absent = true; }
     if (a == "undefined") { a = ""; absent = true; } if (b == "undefined") { b = ""; absent = true; }
     let joined: string = a;
@@ -1259,6 +1265,7 @@ export class NativeChecker {
   }
   narrowCondition(module: number, id: number, truth: boolean): void {
     if (id < 0) return; const n: rc<AstNode> = this.node(module,id);
+    if (this.dynamics && this.narrowDynamic(module,id,truth)) return;
     if (truth && [NodeKind.IdentifierExpression,NodeKind.MemberExpression,NodeKind.MemberCallExpression].includes(n.kind)) this.narrowPresent(module,id);
     if (n.kind == NodeKind.CallExpression) { this.narrowPredicate(module,id,truth); return; }
     if (n.kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "!") { this.narrowCondition(module,bindingChild(n,EdgeRole.Operand),!truth); return; }
@@ -1384,7 +1391,13 @@ export class NativeChecker {
   annotation(module: number, id: number, input: string): string {
     if ((this.depth) > 128) { this.report(module,id,"Límite de resolución de tipos excedido"); return "!error"; }
     this.depth = this.depth + 1; let result: string = this.annotationInner(module, id, input.trim()); this.depth = this.depth - 1;
-    if (this.graph.modules[module].refObjects) result = this.sharedAnnotation(module,id,result); return result;
+    if (this.graph.modules[module].refObjects) result = this.sharedAnnotation(module,id,result); return this.dynamics && dynamicType(result) ? this.plainDynamic(module,id,result) : result;
+  }
+  // any | X es any; unknown | X, unknown; y un Record cuyos valores no son dinámicos, el de siempre.
+  plainDynamic(module: number, id: number, text: string): string {
+    if (memoryMode(text) == "readonly") return memoryInner(text); if (genericBase(text) == "$dict") return text;
+    let found: string = ""; const inner: string = genericBase(text) == "Optional" ? genericArguments(text)[0] : text; for (const part of splitTypes(inner,"|")) { if (part == "any") return "any"; if (part == "unknown") found = "unknown"; } if (found != "") return found;
+    for (const part of splitTypes(inner,"&")) if (part == "any") return "any"; return text;
   }
   // Con --ref-objects todo objeto se comparte ya: rc<T> es T. Un préstamo o un dueño único no tienen sentido.
   sharedAnnotation(module: number, id: number, text: string): string {
@@ -1599,6 +1612,10 @@ export class NativeChecker {
       return text;
     }
     if (primitiveType(text)) return text;
+    if (this.dynamics) {
+      if (text == "any" || text == "unknown") return text; if (text == "object") return "$obj";
+      if (genericBase(text) == "$dict") { const value: string = this.annotation(module,id,genericArguments(text).join(",")); return value.startsWith("!") ? value : dynamicType(value) || dynamicMention(value) ? "$dict<" + value + ">" : "Map<string," + value + ">"; }
+    }
     const mode: string = memoryMode(text);
     if (mode != "") {
       const args: string[] = splitTypes(memoryInner(text),",");
@@ -1607,7 +1624,7 @@ export class NativeChecker {
     }
     const close: number = functionClose(text);
     if (close >= 0) {
-      let params: string[] = []; for (const p of functionParams(text)) params.push(this.annotation(module,id,p));
+      let params: string[] = []; for (const p of functionParams(text)) params.push(p.startsWith("...") ? "..." + this.annotation(module,id,p.slice(3,p.length)) : this.annotation(module,id,p));
       return "(" + params.join(",") + ")=>" + this.annotation(module,id,functionReturn(text));
     }
     if (text == "null") { this.report(module,id,"'null' solo como parte de un tipo: T | null"); return "!error"; }
@@ -1751,7 +1768,7 @@ export class NativeChecker {
     if (s.kind == "TypeParameter") return "@" + numberToString(sid);
     if (["ClassDeclaration","InterfaceDeclaration","TypeAliasDeclaration","UnionDeclaration"].includes(s.kind) && this.genericParameters(sid).length > 0) { let empty: string[] = []; return this.instantiateType(module,id,sid,empty); }
     if (s.kind == "TypeAliasDeclaration") return this.symbolType(sid,module,id);
-    if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) { this.adoptLiteral(sid); return this.nominal(sid); }
+    if (["ClassDeclaration","InterfaceDeclaration","EnumDeclaration","UnionDeclaration"].includes(s.kind)) { if (this.dynamics && s.kind == "InterfaceDeclaration") { const rest: number = this.memberSymbol(this.nominal(sid),"#resto"); if (rest >= 0 && dynamicType(this.symbolType(rest,module,id))) return "$dict<any>"; } this.adoptLiteral(sid); return this.nominal(sid); }
     if (s.kind == "builtin-type" && bytesType(s.name)) return s.name;
     if (s.kind == "builtin-type" && ["JsonValue","TcpListener","TcpConnection","TlsContext","TlsConnection","CancellationSource","CancellationToken","Request","Response","Server","HttpClientResponse","Timer","Console","ProcessReadable","ProcessWritable","ChildProcess"].includes(s.name)) return s.name;
     return this.unsupported(module,id,"tipo " + text);
@@ -2160,11 +2177,12 @@ export class NativeChecker {
     const n: rc<AstNode> = this.node(module,id);
     if (n.get(AttributeKind.Type) == "") {
       const known: string = this.parameterContexts.get(numberToString(module) + ":" + numberToString(id)) ?? ""; if (known != "") return known;
+      if (this.graph.modules[module].anyValues) return n.get(AttributeKind.Variadic) == "true" ? "any[]" : "any";
       const name: string = n.get(AttributeKind.Name); this.report(module,id,(name.startsWith("__arg") ? "El patrón" : "'" + name + "'") + " necesita tipo: no se puede deducir de cómo se usa la función\nayuda: escribe (" + (name.startsWith("__arg") ? "{ … }" : name) + ": Tipo) => …"); return "!error";
     }
     const text: string = this.annotation(module,id,n.get(AttributeKind.Type));
     if (n.get(AttributeKind.Variadic) == "true" && this.packToken(text)) return "pack<" + text + ">";
-    return n.get(AttributeKind.Optional) == "true" && genericBase(text) != "Optional" ? "Optional<" + text + ">" : text;
+    return n.get(AttributeKind.Optional) == "true" && genericBase(text) != "Optional" && !looseType(text) ? "Optional<" + text + ">" : text;
   }
   // Un campo de clase sin tipo escrito: es el de su valor ($valueof$).
   inferredField(sid: number): boolean {
@@ -2327,12 +2345,14 @@ export class NativeChecker {
           // La variable de un for…of que se consulta antes de comprobar el bucle (el retorno de una arrow).
           const loop: number = this.binding.files[s.module].parents[s.node]; if (loop >= 0 && [NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(this.kindOf(s.module,loop))) { this.bindLoop(s.module,loop); valueType = this.result.symbolTypes[target]; }
         }
+        if (valueType == "" && bindingChild(n,EdgeRole.Initializer) < 0 && this.graph.modules[s.module].anyValues) valueType = "any";
         if (valueType == "") valueType = this.expression(s.module,bindingChild(n,EdgeRole.Initializer),"");
+        if (this.dynamics && valueType == "undefined" && this.graph.modules[s.module].anyValues) valueType = "any";
         if (genericBase(valueType) == "variant") valueType = genericArguments(valueType)[0];
       } else if (s.kind == "Parameter" || s.kind == "ClassField" || s.kind == "InterfaceField" || s.kind == "UnionVariantBinding") { if (n.kind == NodeKind.Parameter) valueType = this.parameterType(s.module,s.node); else valueType = this.annotation(s.module,s.node,n.get(AttributeKind.Type));
         // #223: un campo opcional (b?: T) es T | undefined, como en TypeScript.
         if (s.kind == "InterfaceField" && s.scope >= 0) valueType = this.literalField(s,valueType);
-        if (s.kind == "InterfaceField" && n.get(AttributeKind.Optional) == "true" && genericBase(valueType) != "Optional") valueType = "Optional<" + valueType + ">"; }
+        if (s.kind == "InterfaceField" && n.get(AttributeKind.Optional) == "true" && genericBase(valueType) != "Optional" && !looseType(valueType)) valueType = "Optional<" + valueType + ">"; }
       else if (s.namespaceModule >= 0) valueType = "namespace";
       else if (s.kind.endsWith("Expression")) valueType = this.expression(s.module,s.node,"");
       else valueType = this.unsupported(useModule,useNode,"símbolo " + s.kind);
@@ -2478,6 +2498,10 @@ export class NativeChecker {
     if (args.length != 1) { for (const arg of args) this.expression(module,arg,""); this.report(module,id,"Object." + method + " requiere un argumento"); return "!error"; }
     const source: string = memoryValue(this.expression(module,args[0],"")); if (source.startsWith("!")) return "!error";
     let keyType: string = "string"; let valueType: string = "";
+    if (this.dynamics && dynamicType(source)) {
+      if (source == "unknown" || source == "$some" || genericBase(source) == "Optional") return this.unknownUse(module,args[0],source); this.requireDynamic(module,args[0],source); valueType = genericBase(source) == "$dict" ? genericArguments(source)[0] : source == "$obj" ? "unknown" : "any";
+      return method == "keys" ? "string[]" : method == "entries" ? "[string," + valueType + "][]" : semanticArray(valueType);
+    }
     if (genericBase(source) == "Map") { keyType = genericArguments(source)[0]; valueType = genericArguments(source)[1]; }
     else {
       const sid: number = this.nominalSymbol(source);
@@ -2486,6 +2510,7 @@ export class NativeChecker {
       for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.Fields && this.attributeOf(owner.module,edge.node,AttributeKind.IsStatic) != "true") {
         const field: string = memoryValue(this.instantiateMember(source,this.symbolType(this.binding.files[owner.module].declarations[edge.node],owner.module,edge.node)));
         if (valueType == "") valueType = field;
+        else if (valueType != field && this.graph.modules[module].anyValues) valueType = "any";
         else if (valueType != field && method != "keys") { this.report(module,id,"Object." + method + " necesita que todos los campos de " + this.displayType(source) + " tengan el mismo tipo"); return "!error"; }
       }
       if (valueType == "") valueType = "never";
@@ -2516,7 +2541,8 @@ export class NativeChecker {
     if (args.length < 1 || args.length > 2) { for (const arg of args) this.expression(module,arg,""); this.report(module,id,"Aridad incorrecta de Array.from"); return "!error"; }
     const source: string = memoryValue(this.expression(module,args[0],""));
     let element: string = "";
-    if (source.endsWith("[]")) element = semanticElement(source);
+    if (this.dynamics && dynamicType(source)) { element = this.dynamicItem(source); if (element == "" || splitTypes(source,"|").length > 1) return this.unknownUse(module,args[0],source); }
+    else if (source.endsWith("[]")) element = semanticElement(source);
     else if (genericBase(source) == "Set") element = genericArguments(source)[0];
     else if (genericBase(source) == "Map") element = "[" + genericArguments(source)[0] + "," + genericArguments(source)[1] + "]";
     else if (source == "string") element = "string"; else if (genericBase(source) == "Generator") element = genericArguments(source)[0];
@@ -2847,6 +2873,7 @@ export class NativeChecker {
     const bound: number = query ? -1 : this.reference(module,id); if (bound >= 0) { this.result.files[module].members[id] = bound; return this.symbolType(bound,module,id); }
     if (valueType == "!error") return valueType;
     if (valueType == "!never") return "!error";
+    if (this.dynamics && dynamicType(valueType)) { const found: string = this.dynamicMember(module,id,valueType,name); if (found != "") return found; }
     const alternatives: string[] = splitTypes(valueType,"|");
     if (alternatives.length > 1) {
       let values: string[] = []; for (const alternative of alternatives) { const found: string = this.member(module,id,alternative,name,query); if (!values.includes(found)) values.push(found); }
@@ -3301,6 +3328,7 @@ export class NativeChecker {
   convertible(text: string, numeric: boolean): boolean {
     const plain: string = memoryValue(text); if (genericBase(plain) == "Optional") return this.convertible(genericArguments(plain)[0],numeric);
     const parts: string[] = splitTypes(plain,"|"); if (parts.length > 1) { for (const part of parts) if (!this.convertible(part,numeric)) return false; return true; }
+    if (looseType(plain) || dynamicType(plain)) return true;
     if (literalType(plain) || plain == "string" || plain == "boolean" || plain == "bigint" || numericType(plain)) return true;
     if (plain == "symbol") return !numeric;
     const owner: number = this.nominalSymbol(plain); return owner >= 0 && this.binding.symbols[owner].kind == "EnumDeclaration";
@@ -3640,6 +3668,8 @@ export class NativeChecker {
     return this.binding.symbols[target].name == "Number" && this.graph.modules[this.binding.symbols[target].module].file.endsWith("runtime/lib/number.ts");
   }
   call(module: number, id: number, callable: string, sid: number, receiver: string = "", expected: string = ""): string {
+    if (callable.startsWith("!dyn.")) return this.dynamicCall(module,id,callable.slice(5,callable.length),receiver);
+    if (this.dynamics && looseType(memoryValue(callable))) return memoryValue(callable) == "any" ? this.dynamicCall(module,id,"","any") : this.unknownUse(module,id,callable);
     if (callable.startsWith("!cast:")) {
       const target: string = callable.slice(6,callable.length); const n: rc<AstNode> = this.node(module,id); let args: number[] = [];
       for (const edge of n.edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
@@ -3829,7 +3859,9 @@ export class NativeChecker {
       if (functionClose(callable) < 0) { this.report(module,id,"El valor no es invocable: " + callable); return "!error"; }
       const parameters: string[] = functionParams(callable);
       const rest: number = restPosition(callable);
-      if ((rest < 0 && args.length != parameters.length) || (rest >= 0 && (args.length) < rest)) this.report(module,id,"Aridad incorrecta: esperaba " + numberToString(parameters.length));
+      // (x: any, y?: any) => …: en el tipo no queda qué era opcional, y un any admite undefined.
+      let least: number = parameters.length; if (this.dynamics) while (least > 0 && looseType(parameters[least-1])) least = least - 1;
+      if ((rest < 0 && (args.length > parameters.length || args.length < least)) || (rest >= 0 && (args.length) < rest)) this.report(module,id,"Aridad incorrecta: esperaba " + numberToString(parameters.length));
       for (let i: number = 0; i < args.length; i = i + 1) {
         const p: number = rest >= 0 && i >= rest ? rest : i; if (p >= parameters.length) continue;
         const spread: boolean = this.kindOf(module,args[i]) == NodeKind.SpreadElement;
@@ -3880,11 +3912,14 @@ export class NativeChecker {
         }
         if (genericValues[g] == "" && expected != "") genericValues[g] = this.inferToken(returns,expected,genericNames[g]);
         const parameter: rc<AstNode> = this.node(ownerModule,genericNodes[g]);
+        if (genericValues[g] == "" && parameter.get(AttributeKind.Default) == "JsonValue" && this.graph.modules[module].anyValues) genericValues[g] = "any";
         if (genericValues[g] == "" && parameter.get(AttributeKind.Default) != "") {
           let value: string = this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Default));
           for (let p: number = 0; p < g; p = p + 1) value = replaceType(value,genericNames[p],genericValues[p]);
           genericValues[g] = value;
         }
+        // JSON.parse(texto) sin un tipo que lo diga.
+        if (genericValues[g] == "" && this.graph.modules[module].anyValues && signature.indexOf(genericNames[g],0) >= 0 && functionParams(signature).join(",").indexOf(genericNames[g],0) < 0) genericValues[g] = "any";
         if (genericValues[g] == "") matches = false;
         if (parameter.get(AttributeKind.Constraint) != "" && genericValues[g] != "") {
           let constraint: string = this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Constraint));
@@ -3917,7 +3952,7 @@ export class NativeChecker {
         let score: number = rest >= 0 ? -1 : 0; const patterns: string[] = functionParams(signature);
         for (let a: number = 0; a < args.length; a = a+1) { const p: number = positions[a]; const pattern: string = argumentType(patterns[p],this.kindOf(module,args[a]) == NodeKind.SpreadElement); score = score+(genericNames.includes(pattern) ? 2 : 4); }
         if (score > selectedScore) { selected = candidate; selectedScore = score; ambiguous = false; selectedType = returns; selectedPositions = positions; this.result.files[module].signatures[id] = "(" + parameters.join(",") + ")=>" + returns; }
-        else if (score == selectedScore) ambiguous = true;
+        else if (score == selectedScore) { let loose: boolean = false; if (this.dynamics) for (const value of actual) if (dynamicType(memoryValue(value))) loose = true; ambiguous = !loose; }
       }
     }
     if (ambiguous) { this.report(module,id,"Llamada ambigua entre sobrecargas"); return "!error"; }
@@ -3990,7 +4025,9 @@ export class NativeChecker {
     this.result.files[module].states[id] = 1; this.depth = this.depth + 1; const outerSharing: boolean = this.sharing; this.sharing = this.graph.modules[module].refObjects;
     let valueType: string = this.dispatchExpression(module,id,this.throwers.length() > 0 && genericBase(expected) == "Result" && this.settles(module,id) ? "" : expected);
     if (this.throwers.length() > 0 && this.settles(module,id)) valueType = this.settle(module,id,valueType); if (lent != "") valueType = this.lentLiteral(module,id,valueType,lent);
-    if (this.kindOf(module,id) == NodeKind.MemberExpression && (genericBase(memoryValue(valueType)) == "Optional" || splitTypes(memoryValue(valueType),"|").length > 1 || this.unionType(valueType))) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
+    if (this.dynamics && dynamicType(valueType)) valueType = this.plainDynamic(module,id,valueType);
+    if (this.dynamics && this.kindOf(module,id) == NodeKind.IndexExpression && dynamicType(valueType)) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
+    if (this.kindOf(module,id) == NodeKind.MemberExpression && ((this.dynamics && dynamicType(valueType)) || genericBase(memoryValue(valueType)) == "Optional" || splitTypes(memoryValue(valueType),"|").length > 1 || this.unionType(valueType))) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
     const last: NodeKind = this.kindOf(module,id);
     if (last == NodeKind.CallExpression || last == NodeKind.MemberCallExpression || last == NodeKind.NewExpression) this.forgetCalled(module,id);
     this.sharing = outerSharing; this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2;
@@ -4059,6 +4096,7 @@ export class NativeChecker {
   }
   expressionInner(module: number, id: number, expected: string): string {
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
+    if (this.dynamics) { const found: string = this.dynamicExpression(module,id,expected); if (found != "") return found; }
     // El contexto de un literal o un new es el objeto, no cómo se guarda.
     if ([NodeKind.ArrayLiteralExpression,NodeKind.ObjectLiteralExpression,NodeKind.NewExpression].includes(kind)) {
       if (genericBase(expected) == "Optional" && sharedType(genericArguments(expected)[0])) expected = genericArguments(expected)[0];
@@ -4102,8 +4140,8 @@ export class NativeChecker {
       const called: string = n.get(AttributeKind.Method);
       if (bound < 0 && (n.get(AttributeKind.Optional) == "true" || (["isPresent","value","valueOr","take","orElse"].includes(called) && this.memberSymbol(receiver,called) < 0))) receiver = this.optionalOperand(module,object,receiver);
       if (n.get(AttributeKind.Optional) == "true") {
-        const parts: string[] = genericArguments(receiver);
-        if (genericBase(receiver) != "Optional" || parts.length != 1) { this.report(module,id,"El acceso opcional requiere Optional<T>"); return "!error"; }
+        const parts: string[] = genericArguments(receiver); const loose: boolean = this.dynamics && looseType(memoryValue(receiver)); if (loose) parts.push(memoryValue(receiver));
+        if ((genericBase(receiver) != "Optional" && !loose) || parts.length != 1) { this.report(module,id,"El acceso opcional requiere Optional<T>"); return "!error"; }
         receiver = parts[0];
       }
       this.result.files[module].receivers[id] = receiver;
@@ -4204,7 +4242,7 @@ export class NativeChecker {
           }
         }
         const key: string = genericArguments(valueType)[0]; const keySymbol: number = this.nominalSymbol(key);
-        if ((!primitiveType(key) || key == "void") && !sharedType(key) && !key.startsWith("@") && !(this.sharing && (this.sharedObject(key) || key.startsWith("@"))) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
+        if (!dynamicType(key) && (!primitiveType(key) || key == "void") && !sharedType(key) && !key.startsWith("@") && !(this.sharing && (this.sharedObject(key) || key.startsWith("@"))) && !(keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "EnumDeclaration")) this.report(module,id,"Una clave de colección requiere un tipo primitivo comparable o enum");
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
@@ -4556,7 +4594,7 @@ export class NativeChecker {
       for (const edge of n.edges) if (edge.role == EdgeRole.Properties) {
         const prop: rc<AstNode> = this.node(module,edge.node);
         if (prop.kind == NodeKind.SpreadElement) { this.objectSpread(module,edge.node,expected,contracts,spreadFields); continue; }
-        const name: string = prop.get(AttributeKind.Key);
+        const name: string = prop.get(AttributeKind.Key); if (this.childOf(module,edge.node,EdgeRole.Index) >= 0) { this.report(module,edge.node,"Una clave calculada ([clave]: valor) solo vale en un objeto dinámico\nayuda: declara el objeto como Record<string, any> con --any, o asigna después r[clave] = valor"); continue; }
         if (provided.includes(name)) this.report(module,edge.node,"Campo duplicado '" + name + "'"); provided.push(name);
         const field: number = this.memberSymbol(expected,name); const value: number = bindingChild(prop,EdgeRole.Value);
         // #232: con index signature, las claves que no son campos fijos van al diccionario #resto.
@@ -4665,7 +4703,8 @@ export class NativeChecker {
       const b: rc<AstNode> = this.node(module,e.node); const sid: number = this.binding.files[module].declarations[e.node];
       const fallback: number = bindingChild(b,EdgeRole.DefaultValue); let actual: string = "!error";
       if (e.role == EdgeRole.ArrayBindings) {
-        if (source.endsWith("[]")) actual = semanticElement(source);
+        if (this.dynamics && dynamicType(source) && !semanticTuple(source)) { actual = this.dynamicItem(source); if (actual == "") actual = this.unknownUse(module,e.node,source); }
+        else if (source.endsWith("[]")) actual = semanticElement(source);
         else if (fixedArraySize(source) >= 0) { actual = fixedArrayElement(source); if (position >= fixedArraySize(source) && fallback < 0) this.report(module,e.node,"Binding fuera del tamaño del array fijo"); }
         else if (semanticTuple(source)) {
           const items: string[] = splitTypes(source.slice(1,source.length-1),",");
@@ -4694,7 +4733,8 @@ export class NativeChecker {
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
     const source: number = bindingChild(n,kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target);
     const container: string = memoryValue(this.expression(module,source,"")); let element: string = "!error";
-    if (container.endsWith("[]")) element = semanticElement(container);
+    if (this.dynamics && dynamicType(container)) { element = kind == NodeKind.ForInStatement ? "string" : this.dynamicItem(container); if (element == "" || (looseType(container) && container != "any")) { this.unknownUse(module,source,container); element = "!error"; } if (n.get(AttributeKind.Await) == "true") element = "Promise<" + element + ">"; }
+    else if (container.endsWith("[]")) element = semanticElement(container);
     else if (fixedArraySize(container) >= 0) element = fixedArrayElement(container);
     else if (container == "string" && kind == NodeKind.ForOfStatement) element = "string";
     else if (genericBase(container) == "Map") element = "[" + genericArguments(container).join(",") + "]";
@@ -4704,7 +4744,7 @@ export class NativeChecker {
     else if (genericBase(container) == "AsyncGenerator" && kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") element = "Promise<" + genericArguments(container)[0] + ">";
     else if (genericBase(container) == "AsyncGenerator") this.report(module,source,"Un AsyncGenerator se recorre con for await (const x of g)");
     else this.report(module,source,"El tipo no es iterable en " + nodeKindName(kind));
-    if (kind == NodeKind.ForInStatement) { if (genericBase(container) == "Map") element = genericArguments(container)[0]; else element = "number"; }
+    if (kind == NodeKind.ForInStatement && !(this.dynamics && dynamicType(container))) { if (genericBase(container) == "Map") element = genericArguments(container)[0]; else element = "number"; }
     if (n.get(AttributeKind.Await) == "true") {
       this.awaitContext(module,id);
       if (genericBase(element) != "Promise") this.report(module,source,"for await requiere elementos Promise<T>");
@@ -4753,7 +4793,7 @@ export class NativeChecker {
       const sid: number = this.binding.files[module].declarations[id]; const valueType: string = this.symbolType(sid,module,id);
       if (valueType == "void") this.report(module,id,"Una variable no puede ser void");
       const init: number = bindingChild(n,EdgeRole.Initializer);
-      if (init < 0) { if (genericBase(valueType) != "Optional") this.report(module,id,"La variable necesita un valor inicial: solo un T | undefined puede empezar sin valor"); this.result.files[module].types[id] = valueType; return; }
+      if (init < 0) { if (genericBase(valueType) != "Optional" && !looseType(valueType)) this.report(module,id,"La variable necesita un valor inicial: solo un T | undefined puede empezar sin valor"); this.result.files[module].types[id] = valueType; return; }
       const initial: string = this.expression(module,init,valueType); this.requireType(module,init,initial,valueType); this.result.files[module].types[id] = valueType;
       this.sharing = this.graph.modules[module].refObjects; if (this.assignedType(valueType,initial) != valueType) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(this.assignedType(valueType,initial)); }
       return;
@@ -4853,6 +4893,7 @@ export class NativeChecker {
       const target: number = bindingChild(n,EdgeRole.Target); const index: rc<AstNode> = this.node(module,target);
       const object: number = bindingChild(index,EdgeRole.Object); const key: number = bindingChild(index,EdgeRole.Index);
       const container: string = memoryValue(this.expression(module,object,""));
+      if (this.dynamics && dynamicType(container)) { if (looseType(container) && container != "any") this.unknownUse(module,object,container); if (key >= 0) this.requireDynamic(module,key,this.expression(module,key,"")); this.forgetPaths(); return; }
       let keyType: string = "!error";
       if (["Map","Set"].includes(genericBase(container))) keyType = genericArguments(container)[0];
       else if (container.endsWith("[]")) keyType = "number";
@@ -4912,12 +4953,13 @@ export class NativeChecker {
       const value: number = bindingChild(n,EdgeRole.Discriminant); const declared: string = this.expression(module,value,""); const optional: boolean = genericBase(memoryValue(declared)) == "Optional"; const valueType: string = optional ? genericArguments(memoryValue(declared))[0] : declared;
       const nominal: number = this.nominalSymbol(valueType); const enumType: boolean = nominal >= 0 && this.binding.symbols[nominal].kind == "EnumDeclaration";
       const literals: boolean = this.literalKeys(memoryValue(valueType)).length > 0;
-      if (!numericType(valueType) && valueType != "string" && !enumType && !literals) this.report(module,value,"switch requiere un número, string, boolean o enum");
+      const dynamicSwitch: boolean = this.dynamics && looseType(memoryValue(valueType));
+      if (!dynamicSwitch && !numericType(valueType) && valueType != "string" && !enumType && !literals) this.report(module,value,"switch requiere un número, string, boolean o enum");
       let labels: string[] = []; this.switches = this.switches + 1;
       for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) {
         const clause: rc<AstNode> = this.node(module,edge.node);
         for (const item of clause.edges) if (item.role == EdgeRole.Labels) {
-          if (this.undefinedLiteral(module,item.node)) { this.result.files[module].types[item.node] = "undefined"; this.result.files[module].states[item.node] = 2; if (!optional) this.report(module,item.node,"'" + this.attributeOf(module,item.node,AttributeKind.Name) + "' no puede darse aquí: '" + this.displayType(declared) + "' siempre tiene valor"); }
+          if (this.undefinedLiteral(module,item.node)) { this.result.files[module].types[item.node] = "undefined"; this.result.files[module].states[item.node] = 2; if (!optional && !dynamicSwitch) this.report(module,item.node,"'" + this.attributeOf(module,item.node,AttributeKind.Name) + "' no puede darse aquí: '" + this.displayType(declared) + "' siempre tiene valor"); }
           else this.requireType(module,item.node,this.expression(module,item.node,valueType),valueType);
           const key: string = this.caseKey(module,item.node,[]);
           this.result.files[module].caseValues[item.node] = key;
@@ -4927,7 +4969,7 @@ export class NativeChecker {
       }
       this.switchCoverage(module,id,declared); const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
       for (const edge of n.edges) if (edge.role == EdgeRole.Clauses) {
-        this.narrowClause(module,id,edge.node); this.narrowAbsent(module,id,edge.node);
+        if (this.dynamics) this.narrowTypeofClause(module,id,edge.node); this.narrowClause(module,id,edge.node); this.narrowAbsent(module,id,edge.node);
         for (const item of this.node(module,edge.node).edges) if (item.role == EdgeRole.Body) this.statement(module,item.node,returns,loop);
         this.narrowedSymbols = symbols; this.narrowedTypes = types;
       }
@@ -5021,6 +5063,235 @@ export class NativeChecker {
     for (const previous of this.result.decorators) if (previous.module == module && previous.target == target && previous.name == item.name && name != "include" && name != "link") { this.report(module,id,"Decorador duplicado @" + name); valid = false; }
     if (valid) this.result.decorators.push(item);
   }
+  // ---- any y unknown (docs/any.md) ----
+  // ¿Vale un tipo donde se espera el otro, si alguno es dinámico? 1 sí, 0 no, -1 lo decide la regla de siempre.
+  dynamicFit(actual: string, expected: string): number {
+    const a: string = memoryValue(actual); const e: string = memoryValue(expected);
+    if (a.startsWith("!") || e.startsWith("!") || a == "never" || a == "" || e == "") return -1;
+    if (e == "any" || e == "unknown") return a == "void" || a == "namespace" || a.startsWith("class:") || (!dynamicType(a) && genericBase(a) != "Promise" && this.transferType(a)) ? 0 : 1;
+    if (a == "any") return e == "never" || (!dynamicType(e) && e != "void" && genericBase(e) != "Promise" && this.transferType(e)) ? 0 : 1;
+    if (functionClose(a) >= 0 && functionClose(e) >= 0) {
+      if (!dynamicMention(a) && !dynamicMention(e)) return -1; const rest: number = restPosition(e); const inputs: string[] = functionParams(a); const wanted: string[] = functionParams(e);
+      for (let at: number = 0; at < inputs.length; at = at + 1) {
+        let given: string = at < wanted.length && !wanted[at].startsWith("...") ? wanted[at] : rest >= 0 ? wanted[rest].slice(3,wanted[rest].length) : ""; if (given.endsWith("[]") && rest >= 0 && at >= rest && !inputs[at].startsWith("...")) given = semanticElement(given);
+        if (given == "") return 0; if (!this.compatible(given,inputs[at].startsWith("...") ? inputs[at].slice(3,inputs[at].length) : inputs[at])) return 0;
+      }
+      return functionReturn(e) == "void" || this.compatible(functionReturn(a),functionReturn(e)) ? 1 : 0;
+    }
+    if (genericBase(e) == "Optional" || splitTypes(e,"|").length > 1 || genericBase(a) == "Optional" || splitTypes(a,"|").length > 1) return -1;
+    if (e == "$some") return a == "unknown" || a == "undefined" || a == "void" ? 0 : 1;
+    if (e == "$obj") return looseType(a) || primitiveType(a) || literalType(a) || a == "undefined" || a.startsWith("class:") ? 0 : 1;
+    if (looseType(a)) return 0; const from: string = genericBase(a); const to: string = genericBase(e);
+    if (from == "Promise" && to == "Promise") return this.compatible(genericArguments(a)[0],genericArguments(e)[0]) ? 1 : 0;
+    if (!dynamicType(a) && !dynamicType(e)) return -1;
+    if (to == "$dict") {
+      const value: string = genericArguments(e)[0]; if (from == "$dict") return this.compatible(genericArguments(a)[0],value) ? 1 : 0; if (from == "Map") return this.compatible(genericArguments(a)[1],value) ? 1 : 0;
+      return looseType(value) && this.objectType(a) ? 1 : 0;
+    }
+    if (from == "$dict") return to == "Map" && this.compatible(genericArguments(a)[0],genericArguments(e)[1]) ? 1 : 0;
+    if (a.endsWith("[]") && e.endsWith("[]")) return this.compatible(semanticElement(a),semanticElement(e)) ? 1 : 0;
+    if (semanticTuple(a) && e.endsWith("[]")) { for (const part of splitTypes(a.slice(1,a.length-1),",")) if (!this.compatible(part,semanticElement(e))) return 0; return 1; }
+    if (semanticTuple(a) && semanticTuple(e)) { const x: string[] = splitTypes(a.slice(1,a.length-1),","); const y: string[] = splitTypes(e.slice(1,e.length-1),","); if (x.length != y.length) return 0; for (let at: number = 0; at < x.length; at = at + 1) if (!this.compatible(x[at],y[at])) return 0; return 1; }
+    if (from == to && ["Map","Set"].includes(from)) { const x: string[] = genericArguments(a); const y: string[] = genericArguments(e); for (let at: number = 0; at < x.length; at = at + 1) if (!this.compatible(x[at],y[at])) return 0; return 1; }
+    return 0;
+  }
+  unknownUse(module: number, id: number, found: string): string {
+    const text: string = this.displayType(found); this.report(module,id,"E4213: '" + text + "' puede ser cualquier cosa: comprueba qué es antes de usarlo\nayuda: usa typeof, instanceof, Array.isArray(x), \"campo\" in x, o x as Tipo" + catalogArg("tipo",text)); return "!error";
+  }
+  // Lo que sale de una operación cuyo tipo no se sabe.
+  looseResult(module: number): string { return this.graph.modules[module].anyValues ? "any" : "unknown"; }
+  // El tipo de cada elemento al recorrerlo; "" si no se recorre.
+  dynamicItem(text: string): string {
+    const plain: string = memoryValue(text); const base: string = genericBase(plain); if (plain == "any") return "any"; if (plain.endsWith("[]") && functionClose(plain) < 0) return semanticElement(plain);
+    if (base == "Set") return genericArguments(plain)[0]; if (base == "Map") return "[" + genericArguments(plain).join(",") + "]";
+    if (semanticTuple(plain)) { let parts: string[] = []; for (const part of splitTypes(plain.slice(1,plain.length-1),",")) if (!parts.includes(part)) parts.push(part); if (parts.includes("any")) return "any"; if (parts.includes("unknown")) return "unknown"; return joinTypes(parts,"|"); }
+    return "";
+  }
+  dynamicMember(module: number, id: number, receiver: string, name: string): string {
+    const call: boolean = this.kindOf(module,id) == NodeKind.MemberCallExpression; const plain: string = memoryValue(receiver); const base: string = genericBase(plain);
+    if (base == "Optional" || splitTypes(plain,"|").length > 1) return ""; if (plain == "any") return call ? "!dyn." + name : "any"; if (looseType(plain)) return this.unknownUse(module,id,plain);
+    if (base == "$dict") {
+      const value: string = genericArguments(plain)[0]; if (!call) return value; if (value == "any" || ["hasOwnProperty","toString"].includes(name)) return "!dyn." + name;
+      if (genericBase(value) == "Optional" || functionClose(value) < 0) return this.unknownUse(module,id,value); return value;
+    }
+    if (base == "Map" || base == "Set") { if (!call && name == "size") return "number"; if (call && ["get","set","add","has","delete","clear","forEach","keys","values","entries"].includes(name)) return "!dyn." + name; }
+    else { if (!call && name == "length") return "number"; if (call && dynamicArrayMethods.includes(name)) return "!dyn." + name; }
+    this.report(module,id,"E3002: El tipo '" + this.displayType(plain) + "' no declara el miembro '" + name + "'" + catalogArg("tipo",this.displayType(plain)) + catalogArg("miembro",name)); return "!error";
+  }
+  requireDynamic(module: number, id: number, actual: string): void { if (actual != "!error") this.requireType(module,id,memoryValue(actual),"any"); }
+  // El tipo T de una función guarda (x is T) que se pasa por su nombre, o "".
+  guardTarget(module: number, id: number): string {
+    let owner: number = module; let node: number = id;
+    if (this.kindOf(module,id) == NodeKind.IdentifierExpression) { const sid: number = this.reference(module,id); if (sid < 0) return ""; const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (s.node < 0 || s.kind != "FunctionDeclaration") return ""; owner = s.module; node = s.node; }
+    else if (this.kindOf(module,id) != NodeKind.ArrowFunctionExpression) return "";
+    const predicate: string = this.attributeOf(owner,node,AttributeKind.ReturnType); return genericBase(predicate) == "$pred" ? this.annotation(owner,node,genericArguments(predicate)[1]) : "";
+  }
+  // x.metodo(…), x(…): los argumentos van con etiqueta y el resultado depende de lo que se sepa de x.
+  dynamicCall(module: number, id: number, method: string, receiver: string): string {
+    const n: rc<AstNode> = this.node(module,id); let args: number[] = []; for (const edge of n.edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
+    const plain: string = memoryValue(receiver); const base: string = genericBase(plain); const list: boolean = base == "" && plain != "any"; const reduce: boolean = list && (method == "reduce" || method == "reduceRight");
+    let element: string = "any"; let key: string = "any"; if (base == "Map") { key = genericArguments(plain)[0]; element = genericArguments(plain)[1]; } else if (base == "Set") { element = genericArguments(plain)[0]; key = element; } else if (list) element = this.dynamicItem(plain);
+    let given: string[] = ["any","any","any","any"]; let accumulator: string = ""; let found: string[] = []; const guard: string = list && args.length > 0 && (method == "filter" || method == "find") ? this.guardTarget(module,args[0]) : "";
+    if (reduce) {
+      accumulator = element; for (const attr of n.attributes) if (attr.name == AttributeKind.TypeArgument) accumulator = this.annotation(module,id,attr.value);
+      if (args.length > 1 && accumulator == element && element != "any") { const start: string = memoryValue(this.expression(module,args[1],"")); accumulator = literalType(start) ? literalKind(start) : start; }
+      given = [accumulator,element,"number",plain];
+    } else if (list) given = method == "sort" || method == "toSorted" ? [element,element] : [element,"number",plain]; else if (base == "Map" || base == "Set") given = [element,key,plain];
+    for (const arg of args) {
+      const kind: NodeKind = this.kindOf(module,arg); let context: string = "any"; if (kind == NodeKind.ArrowFunctionExpression) context = "(" + given.join(",") + ")=>" + (reduce ? accumulator : "!any");
+      else if (reduce) context = accumulator; else if (kind == NodeKind.SpreadElement) context = ""; else if (list && ["push","unshift","fill"].includes(method)) context = element;
+      else if (method == "set" && base == "Map") context = found.length == 0 ? key : element; else if (["get","has","delete","add"].includes(method) && base != "" && base != "$dict") context = key;
+      const actual: string = this.expression(module,arg,context); found.push(actual); if (actual == "!error" || kind == NodeKind.SpreadElement) continue;
+      if (context != "any" && kind != NodeKind.ArrowFunctionExpression && !this.compatible(memoryValue(actual),context)) this.requireType(module,arg,memoryValue(actual),context); else this.requireDynamic(module,arg,actual);
+    }
+    if (plain == "any" || base == "$dict") return method == "hasOwnProperty" ? "boolean" : "any";
+    if (["has","delete","some","every","includes"].includes(method)) return "boolean"; if (["clear","forEach"].includes(method)) return "void";
+    if (["indexOf","lastIndexOf","findIndex","findLastIndex","push","unshift"].includes(method)) return "number"; if (["join","toString"].includes(method)) return "string";
+    if (["get","find","findLast","at","pop","shift"].includes(method)) return guard != "" ? this.optionalOf(guard) : looseType(element) ? element : this.optionalOf(element);
+    if (base != "") return method == "keys" ? semanticArray(key) : method == "values" ? semanticArray(element) : method == "entries" ? "[" + key + "," + element + "][]" : plain;
+    if (reduce) return accumulator; if (method == "keys") return "number[]"; if (method == "entries") return "[number," + element + "][]";
+    if (method == "map" || method == "flatMap") {
+      let returned: string = found.length > 0 && functionClose(memoryValue(found[0])) >= 0 ? memoryValue(functionReturn(memoryValue(found[0]))) : "any"; if (method == "flatMap") { if (returned.endsWith("[]")) returned = semanticElement(returned); else if (semanticTuple(returned)) returned = "any"; }
+      if (literalType(returned)) returned = literalKind(returned); return semanticArray(["void","undefined","never","!never","!error"].includes(returned) ? "any" : returned);
+    }
+    if (method == "flat" || method == "concat") return semanticArray(this.looseResult(module)); return guard != "" ? semanticArray(guard) : semanticArray(element);
+  }
+  // Los nombres de una clase propia de JavaScript que valen a la derecha de instanceof con un valor dinámico.
+  dynamicClass(module: number, name: string): string {
+    const loose: string = this.looseResult(module); if (name == "Array") return semanticArray(loose); if (name == "Map") return "Map<" + loose + "," + loose + ">"; if (name == "Set") return "Set<" + loose + ">"; if (name == "Object") return "$obj"; return "";
+  }
+  // Expresiones con algún valor dinámico. "" si no lo hay: sigue la regla de siempre (lo ya comprobado está memorizado).
+  dynamicExpression(module: number, id: number, expected: string): string {
+    const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind; const loose: string = this.looseResult(module);
+    if (kind == NodeKind.AwaitExpression) { const input: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Operand),"")); if (!looseType(input)) return ""; this.awaitContext(module,id); this.forgetCalled(module,-1); return input; }
+    if (kind == NodeKind.SpreadElement) { const input: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Expression),expected)); if (input == "any") return "any[]"; return looseType(input) ? this.unknownUse(module,id,input) : ""; }
+    if (kind == NodeKind.ArrayLiteralExpression) {
+      let element: string = ""; if (looseType(expected)) element = expected == "any" ? "any" : "unknown"; const empty: boolean = bindingChild(n,EdgeRole.Elements) < 0;
+      if (expected == "" && empty && loose == "any") return "any[]"; if (expected == "") for (const edge of n.edges) if (edge.role == EdgeRole.Elements) { const item: string = memoryValue(this.expression(module,edge.node,"")); if (item == "any" || item == "any[]") element = "any"; else if (element == "" && (item == "unknown" || item == "unknown[]" || item == "$obj" || item == "$some")) element = "unknown"; }
+      if (element == "") return "";
+      for (const edge of n.edges) if (edge.role == EdgeRole.Elements) { const item: string = this.expression(module,edge.node,this.kindOf(module,edge.node) == NodeKind.SpreadElement ? "" : element); if (this.kindOf(module,edge.node) != NodeKind.SpreadElement) this.requireDynamic(module,edge.node,item); }
+      return semanticArray(element);
+    }
+    if (kind == NodeKind.ObjectLiteralExpression) {
+      let wanted: string = memoryValue(expected); if (genericBase(wanted) == "Optional") wanted = memoryValue(genericArguments(wanted)[0]); let value: string = ""; if (looseType(wanted)) value = wanted == "any" ? "any" : "unknown"; else if (genericBase(wanted) == "$dict") value = genericArguments(wanted)[0];
+      else for (const part of splitTypes(wanted,"|")) if (genericBase(part) == "$dict" && value == "") value = genericArguments(part)[0];
+      let spread: boolean = false; if (value == "") for (const edge of n.edges) if (edge.role == EdgeRole.Properties && this.kindOf(module,edge.node) == NodeKind.SpreadElement) { const source: string = this.expression(module,bindingChild(this.node(module,edge.node),EdgeRole.Expression),""); if (dynamicType(memoryValue(source))) spread = true; } else if (value == "" && loose == "any" && edge.role == EdgeRole.Properties && this.childOf(module,edge.node,EdgeRole.Index) >= 0 && this.nominalSymbol(wanted) < 0 && genericBase(wanted) != "Map") spread = true;
+      if (value == "" && !spread) return ""; if (spread) value = "any";
+      for (const edge of n.edges) if (edge.role == EdgeRole.Properties) {
+        const property: rc<AstNode> = this.node(module,edge.node); if (property.kind == NodeKind.SpreadElement) { const source: string = memoryValue(this.expression(module,bindingChild(property,EdgeRole.Expression),"")); if (source == "unknown" || primitiveType(source)) this.unknownUse(module,edge.node,source); continue; }
+        const computed: number = this.childOf(module,edge.node,EdgeRole.Index); if (computed >= 0) this.requireDynamic(module,computed,this.expression(module,computed,""));
+        const item: number = bindingChild(property,EdgeRole.Value); const actual: string = this.expression(module,item,value); if (actual == "!error") continue; if (!looseType(value) && !this.compatible(memoryValue(actual),value)) this.requireType(module,item,memoryValue(actual),value); else this.requireDynamic(module,item,actual);
+      }
+      return spread && loose == "any" ? "any" : "$dict<" + value + ">";
+    }
+    if (kind == NodeKind.CallExpression && n.get(AttributeKind.Callee) == "") {
+      const callable: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Expression),"")); if (callable == "any") return this.dynamicCall(module,id,"","any"); return looseType(callable) ? this.unknownUse(module,id,callable) : "";
+    }
+    if (kind == NodeKind.NewExpression && looseType(memoryValue(expected)) && ["Map","Set"].includes(n.get(AttributeKind.ClassName)) && this.qualifiedType(module,id,n.get(AttributeKind.ClassName)) >= 0 && this.binding.symbols[this.qualifiedType(module,id,n.get(AttributeKind.ClassName))].module < 0) {
+      for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.requireDynamic(module,edge.node,this.expression(module,edge.node,loose)); return n.get(AttributeKind.ClassName) == "Map" ? "Map<" + loose + "," + loose + ">" : "Set<" + loose + ">";
+    }
+    if (kind == NodeKind.IndexExpression) {
+      const object: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Object),"")); if (!dynamicType(object) || genericBase(object) == "Optional") return ""; const index: number = bindingChild(n,EdgeRole.Index);
+      if (looseType(object) && object != "any") return this.unknownUse(module,id,object); const found: string = this.expression(module,index,""); if (found == "!error") return found;
+      if (object == "any") { this.requireDynamic(module,index,found); return "any"; } if (genericBase(object) == "$dict") { if (!dynamicType(found) && !numericType(memoryValue(found))) this.requireType(module,index,memoryValue(found),"string"); this.requireDynamic(module,index,found); return genericArguments(object)[0]; }
+      if (semanticTuple(object)) { const key: rc<AstNode> = this.node(module,index); this.requireDynamic(module,index,found); if (key.kind == NodeKind.LiteralExpression && key.get(AttributeKind.LiteralType) == "number") { const at: number = nativeNumericLiteral(key.get(AttributeKind.Raw)).value; const parts: string[] = splitTypes(object.slice(1,object.length-1),","); if (at < parts.length && !parts[at].startsWith("...")) return parts[at]; } }
+      const item: string = this.dynamicItem(object); if (item == "" || ["Map","Set"].includes(genericBase(object)) || splitTypes(object,"|").length > 1) { this.report(module,id,"El tipo no admite índices: " + this.displayType(object)); return "!error"; }
+      if (!numericType(memoryValue(found)) && found != "any") this.requireType(module,index,memoryValue(found),"number"); this.requireDynamic(module,index,found); return item;
+    }
+    if (kind == NodeKind.UpdateExpression) { const target: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Target),"")); if (target == "any") { this.writable(module,bindingChild(n,EdgeRole.Target)); return "any"; } return looseType(target) ? this.unknownUse(module,id,target) : ""; }
+    if (kind == NodeKind.UnaryExpression) {
+      const op: string = n.get(AttributeKind.Operator); if (!["-","+","~","value!"].includes(op)) return ""; const operand: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Operand),"")); if (!looseType(operand)) return "";
+      if (op == "value!") return operand == "unknown" ? "$some" : operand; if (operand != "any") return this.unknownUse(module,id,operand); return op == "+" ? "number" : "any";
+    }
+    if (kind == NodeKind.AssignmentExpression || kind == NodeKind.CompoundAssignmentExpression) return this.dynamicAssignment(module,id);
+    if (kind == NodeKind.BinaryExpression) return this.dynamicBinary(module,id);
+    return "";
+  }
+  dynamicAssignment(module: number, id: number): string {
+    const n: rc<AstNode> = this.node(module,id); const compound: boolean = n.kind == NodeKind.CompoundAssignmentExpression; const target: number = bindingChild(n,EdgeRole.Target); const kind: NodeKind = this.kindOf(module,target); const valueId: number = bindingChild(n,EdgeRole.Value);
+    let wanted: string = "";
+    if (kind == NodeKind.IdentifierExpression) {
+      if (!compound) return ""; wanted = memoryValue(this.symbolType(this.reference(module,target),module,target)); const flow: string = memoryValue(this.flowType(this.reference(module,target),module,target)); if (!looseType(wanted)) return ""; if (wanted != "any" && looseType(flow)) return this.unknownUse(module,target,wanted);
+      this.result.files[module].types[target] = flow; this.result.files[module].states[target] = 2; this.writable(module,target); const value: string = this.expression(module,valueId,""); this.requireDynamic(module,valueId,value); this.forgetSymbol(this.reference(module,target)); return wanted;
+    }
+    if (kind != NodeKind.MemberExpression && kind != NodeKind.IndexExpression) return ""; if (this.reference(module,target) >= 0) return "";
+    const object: string = memoryValue(this.expression(module,bindingChild(this.node(module,target),EdgeRole.Object),"")); if (!dynamicType(object)) return "";
+    const route: string = this.accessPath(module,target); if (route.indexOf(".",0) >= 0) this.forgetSymbol(this.pathSymbol(route,this.ownedRoot(module,target))); wanted = this.expression(module,target,""); if (wanted == "!error") return wanted;
+    if (compound && looseType(wanted) && wanted != "any") return this.unknownUse(module,target,wanted);
+    const value: string = this.expression(module,valueId,compound ? "" : wanted); if (value == "!error") return value; if (!compound && !looseType(wanted)) { if (!this.compatible(memoryValue(value),wanted)) this.requireType(module,valueId,memoryValue(value),wanted); } this.requireDynamic(module,valueId,value);
+    this.forgetPaths(); return compound ? wanted : looseType(wanted) && value != "undefined" ? memoryValue(value) : wanted;
+  }
+  dynamicBinary(module: number, id: number): string {
+    const n: rc<AstNode> = this.node(module,id); const op: string = n.get(AttributeKind.Operator); const leftId: number = bindingChild(n,EdgeRole.Left); const rightId: number = bindingChild(n,EdgeRole.Right); if (op == "&&" || op == "||") return "";
+    if (op == "in") {
+      const container: string = memoryValue(this.expression(module,rightId,"")); if (!dynamicType(container)) return ""; if (container == "unknown" || container == "$some" || genericBase(container) == "Optional") { this.unknownUse(module,rightId,container); return "boolean"; }
+      const key: string = this.expression(module,leftId,""); this.requireDynamic(module,leftId,key); return "boolean";
+    }
+    if (op == "instanceof") {
+      const left: string = memoryValue(this.expression(module,leftId,"")); if (!dynamicType(left)) return ""; const name: string = this.attributeOf(module,rightId,AttributeKind.Name); let target: string = this.reference(module,rightId) >= 0 && this.binding.symbols[this.reference(module,rightId)].module >= 0 ? "" : this.dynamicClass(module,name);
+      if (target == "") target = this.annotation(module,rightId,name); if (!dynamicType(target) && !this.objectType(target)) { if (!target.startsWith("!")) this.report(module,rightId,"instanceof requiere una clase o un tipo primitivo como destino"); return "boolean"; }
+      this.result.files[module].types[rightId] = "class:" + target; this.result.files[module].states[rightId] = 2; return "boolean";
+    }
+    if (op == "??") {
+      const left: string = memoryValue(this.expression(module,leftId,"")); if (dynamicType(left) && !looseType(left) && genericBase(left) != "Optional") { const other: string = this.expression(module,rightId,left); if (memoryValue(other) == "any") { this.requireDynamic(module,rightId,other); return "any"; } this.requireType(module,rightId,other,left); return left; } if (!looseType(left)) return ""; const right: string = this.expression(module,rightId,left == "any" ? "any" : "unknown"); this.requireDynamic(module,rightId,right); return left == "any" ? "any" : "unknown";
+    }
+    const left: string = memoryValue(this.expression(module,leftId,"")); if (left == "i64" || left == "u64" || (!dynamicType(left) && this.operatorMethod(left,op))) return ""; const right: string = memoryValue(this.expression(module,rightId,""));
+    if (!dynamicType(left) && !dynamicType(right)) return ""; if (left == "!error" || right == "!error") return "!error";
+    if (["==","!=","===","!=="].includes(op)) { this.requireDynamic(module,leftId,left); this.requireDynamic(module,rightId,right); return "boolean"; }
+    for (const side of [leftId,rightId]) { const kind: string = side == leftId ? left : right; if (dynamicType(kind) && kind != "any") { this.unknownUse(module,side,kind); return "!error"; } this.requireDynamic(module,side,kind); }
+    if (["<",">","<=",">="].includes(op)) return "boolean"; if (op == "+") return left == "string" || right == "string" || literalKind(left) == "string" || literalKind(right) == "string" ? "string" : "any";
+    return numericType(left) || numericType(right) || literalKind(left) == "number" || literalKind(right) == "number" || op == ">>>" ? "number" : "any";
+  }
+  // La variable o la ruta que estrecha una condición: su símbolo, o -1.
+  dynamicSubject(module: number, id: number): number {
+    if (id < 0) return -1; if (this.kindOf(module,id) == NodeKind.IdentifierExpression) return this.reference(module,id);
+    const route: string = this.accessPath(module,id); return route.indexOf(".",0) < 0 ? -1 : this.pathSymbol(route,this.ownedRoot(module,id));
+  }
+  subjectType(module: number, id: number): string {
+    if (this.kindOf(module,id) == NodeKind.IdentifierExpression) return this.flowType(this.reference(module,id),module,id); const known: string = this.narrowedPath(module,id); return known != "" ? known : this.result.files[module].types[id];
+  }
+  narrowTo(module: number, id: number, found: string): void { this.narrowedSymbols.push(this.dynamicSubject(module,id)); this.narrowedTypes.push(found); }
+  // El tipo de x cuando typeof x es ese texto; "" si no se aprende nada.
+  typeofResult(current: string, tag: string): string {
+    if (["string","number","boolean","bigint","symbol"].includes(tag)) return tag; if (tag == "function") return "any"; if (tag == "object" && current == "unknown") return "Optional<$obj>"; return tag == "object" && current == "$some" ? "$obj" : "";
+  }
+  // Condiciones sobre un valor dinámico. false: no es una de ellas.
+  narrowDynamic(module: number, id: number, truth: boolean): boolean {
+    const n: rc<AstNode> = this.node(module,id); const op: string = n.get(AttributeKind.Operator);
+    if (n.kind == NodeKind.IdentifierExpression || n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) { if (this.dynamicSubject(module,id) == -1) return false; if (!truth) return false; const current: string = memoryValue(this.subjectType(module,id)); if (current == "unknown") this.narrowTo(module,id,"$some"); return looseType(current); }
+    if (n.kind == NodeKind.MemberCallExpression && n.get(AttributeKind.Method) == "isArray" && this.attributeOf(module,bindingChild(n,EdgeRole.Object),AttributeKind.Name) == "Array") {
+      const subject: number = bindingChild(n,EdgeRole.Args); if (this.dynamicSubject(module,subject) == -1) return true; let current: string = memoryValue(this.subjectType(module,subject)); if (looseType(current)) { if (truth) this.narrowTo(module,subject,semanticArray(this.looseResult(module))); return true; }
+      const absent: boolean = genericBase(current) == "Optional"; if (absent) current = genericArguments(current)[0]; let kept: string[] = []; for (const part of splitTypes(current,"|")) if ((memoryValue(part).endsWith("[]") || semanticTuple(memoryValue(part))) == truth) kept.push(part);
+      if (kept.length > 0) this.narrowTo(module,subject,absent && !truth ? "Optional<" + joinTypes(kept,"|") + ">" : joinTypes(kept,"|")); return true;
+    }
+    if (n.kind != NodeKind.BinaryExpression) return false; const left: number = bindingChild(n,EdgeRole.Left); const right: number = bindingChild(n,EdgeRole.Right);
+    if (op == "in") { if (this.dynamicSubject(module,right) == -1) return false; const current: string = memoryValue(this.subjectType(module,right)); if (looseType(current) && current != "any" && truth) this.narrowTo(module,right,"$dict<unknown>"); return true; }
+    if (op == "instanceof") {
+      if (this.dynamicSubject(module,left) == -1) return false; const current: string = memoryValue(this.subjectType(module,left)); if (!looseType(current)) return false; const target: string = this.result.files[module].types[right]; if (truth && target.startsWith("class:")) this.narrowTo(module,left,target.slice(6,target.length)); return true;
+    }
+    if (!["==","!=","===","!=="].includes(op)) return false; if (op.startsWith("!")) truth = !truth;
+    for (const side of [left,right]) {
+      const other: number = side == left ? right : left; const query: rc<AstNode> = this.node(module,side);
+      if (query.kind == NodeKind.UnaryExpression && query.get(AttributeKind.Operator) == "typeof" && this.kindOf(module,other) == NodeKind.LiteralExpression) {
+        const subject: number = bindingChild(query,EdgeRole.Operand); if (this.dynamicSubject(module,subject) == -1) return false; const current: string = memoryValue(this.subjectType(module,subject)); if (!looseType(current)) { if (this.kindOf(module,subject) == NodeKind.IdentifierExpression) return false; return true; }
+        const known: string = truth ? this.typeofResult(current,this.attributeOf(module,other,AttributeKind.Value)) : ""; if (known != "" && known != "any") this.narrowTo(module,subject,known); else if (known == "any" && current != "any") this.narrowTo(module,subject,"any"); return true;
+      }
+      if (this.dynamicSubject(module,side) == -1) continue; const current: string = memoryValue(this.subjectType(module,side)); if (!looseType(current)) continue;
+      if (this.undefinedLiteral(module,other)) { if (!truth && current == "unknown" && (n.get(AttributeKind.Form) == "loose" || this.attributeOf(module,other,AttributeKind.Name) == "null")) this.narrowTo(module,side,"$some"); return true; }
+      const value: string = memoryValue(this.result.files[module].types[other]); const plain: string = literalType(value) ? literalKind(value) : value; if (truth && current != "any" && (primitiveType(plain) || plain == "bigint") && plain != "void") this.narrowTo(module,side,plain); return true;
+    }
+    return false;
+  }
+  // switch (typeof x): dentro de cada case, x tiene ese tipo.
+  narrowTypeofClause(module: number, id: number, clause: number): void {
+    const query: rc<AstNode> = this.node(module,bindingChild(this.node(module,id),EdgeRole.Discriminant)); if (query.kind != NodeKind.UnaryExpression || query.get(AttributeKind.Operator) != "typeof") return; const subject: number = bindingChild(query,EdgeRole.Operand); if (this.dynamicSubject(module,subject) == -1) return;
+    const current: string = memoryValue(this.subjectType(module,subject)); if (!looseType(current)) return; let labels: string[] = []; let found: boolean = false; let fallback: boolean = false;
+    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Clauses && !found) {
+      if (edge.node != clause && this.endsClause(module,edge.node)) { labels = []; fallback = false; continue; } if (this.kindOf(module,edge.node) == NodeKind.DefaultClause) fallback = true;
+      for (const item of this.node(module,edge.node).edges) if (item.role == EdgeRole.Labels) labels.push(this.attributeOf(module,item.node,AttributeKind.Value)); if (edge.node == clause) found = true;
+    }
+    if (fallback || labels.length != 1) return; const known: string = this.typeofResult(current,labels[0]); if (known != "" && !(known == "any" && current == "any")) this.narrowTo(module,subject,known);
+  }
   check(): CheckResult {
     if (this.trace) progressDetail("frontend: types");
     for (const diagnostic of this.binding.diagnostics) this.result.diagnostics.push(diagnostic);
@@ -5066,6 +5337,8 @@ export class NativeChecker {
     this.result.success = this.result.diagnostics.length == 0; return this.result;
   }
 }
+const dynamicArrayMethods: string[] = ["push","pop","shift","unshift","slice","splice","concat","join","reverse","sort","toSorted","toReversed","fill","indexOf","lastIndexOf","includes","find","findLast","findIndex","findLastIndex","filter","map","flatMap","flat","forEach","some","every","reduce","reduceRight","at","keys","values","entries","toString"];
+function dynamicMention(text: string): boolean { return text.indexOf("any",0) >= 0 || text.indexOf("unknown",0) >= 0 || text.indexOf("$dict",0) >= 0 || text.indexOf("$obj",0) >= 0; }
 // Grupos con captura de una expresión regular.
 function regexpGroups(pattern: string): number {
   let count: number = 0; let inside: boolean = false;
@@ -5082,12 +5355,14 @@ function parameterToken(text: string, count: number): number {
   for (let at: number = 1; at < text.length; at = at + 1) { const digit: number = text.charCodeAt(at) - 48; if (digit < 0 || digit > 9) return -1; value = value * 10 + digit; if (value >= count) return -1; }
   return value;
 }
+// Los nombres internos de docs/any.md, como los escribe TypeScript.
+function dynamicDisplay(text: string): string { return text.split("$dict<").join("Record<string, ").split("$obj").join("object").split("$some").join("unknown"); }
 // Optional<X> se muestra como en TypeScript: "X | undefined".
 function undefinedDisplay(text: string): string {
   let result: string = text; let at: number = result.indexOf("Optional<",0);
   while (at >= 0) {
     let depth: number = 0; let end: number = -1;
-    for (let k: number = at + 8; k < result.length; k = k + 1) { const c: string = result.charAt(k); if (c == "<") depth = depth + 1; if (c == ">") { depth = depth - 1; if (depth == 0) { end = k; break; } } }
+    for (let k: number = at + 8; k < result.length; k = k + 1) { const c: string = result.charAt(k); if (c == "<") depth = depth + 1; if (c == ">" && result.charAt(k - 1) != "=") { depth = depth - 1; if (depth == 0) { end = k; break; } } }
     if (end < 0) break;
     const inner: string = result.slice(at + 9, end); const shown: string = inner.indexOf("|",0) >= 0 || inner.indexOf("=>",0) >= 0 ? "(" + inner + ")" : inner;
     result = result.slice(0, at) + shown + " | undefined" + result.slice(end + 1, result.length);
