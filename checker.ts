@@ -3971,7 +3971,7 @@ export class NativeChecker {
         valueType = genericArguments(valueType)[0];
       }
       if (!this.sharing && this.generatorMethod(module,id)) this.generatorReceiver(module,id,kind == NodeKind.MemberCallExpression);
-      else if (this.asyncInstanceMethod(module,id)) {
+      else if (!this.sharing && this.asyncInstanceMethod(module,id)) {
         // #297: la tarea guarda `this` prestado, así que solo puede vivir mientras quien llama espera.
         const parent: number = this.binding.files[module].parents[id];
         if (kind == NodeKind.MemberExpression || parent < 0 || this.kindOf(module,parent) != NodeKind.AwaitExpression) this.report(module,id,"E4204: un método async de instancia guarda 'this' prestado y hay que esperarlo en la misma expresión\nayuda: escribe 'await objeto." + (kind == NodeKind.MemberExpression ? n.get(AttributeKind.Member) : n.get(AttributeKind.Method)) + "(...)', o usa un método 'static async' que reciba lo que necesita");
