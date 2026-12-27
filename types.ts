@@ -249,3 +249,24 @@ export function genericArguments(text: string): string[] {
   const base: string = genericBase(text); if (base == "") { let empty: string[] = []; return empty; }
   return splitTypes(text.slice(base.length+1,text.length-1),",");
 }
+
+// --any y --unknown (docs/any.md). "any" y "unknown" son ellos mismos; "$obj" es `object`, "$some" un
+// unknown que no es null ni undefined, y "$dict<V>" un Record cuyos valores son V: cualquier objeto.
+export function looseType(text: string): boolean { return text == "any" || text == "unknown" || text == "$obj" || text == "$some"; }
+// ¿Se guarda como un valor con etiqueta? Los suyos, y las colecciones que los contienen: un any[]
+// puede ser en realidad un number[], y tiene que seguir siendo el mismo array.
+export function dynamicType(input: string): boolean {
+  const text: string = input; if (text.length < 3) return false;
+  if (text.indexOf("any",0) < 0 && text.indexOf("unknown",0) < 0 && text.indexOf("$obj",0) < 0 && text.indexOf("$some",0) < 0 && text.indexOf("$dict",0) < 0) return false;
+  if (looseType(text)) return true; if (functionClose(text) >= 0) return false;
+  const parts: string[] = splitTypes(text,"|"); if (parts.length > 1) { for (const part of parts) if (dynamicType(part)) return true; return false; }
+  if (literalType(text)) return false; const mode: string = memoryMode(text);
+  if (mode == "readonly" || mode == "rc" || mode == "constRc") return dynamicType(memoryInner(text)); if (mode != "") return false;
+  const plain: string = ungroupElement(text); if (plain != text) return dynamicType(plain);
+  if (text.endsWith("[]")) return dynamicType(semanticElement(text));
+  if (semanticTuple(text)) { for (const part of splitTypes(text.slice(1,text.length-1),",")) if (dynamicType(part.startsWith("...") ? part.slice(3,part.length) : part)) return true; return false; }
+  const base: string = genericBase(text); if (base == "$dict") return true;
+  if (base == "Optional") return dynamicType(genericArguments(text)[0]);
+  if (base == "Map" || base == "Set") { for (const part of genericArguments(text)) if (dynamicType(part)) return true; return false; }
+  return fixedArraySize(text) >= 0 && dynamicType(fixedArrayElement(text));
+}

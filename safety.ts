@@ -10,7 +10,7 @@ import { nativeNumericLiteral } from "./numeric";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { CheckResult, NativeCapture, BorrowLease, argumentParameter, readonlyMethodReceiver } from "./model";
-import { bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
+import { dynamicType, looseType, bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
 
 // "#12" o "#12<...>" → 12; cualquier otro tipo → -1.
 export class FlowFinding {
@@ -1127,6 +1127,8 @@ export class SafetyAnalyzer {
     }
   }
   consumeTask(module: number, id: number, state: ref<SafetyState>): void {
+    // Una promesa dentro de un any se puede esperar las veces que haga falta.
+    if (dynamicType(memoryValue(this.result.files[module].types[id]))) return;
     const root: number = this.root(module,id); this.access(module,id,root,"move");
     if (this.helper(module,id) == "move") return;
     if (this.kindOf(module,id) == NodeKind.IdentifierExpression) { if (root >= 0) this.putSlot(state,root,2); }
@@ -1629,7 +1631,7 @@ export class SafetyAnalyzer {
         if (state.exit == "") this.fieldsInitialized(m,id,state);
         // Al llegar al final, una función que devuelve T | undefined devuelve undefined, como en TypeScript.
         const promised: boolean = (n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && genericBase(functionReturn(this.result.files[m].types[id])) == "Promise"; const ending: string = promised ? genericArguments(functionReturn(this.result.files[m].types[id]))[0] : functionReturn(this.result.files[m].types[id]);
-        if (genericBase(ending) != "Optional" && this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && functionReturn(this.result.files[m].types[id]) != "never" && n.get(AttributeKind.Generator) != "true" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
+        if (genericBase(ending) != "Optional" && !looseType(ending) && this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && functionReturn(this.result.files[m].types[id]) != "never" && n.get(AttributeKind.Generator) != "true" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
       } else this.expression(m,body,state,[owner]);
   }
   definitions(modules: number[], nodes: number[], begin: number, end: number): void {
