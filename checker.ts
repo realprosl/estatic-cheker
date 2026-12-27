@@ -3227,10 +3227,32 @@ export class NativeChecker {
     return this.bytesSignature(module,id,["number"],valueType);
   }
   // #239: new WeakRef(x) con x un rc<T> da un weak<T>.
+  weakKeyAllowed(module: number, text: string): boolean {
+    const plain: string = memoryValue(text);
+    if (!this.graph.modules[module].refObjects) {
+      const keySymbol: number = this.nominalSymbol(plain);
+      return keySymbol >= 0 && this.binding.symbols[keySymbol].kind == "ClassDeclaration";
+    }
+    if (plain == "" || plain.startsWith("!") || literalType(plain) || numericType(plain) || ["number","string","boolean","void","undefined","null","bigint","symbol","never","unknown","any"].includes(plain)) return false;
+    const unionParts: string[] = splitTypes(plain,"|");
+    if (unionParts.length > 1) { for (const part of unionParts) if (!this.weakKeyAllowed(module,part)) return false; return true; }
+    const interParts: string[] = splitTypes(plain,"&");
+    if (interParts.length > 1) { for (const part of interParts) if (!this.weakKeyAllowed(module,part)) return false; return true; }
+    if (plain.endsWith("[]") || semanticTuple(plain) || functionClose(plain) >= 0) return true;
+    const base: string = genericBase(plain);
+    if (["Map","Set","WeakMap","WeakSet"].includes(base)) return true;
+    const sym: number = this.nominalSymbol(plain);
+    return sym >= 0 && ["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[sym].kind);
+  }
   weakRefConstruct(module: number, id: number): string {
     let args: number[] = []; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
     if (args.length != 1) { this.report(module,id,"new WeakRef necesita un argumento"); return "!error"; }
     const actual: string = this.expression(module,args[0],""); if (actual == "!error") return actual;
+    if (this.graph.modules[module].refObjects) {
+      if (!this.weakKeyAllowed(module,actual)) { this.report(module,args[0],"WeakRef solo apunta a un objeto o clase, no a '" + actual + "'"); return "!error"; }
+      const result: string = "weak<" + memoryValue(actual) + ">";
+      this.result.files[module].conversions[args[0]] = result; this.result.files[module].signatures[id] = "(" + actual + ")=>" + result; return result;
+    }
     if (memoryMode(actual) != "rc") { this.report(module,args[0],"WeakRef solo apunta a un rc<T>: el objeto tiene que ser compartido\nayuda: crea el objeto como rc<T> (T^)"); return "!error"; }
     const result: string = "weak<" + memoryInner(actual) + ">";
     this.result.files[module].conversions[args[0]] = result; this.result.files[module].signatures[id] = "(" + actual + ")=>" + result; return result;
@@ -3394,7 +3416,7 @@ export class NativeChecker {
     }
     // #244: w.deref() sube el weak a un rc<T> si el objeto sigue vivo.
     if (genericBase(valueType) == "weak") {
-      if (name == "deref") return "()=>Optional<rc<" + genericArguments(valueType)[0] + ">>";
+      if (name == "deref") return "()=>" + this.optionalOf(this.graph.modules[module].refObjects ? genericArguments(valueType)[0] : "rc<" + genericArguments(valueType)[0] + ">");
       if (!query) this.report(module,id,"'" + name + "' no existe en weak<T>: un weak no da acceso directo al objeto\nayuda: w.deref() devuelve un rc<T> | undefined");
       return "!error";
     }
@@ -3470,13 +3492,14 @@ export class NativeChecker {
       }
     }
     const container: string = genericBase(valueType); const parts: string[] = genericArguments(valueType);
-    // #239: WeakMap<K, V> y WeakSet<K>: claves rc<K>, sin recorrido ni size.
+    // #239: WeakMap<K, V> y WeakSet<K>: claves rc<K> (o K directo con --ref-objects), sin recorrido ni size.
     if (container == "WeakMap" || container == "WeakSet") {
-      const key: string = "rc<" + parts[0] + ">";
+      const shared: boolean = this.graph.modules[module].refObjects;
+      const key: string = shared ? parts[0] : "rc<" + parts[0] + ">";
       if (name == "has" || name == "delete") return "(" + key + ")=>boolean";
-      if (container == "WeakMap" && name == "get") return "(" + key + ")=>Optional<" + parts[1] + ">";
-      if (container == "WeakMap" && name == "set") return "(" + key + "," + parts[1] + ")=>void";
-      if (container == "WeakSet" && name == "add") return "(" + key + ")=>void";
+      if (container == "WeakMap" && name == "get") return "(" + key + ")=>" + this.optionalOf(parts[1]);
+      if (container == "WeakMap" && name == "set") return "(" + key + "," + parts[1] + ")=>" + (shared ? valueType : "void");
+      if (container == "WeakSet" && name == "add") return "(" + key + ")=>" + (shared ? valueType : "void");
       if (!query) this.report(module,id,"'" + name + "' no existe en " + container + (["size","keys","values","entries","forEach","clear"].includes(name) ? ": una colección débil no se puede recorrer" : ""));
       return "!error";
     }
@@ -4689,8 +4712,7 @@ export class NativeChecker {
       if (bytesType(valueType)) return this.bytesConstruct(module,id,valueType);
       if (["WeakMap","WeakSet"].includes(genericBase(valueType))) {
         for (const edge of n.edges) if (edge.role == EdgeRole.Args) { this.report(module,edge.node,"new " + genericBase(valueType) + "() no acepta entradas iniciales"); return "!error"; }
-        const keySymbol: number = this.nominalSymbol(genericArguments(valueType)[0]);
-        if (keySymbol < 0 || this.binding.symbols[keySymbol].kind != "ClassDeclaration") { this.report(module,id,"La clave de " + genericBase(valueType) + " tiene que ser una clase (se guarda como rc<K>)"); return "!error"; }
+        if (!this.weakKeyAllowed(module,genericArguments(valueType)[0])) { this.report(module,id,this.graph.modules[module].refObjects ? "La clave de " + genericBase(valueType) + " tiene que ser un objeto o clase" : "La clave de " + genericBase(valueType) + " tiene que ser una clase (se guarda como rc<K>)"); return "!error"; }
         this.result.files[module].signatures[id] = "()=>" + valueType; return valueType;
       }
       if (["Map","Set"].includes(genericBase(valueType))) {
