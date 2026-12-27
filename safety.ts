@@ -86,7 +86,8 @@ export class SafetyAnalyzer {
   // Para access(), que se llama en cada lectura y escritura: capturas por valor (función y
   // símbolo) y préstamos del programa por origen. Los de las llamadas en curso van detrás,
   // desde fixedLeases.
-  valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
+  // Variables que comparten su función y las closures que salen de ella: viven mientras viva alguna.
+  sharedSymbols: Set<number>; valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
   visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
@@ -98,7 +99,7 @@ export class SafetyAnalyzer {
     this.visits = 0; this.traceContracts = environment("ESTATIC_FLOW_CONTRACTS_TRACE") == "1"; this.rootModule = -1; this.deferFlow = false; this.flowFailed = false; this.bodyDeps = new Map<number,boolean>(); this.crossContracts = environment("ESTATIC_FLOW_CONTRACTS") == "2" ? 2 : environment("ESTATIC_FLOW_CONTRACTS") == "1" ? 1 : 0; this.collectFlow=false;this.findings=[];
     this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
-    this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
+    this.sharedSymbols = new Set<number>(); this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
     this.visibilityIndexed = false; this.publicSymbols = []; this.publicVisited = new Set<number>(); this.typeRefStart = []; this.typeRefs = [];
   }
   index(): void {
@@ -134,6 +135,8 @@ export class SafetyAnalyzer {
   attributeOf(module: number, id: number, name: AttributeKind): string { return this.graph.modules[module].cached.result.ast.nodes[id].get(name); }
   childOf(module: number, id: number, role: EdgeRole): number { for (const edge of this.graph.modules[module].cached.result.ast.nodes[id].edges) if (edge.role == role) return edge.node; return -1; }
   report(module: number, id: number, message: string): void {
+    // Con --ref-objects no hay préstamos de objetos: todo lo que se comparte tiene su contador.
+    if (this.graph.modules[module].refObjects) for (const code of ["E4101","E4104","E4203","E4204","E4206","E4207","E4208","E4209","E4210"]) if (message.startsWith(code)) return;
     // Durante los flujos por función, cada hallazgo se anota con la función raíz
     // (antes de deduplicar) y se publica después, agrupado por módulo (#344).
     if (this.collectFlow) { this.findings.push(new FlowFinding(module,id,message,this.rootModule)); if (this.deferFlow) return; }
@@ -301,6 +304,12 @@ export class SafetyAnalyzer {
       }
     } return false;
   }
+  // Recorrer objeto.walk(), un método generador, es recorrer el objeto: no se modifica mientras tanto.
+  generatorObject(module: number, id: number): number {
+    if (id < 0 || this.kindOf(module,id) != NodeKind.MemberCallExpression || genericBase(memoryValue(this.result.files[module].types[id])) != "Generator") return id;
+    const member: number = this.result.files[module].members[id]; if (member < 0 || this.binding.symbols[member].node < 0) return id; const method: rc<AstNode> = this.node(this.binding.symbols[member].module,this.binding.symbols[member].node);
+    return method.kind == NodeKind.ClassMethod && method.get(AttributeKind.Generator) == "true" && method.get(AttributeKind.IsStatic) != "true" ? this.childOf(module,id,EdgeRole.Object) : id;
+  }
   resolved(text: string): string {
     let value: string = text;
     for (let at: number = this.substitutions.length-1; at >= 0; at = at-1) value = replaceType(value,this.substitutions[at],this.substitutionTypes[at]);
@@ -379,11 +388,19 @@ export class SafetyAnalyzer {
       const n: rc<AstNode> = this.node(m,id); const sid: number = this.binding.files[m].declarations[id];
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
       if ((n.kind == NodeKind.ForOfStatement || n.kind == NodeKind.ForInStatement) && n.get(AttributeKind.Await) != "true") {
-        const source: number = bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target); const root: number = this.root(m,source);
+        const source: number = bindingChild(n,n.kind == NodeKind.ForOfStatement ? EdgeRole.Iterable : EdgeRole.Target); const root: number = this.root(m,this.generatorObject(m,source));
         const binding: number = bindingChild(n,EdgeRole.Binding); const bindingSymbol: number = this.binding.files[m].declarations[binding];
         if (root >= 0 && bindingSymbol >= 0) {
           let lease: BorrowLease = new BorrowLease(m,bindingSymbol,root,this.owner(this.binding.files[m].nodeScopes[id]),nodeBegin(this.node(m,bindingChild(n,EdgeRole.Body))),"constRef");
           lease.end = nodeEnd(this.node(m,bindingChild(n,EdgeRole.Body))); this.leases.push(lease);
+        }
+      }
+      // const it = objeto.walk(): el objeto está prestado hasta el último uso de it.
+      if (n.kind == NodeKind.VariableDeclaration && sid >= 0) {
+        const value: number = bindingChild(n,EdgeRole.Initializer); const object: number = value < 0 ? value : this.generatorObject(m,value); const root: number = object == value ? -1 : this.root(m,object);
+        if (root >= 0) {
+          let lease: BorrowLease = new BorrowLease(m,sid,root,this.owner(this.binding.symbols[sid].scope),nodeEnd(n),"constRef"); lease.end = lease.begin;
+          for (let at: number = 0; at < this.binding.files[m].valueTargets.length; at = at+1) if (this.binding.files[m].valueTargets[at] == sid && nodeEnd(this.node(m,at)) > lease.end) lease.end = nodeEnd(this.node(m,at)); this.leases.push(lease);
         }
       }
       if (n.kind == NodeKind.ArrayLiteralExpression || n.kind == NodeKind.ObjectProperty || n.kind == NodeKind.TernaryExpression) for (const edge of n.edges) if ([EdgeRole.Elements,EdgeRole.Value,EdgeRole.ThenBranch,EdgeRole.ElseBranch].includes(edge.role)) {
@@ -517,7 +534,7 @@ export class SafetyAnalyzer {
     return kind == "Parameter" && ["ref","rc"].includes(memoryMode(this.resolved(this.result.symbolTypes[sid])));
   }
   provenance(): void {
-    let stores: LifetimeStore[] = [];
+    let stores: LifetimeStore[] = []; let kept: Set<number> = new Set<number>();
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
       if (this.binding.files[m].nodeScopes[id] < 0) continue;
       const n: rc<AstNode> = this.node(m,id); const vertex: number = this.vertex(m,id);
@@ -624,10 +641,12 @@ export class SafetyAnalyzer {
         let argumentIndex: number = 0;
         if (!knownPush || !localPush) for (const edge of n.edges) if (edge.role == EdgeRole.Args) {
           if ((knownPush && !localPush) || this.effects.canRetain(m,id,argumentIndex)) { const pendingPush = new EscapeSite(m,edge.node,this.vertex(m,edge.node),"callback retenido o retención no demostrada"); this.escapes.push(pendingPush); }
+          if (this.effects.keepsArgument(m,id,argumentIndex)) kept.add(this.vertex(m,edge.node));
           argumentIndex = argumentIndex + 1;
         }
       }
     }
+    this.shareEscaping(stores,kept);
     let risk: number[] = []; for (let i: number = 0; i < this.nodes + this.binding.symbols.length; i = i + 1) risk.push(-1);
     let pending: number[] = []; for (const seed of this.seeds) if (risk[seed] < 0) { risk[seed] = seed; pending.push(seed); }
     for (let at: number = 0; at < pending.length; at = at + 1) for (const e of this.edges) if (e.source == pending[at] && risk[e.target] < 0) { risk[e.target] = risk[e.source]; pending.push(e.target); }
@@ -638,10 +657,90 @@ export class SafetyAnalyzer {
       let reached: number[] = [seed];
       for (let at: number = 0; at < reached.length; at = at+1) for (const edge of this.edges) if (edge.source == reached[at] && !reached.includes(edge.target)) reached.push(edge.target);
       for (const store of stores) if (reached.includes(store.vertex)) for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) {
-        const scope: number = this.binding.symbols[capture.symbol].scope;
-        if (this.owner(scope) == this.owner(store.scope) && !this.within(store.scope,scope)) this.report(store.module,store.node,"E4210: un frame o closure almacenado fuera del bloque sobrevive a una captura por referencia");
+        if (this.storedOutside(store,capture)) this.report(store.module,store.node,"E4210: un frame o closure almacenado fuera del bloque sobrevive a una captura por referencia");
       }
     }
+  }
+  // ¿Se guarda la closure fuera del bloque donde se declara lo que captura?
+  storedOutside(store: constRef<LifetimeStore>, capture: constRef<NativeCapture>): boolean {
+    const scope: number = this.binding.symbols[capture.symbol].scope; return this.owner(scope) == this.owner(store.scope) && !this.within(store.scope,scope);
+  }
+  usedAhead(capture: constRef<NativeCapture>): boolean {
+    const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; if (s.kind != "VariableDeclaration" || s.module != capture.module || this.owner(s.scope) != this.owner(this.binding.files[capture.module].nodeScopes[this.binding.files[capture.module].parents[capture.closure]])) return false;
+    const text: string = this.result.symbolTypes[capture.symbol]; if (functionClose(text) < 0 || text.includes("@")) return false;
+    return nodeBegin(this.node(capture.module,capture.closure)) < nodeEnd(this.node(s.module,s.node));
+  }
+  // Una closure que modifica lo que captura y sobrevive a la función lo comparte con ella (#534).
+  // `this` y los préstamos no se pueden compartir así: siguen siendo un error.
+  // kept: argumentos que alguien se guarda en un objeto. El objeto puede vivir más: se comparte.
+  shareEscaping(stores: constRef<LifetimeStore[]>, kept: constRef<Set<number>>): void {
+    let sites: Set<number> = new Set<number>(); for (const site of this.escapes) sites.add(site.vertex);
+    let done: Set<number> = new Set<number>();
+    for (const seed of this.seeds) {
+      if (done.has(seed)) continue; done.add(seed); let escapes: boolean = false;
+      let reached: number[] = [seed]; let seen: Set<number> = new Set<number>(); seen.add(seed);
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at]) || kept.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      let captured: number[] = []; let possible: boolean = true;
+      for (const capture of this.result.captures) if (this.vertex(capture.module,capture.closure) == seed) {
+        captured.push(capture.symbol); const text: string = this.result.symbolTypes[capture.symbol]; const kind: string = this.binding.symbols[capture.symbol].kind;
+        if ((!localBinding(kind) && kind != "Parameter") || borrowedType(text) || this.transferType(text) || text.includes("@")) possible = false;
+        if (!escapes && capture.mode == "reference") for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
+      }
+      if (escapes && possible) for (const symbol of captured) this.sharedSymbols.add(symbol);
+    }
+    // Una closure que se usa a sí misma, o a otra declarada después: al crearla su variable aún no
+    // tiene valor. Si ninguna sale de la función, la variable se vacía al terminar (scoped): así no
+    // queda el ciclo de la closure que se guarda a sí misma.
+    let scoped: Set<number> = new Set<number>();
+    for (const capture of this.result.captures) if (this.usedAhead(capture) && !this.sharedSymbols.has(capture.symbol)) { this.sharedSymbols.add(capture.symbol); scoped.add(capture.symbol); }
+    if (this.sharedSymbols.size == 0) return;
+    for (const capture of this.result.captures) if (scoped.has(capture.symbol)) {
+      let reached: number[] = [this.vertex(capture.module,capture.closure)]; let seen: Set<number> = new Set<number>(); seen.add(reached[0]); let escapes: boolean = false;
+      for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at]) || kept.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
+      for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
+      if (escapes) scoped.delete(capture.symbol);
+    }
+    for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.sharedSymbols.has(this.result.captures[c].symbol)) this.result.captures[c].mode = scoped.has(this.result.captures[c].symbol) ? "scoped" : "shared";
+    let left: number[] = [];
+    for (const seed of this.seeds) { let borrowed: boolean = false; for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) borrowed = true; if (borrowed) left.push(seed); }
+    this.seeds = left;
+  }
+  // Con --ref-objects una closure ve siempre el valor actual de lo que captura, como en JavaScript.
+  // Lo que no cambia se copia (un objeto, su referencia); lo que cambia se comparte.
+  shareObjects(): void {
+    let on: boolean = false; for (const module of this.graph.modules) if (module.refObjects) on = true; if (!on) return;
+    let assigned: Set<number> = new Set<number>(); let used: Map<number,boolean> = new Map<number,boolean>();
+    for (let m: number = 0; m < this.graph.modules.length; m = m+1) if (this.graph.modules[m].refObjects) for (let id: number = 0; id < this.result.files[m].types.length; id = id+1) {
+      const kind: NodeKind = this.kindOf(m,id); if (![NodeKind.AssignmentExpression,NodeKind.CompoundAssignmentExpression,NodeKind.UpdateExpression].includes(kind)) continue;
+      const target: number = this.childOf(m,id,EdgeRole.Target); if (this.kindOf(m,target) == NodeKind.IdentifierExpression) assigned.add(this.reference(m,target));
+    }
+    // Una closure que solo se llama y no sale de la función no necesita que su variable la sobreviva.
+    for (const reference of this.binding.references) if (reference.target >= 0 && reference.space == "value" && !reference.deferred && reference.node >= 0 && this.graph.modules[reference.module].refObjects) {
+      const kind: NodeKind = this.kindOf(reference.module,reference.node); if (kind != NodeKind.CallExpression) used.set(reference.target,true);
+    }
+    let shared: Set<number> = new Set<number>(); let kept: Set<number> = new Set<number>();
+    for (const capture of this.result.captures) if (this.graph.modules[capture.module].refObjects) {
+      const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; if (s.kind == "receiver" || s.kind == "FunctionDeclaration") continue;
+      const later: boolean = nodeBegin(this.node(capture.module,capture.closure)) < nodeEnd(this.node(s.module,s.node)) && s.kind != "Parameter";
+      if (later && capture.mode == "scoped" && !used.has(capture.symbol) && !assigned.has(capture.symbol) && this.onlyOwn(capture)) { kept.add(capture.symbol); continue; }
+      if (later || assigned.has(capture.symbol)) { if (this.immediate(capture.module,capture.closure) && !later) continue; shared.add(capture.symbol); }
+    }
+    for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.graph.modules[this.result.captures[c].module].refObjects) {
+      const symbol: number = this.result.captures[c].symbol; const receiver: boolean = this.binding.symbols[symbol].kind == "receiver";
+      if (shared.has(symbol)) { this.sharedSymbols.add(symbol); this.result.captures[c].mode = "shared"; }
+      else if (kept.has(symbol)) this.sharedSymbols.add(symbol);
+      else { this.sharedSymbols.delete(symbol); this.result.captures[c].mode = !receiver && assigned.has(symbol) ? "reference" : "value"; }
+    }
+  }
+  // La closure solo la capturan ella misma y nadie más.
+  onlyOwn(capture: constRef<NativeCapture>): boolean {
+    const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; const value: number = this.childOf(s.module,s.node,EdgeRole.Initializer); if (value != capture.closure || this.attributeOf(s.module,value,AttributeKind.IsAsync) == "true" || this.attributeOf(s.module,value,AttributeKind.Async) == "true") return false;
+    for (const other of this.result.captures) if (other.symbol == capture.symbol && other.closure != capture.closure) return false; return true;
+  }
+  // El callback escrito en xs.map(…) y los demás métodos de array: termina antes que la llamada.
+  immediate(module: number, closure: number): boolean {
+    const call: number = this.binding.files[module].parents[closure]; if (call < 0 || this.kindOf(module,closure) != NodeKind.ArrowFunctionExpression || this.kindOf(module,call) != NodeKind.MemberCallExpression) return false;
+    return this.result.files[module].members[call] < 0 && memoryValue(this.result.files[module].receivers[call]).endsWith("[]") && ["map","filter","forEach","reduce","reduceRight","some","every","find","findIndex","findLast","findLastIndex","sort","toSorted","flatMap"].includes(this.attributeOf(module,call,AttributeKind.Method));
   }
   indexVisibility(): void {
     if (this.visibilityIndexed) return; this.visibilityIndexed = true;
@@ -751,11 +850,11 @@ export class SafetyAnalyzer {
   initializeFields(module: number, id: number, state: ref<SafetyState>): void {
     for (const sid of this.constructorFields(module,id)) {
       const s = this.binding.symbols[sid]; const field: rc<AstNode> = this.node(s.module,s.node);
-      if (field.kind == NodeKind.Parameter || bindingChild(field,EdgeRole.DefaultValue) >= 0) this.putSlot(state,sid,1); else this.putSlot(state,sid,0);
+      if (field.kind == NodeKind.Parameter || bindingChild(field,EdgeRole.DefaultValue) >= 0 || field.get(AttributeKind.Type).startsWith("$fieldof$")) this.putSlot(state,sid,1); else this.putSlot(state,sid,0);
     }
   }
   fieldsInitialized(module: number, id: number, state: constRef<SafetyState>): void {
-    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1) this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
+    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1 && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) != "true") this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
   }
   constructorField(module: number, id: number): number {
     const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberExpression) return -1;
@@ -800,10 +899,12 @@ export class SafetyAnalyzer {
       let list: number[] = this.leaseOrigins.get(this.leases[at].root) ?? []; list.push(at); this.leaseOrigins.set(this.leases[at].root,list);
     }
   }
+  // Desde una closure que comparte la variable, la función que la declara puede haber terminado.
+  outlivedBy(module: number, id: number, sid: number): boolean { return this.sharedSymbols.has(sid) && this.owner(this.binding.files[module].nodeScopes[id]) != this.owner(this.binding.symbols[sid].scope); }
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
     if (sid < 0 || (this.binding.symbols[sid].module) < 0) return;
     const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
-    if (this.slot(state,sid) == 0) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
+    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
       const site: string = this.moveLines[sid] >= 0 ? " en la línea " + numberToString(this.moveLines[sid]) : "";
@@ -951,7 +1052,7 @@ export class SafetyAnalyzer {
     if (summary.invokes.length > 0 || summary.moves.length > 0 || (call.kind == NodeKind.NewExpression && summary.unknown)) return this.summaryReason(summaryId,"effects invokes="+numberToString(summary.invokes.length)+" moves="+numberToString(summary.moves.length));
     const frame: number = this.owner(this.binding.files[module].nodeScopes[id]);
     if (frame >= 0 && this.attributeOf(module,frame-this.offsets[module],AttributeKind.Name) == "constructor") {
-      for (const field of this.constructorFields(module,id)) if (this.slot(state,field) != 1) return this.summaryReason(summaryId,"constructor fields pending");
+      for (const field of this.constructorFields(module,id)) if (this.slot(state,field) != 1 && this.attributeOf(this.binding.symbols[field].module,this.binding.symbols[field].node,AttributeKind.Abstract) != "true") return this.summaryReason(summaryId,"constructor fields pending");
     }
     let parameterAt: number = -1;
     for (const input of functionParams(this.result.files[module].signatures[id])) {
@@ -994,11 +1095,13 @@ export class SafetyAnalyzer {
       const actual = this.arguments[found]; const next: number = this.directRoot(actual.module,actual.node);
       if (next == symbolic) break; symbolic = next; remaining = remaining - 1;
     }
-    for (const lease of this.leases) if (lease.end > lease.begin) {
+    // it.next() avanza el generador que tiene prestado su objeto: ese préstamo es el suyo.
+    const advanced: number = this.kindOf(module,id) == NodeKind.MemberCallExpression && this.attributeOf(module,id,AttributeKind.Method) == "next" ? this.reference(module,this.childOf(module,id,EdgeRole.Object)) : -1;
+    for (const lease of this.leases) if (lease.end > lease.begin && (advanced < 0 || lease.symbol != advanced)) {
       let live: boolean = lease.module == module && lease.owner == this.owner(this.binding.files[module].nodeScopes[id]) && (lease.begin) <= nodeBegin(this.node(module,id)) && (nodeBegin(this.node(module,id))) <= lease.end;
       for (const site of this.sites) if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= nodeBegin(this.node(site.module,site.node)) && (nodeBegin(this.node(site.module,site.node))) <= lease.end) live = true;
       if (live) {
-        const current: number = this.owner(this.binding.files[module].nodeScopes[id]); let reachable: boolean = this.owner(this.binding.symbols[lease.root].scope) < 0;
+        const current: number = this.owner(this.binding.files[module].nodeScopes[id]); let reachable: boolean = this.owner(this.binding.symbols[lease.root].scope) < 0 || this.sharedSymbols.has(lease.root);
         for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args && this.root(module,edge.node) == lease.root) reachable = true;
         for (const target of this.effects.callTargets(module,id)) if (this.effects.opaque(this.effects.summaries[target].module,this.effects.summaries[target].node)) {
           if (this.owner(this.binding.symbols[lease.root].scope) == current) reachable = true;
@@ -1222,7 +1325,9 @@ export class SafetyAnalyzer {
       if (!this.projection(module,id)) this.readPaths(module,id,state);
       if (n.get(AttributeKind.Name) == "this") {
         const parent: number = this.binding.files[module].parents[id];
-        if (parent < 0 || this.kindOf(module,parent) != NodeKind.MemberExpression) this.fieldsInitialized(module,id,state);
+        // super(…) va antes de dar valor a los campos propios.
+        const before: boolean = parent >= 0 && this.kindOf(module,parent) == NodeKind.MemberCallExpression && this.attributeOf(module,parent,AttributeKind.Method) == "$super.";
+        if (!before && (parent < 0 || this.kindOf(module,parent) != NodeKind.MemberExpression)) this.fieldsInitialized(module,id,state);
       } return;
     }
     if ((n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) && !this.projection(module,id)) this.readPaths(module,id,state);
@@ -1230,7 +1335,7 @@ export class SafetyAnalyzer {
       const field: number = this.constructorField(module,id);
       if (field >= 0 && this.slot(state,field) != 1) this.report(module,id,"Lectura de campo antes de inicializar '" + this.binding.symbols[field].name + "'");
     }
-    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id) {
+    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && (this.graph.modules[module].refObjects || this.usedAhead(c)))) {
       this.read(module,id,c.symbol,state);
       if (this.substitutions.length > 0 && (this.transferType(this.result.symbolTypes[c.symbol]) || borrowedType(this.resolved(this.result.symbolTypes[c.symbol])))) this.report(module,id,"E4209: una instancia genérica no puede ocultar captura de ownership");
     } return; }
@@ -1250,7 +1355,7 @@ export class SafetyAnalyzer {
         this.putSlot(state,field,1);
       }
       const sid: number = this.root(module,target);
-      if (sid >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression && this.slot(state,sid) == 0) this.report(module,target,"E4001: escritura antes de inicializar");
+      if (sid >= 0 && this.kindOf(module,target) == NodeKind.IdentifierExpression && this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid)) this.report(module,target,"E4001: escritura antes de inicializar");
       this.access(module,target,sid,"write");
       this.writePaths(module,target,state); this.initializePath(state,this.projectionKey(module,target));
       if (this.kindOf(module,target) == NodeKind.IdentifierExpression && sid >= 0) this.putSlot(state,sid,1);
@@ -1290,6 +1395,8 @@ export class SafetyAnalyzer {
         if (s.kind == "ClassDeclaration") for (const edge of this.node(s.module,s.node).edges) if (edge.role == EdgeRole.Fields && this.attributeOf(s.module,edge.node,AttributeKind.IsStatic) != "true") this.expression(s.module,this.childOf(s.module,edge.node,EdgeRole.DefaultValue),state,active);
       } }
       for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.expression(module,edge.node,state,active);
+      // p.then(f) se queda con la promesa, como await p.
+      if (this.effects.promiseChain(module,id)) { this.consumeTask(module,object,state); return; }
       if (this.helper(module,id) == "move") {
         const arg: number = bindingChild(n,EdgeRole.Args); const sid: number = this.root(module,arg); this.access(module,id,sid,"move");
         if (this.kindOf(module,arg) == NodeKind.IdentifierExpression) { if (sid >= 0) { this.putSlot(state,sid,2); this.moveLines[sid] = this.node(module,id).start.line; } }
@@ -1520,7 +1627,9 @@ export class SafetyAnalyzer {
       if (this.kindOf(m,body) == NodeKind.BlockStatement) {
         this.walk(m,body,state,[owner]);
         if (state.exit == "") this.fieldsInitialized(m,id,state);
-        if (this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && functionReturn(this.result.files[m].types[id]) != "never" && n.get(AttributeKind.Generator) != "true" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
+        // Al llegar al final, una función que devuelve T | undefined devuelve undefined, como en TypeScript.
+        const promised: boolean = (n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && genericBase(functionReturn(this.result.files[m].types[id])) == "Promise"; const ending: string = promised ? genericArguments(functionReturn(this.result.files[m].types[id]))[0] : functionReturn(this.result.files[m].types[id]);
+        if (genericBase(ending) != "Optional" && this.node(m,body).start.kind != ";" && (functionReturn(this.result.files[m].types[id]) != "void" && functionReturn(this.result.files[m].types[id]) != "never" && n.get(AttributeKind.Generator) != "true" && !((n.get(AttributeKind.Async) == "true" || n.get(AttributeKind.IsAsync) == "true") && functionReturn(this.result.files[m].types[id]) == "Promise<void>")) && state.exit != "return") this.report(m,id,"E3004: No todas las rutas de la función devuelven un valor\nayuda: añade un 'return' de tipo '" + functionReturn(this.result.files[m].types[id]) + "' al final, o cambia el tipo de retorno a 'void' si no debe devolver nada" + catalogArg("tipo", functionReturn(this.result.files[m].types[id])));
       } else this.expression(m,body,state,[owner]);
   }
   definitions(modules: number[], nodes: number[], begin: number, end: number): void {
@@ -1619,7 +1728,10 @@ export class SafetyAnalyzer {
     profileEnd("effects",effectsProfile);
     const provenanceProfile=profileBegin();
     if (this.trace) progressDetail("frontend: provenance and visibility");
-    this.provenance(); this.visibility(); profileEnd("provenance-visibility",provenanceProfile); if (this.trace) progressDetail("frontend: flow"); this.flow(); this.result.borrows = this.leases; return this.result;
+    this.provenance(); this.shareObjects();
+    // Lo compartido lo ven otras closures aunque solo lo lean: los efectos se rehacen contando con ello.
+    if (this.sharedSymbols.size > 0) { this.effects = new EffectAnalyzer(this.graph,this.binding,this.result); this.effects.trace = this.trace; this.effects.analyze(); this.result.files = this.effects.checked.files; this.result.effects = this.effects.summaries; }
+    this.visibility(); profileEnd("provenance-visibility",provenanceProfile); if (this.trace) progressDetail("frontend: flow"); this.flow(); this.result.borrows = this.leases; return this.result;
   }
 }
 export function validateSafety(graph: ModuleGraph, binding: BindingResult, result: ref<CheckResult>, trace: boolean = false): void {

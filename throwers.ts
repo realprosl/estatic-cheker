@@ -16,9 +16,10 @@ export function mixedModes(graph: constRef<ModuleGraph>): boolean {
   return on && off;
 }
 export class Throwers {
-  graph: ModuleGraph; binding: BindingResult; functions: Set<string>; methods: Set<string>;
+  // constructors: algún constructor puede lanzar (para super(…) y para una clase que hereda el suyo).
+  graph: ModuleGraph; binding: BindingResult; functions: Set<string>; methods: Set<string>; constructors: boolean;
   constructor(graph: ModuleGraph, binding: BindingResult) {
-    this.graph = graph; this.binding = binding; this.functions = new Set<string>(); this.methods = new Set<string>();
+    this.graph = graph; this.binding = binding; this.functions = new Set<string>(); this.methods = new Set<string>(); this.constructors = false;
     let changed: boolean = true;
     while (changed) {
       const before: number = this.length();
@@ -30,11 +31,13 @@ export class Throwers {
     }
   }
   length(): number { return this.functions.size + this.methods.size; }
+  inherited(name: string): string { return name.startsWith("$super.") ? name.slice(7,name.length) : name; }
   key(module: number, id: number): string { return numberToString(module) + ":" + numberToString(id); }
   node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
   inspect(module: number, id: number): void {
     const n: rc<AstNode> = this.node(module,id); const body: number = bindingChild(n,EdgeRole.Body); if (body < 0 || !this.throws(module,body)) return;
-    this.functions.add(this.key(module,id)); if (n.kind == NodeKind.ClassMethod && n.get(AttributeKind.Name) != "constructor") this.methods.add(n.get(AttributeKind.Name));
+    this.functions.add(this.key(module,id)); if (n.kind == NodeKind.ClassMethod && n.get(AttributeKind.Name) == "constructor") this.constructors = true;
+    if (n.kind == NodeKind.ClassMethod && n.get(AttributeKind.Name) != "constructor") this.methods.add(n.get(AttributeKind.Name));
   }
   throws(module: number, id: number): boolean {
     const n: rc<AstNode> = this.node(module,id); if (n.kind == NodeKind.ThrowStatement) return true; if (isCallableNodeKind(n.kind)) return false;
@@ -53,7 +56,8 @@ export class Throwers {
     const n: rc<AstNode> = this.node(module,id); if (selected >= 0 && selectedModule >= 0 && !this.graph.modules[selectedModule].exceptions) return false;
     if (selected >= 0 && selectedModule >= 0 && this.functions.has(this.key(selectedModule,selected))) return true;
     if (n.kind == NodeKind.MemberCallExpression) {
-      if (this.methods.has(n.get(AttributeKind.Method)) && (selected >= 0 || this.graph.modules[module].exceptions)) return true;
+      if (n.get(AttributeKind.Method) == "$super." && this.constructors) return true;
+      if (this.methods.has(this.inherited(n.get(AttributeKind.Method))) && (selected >= 0 || this.graph.modules[module].exceptions)) return true;
     }
     const symbol: number = this.binding.files[module].valueTargets[id]; if (symbol < 0 || this.binding.symbols[symbol].module < 0) return false;
     return this.declared(this.binding.symbols[symbol].module,this.binding.symbols[symbol].node);
@@ -63,6 +67,7 @@ export class Throwers {
     if (n.kind == NodeKind.VariableDeclaration) { const value: number = bindingChild(n,EdgeRole.Initializer); return value >= 0 && this.functions.has(this.key(module,value)); }
     if (n.kind != NodeKind.ClassDeclaration) return this.functions.has(this.key(module,id));
     for (const edge of n.edges) if (edge.role == EdgeRole.Methods && this.node(module,edge.node).get(AttributeKind.Name) == "constructor" && this.functions.has(this.key(module,edge.node))) return true;
+    if (this.graph.modules[module].inheritance && n.get(AttributeKind.Extends) != "" && this.constructors) return true;
     return false;
   }
 }

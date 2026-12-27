@@ -4,6 +4,7 @@ import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, AstNode, nodeBeg
 import { nativeBuiltinSignatures, BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
 import { CheckResult, EffectSummary, EffectPoint, EffectBorrow, argumentParameter } from "./model";
+import { ClassTree } from "./classes";
 import { functionParams, borrowedType, memoryMode, memoryValue, genericBase, genericArguments, splitTypes, canonicalSymbol, primitiveType } from "./types";
 
 export class EffectEdge {
@@ -45,7 +46,7 @@ function newClasses(classes: constRef<Map<number,number[]>>, declared: number): 
 const callbackMethods: string[] = ["map","filter","reduce","reduceRight","forEach","find","findIndex","findLast","findLastIndex","some","every","flatMap","sort","toSorted","andThen"];
 export class EffectAnalyzer {
   graph: ModuleGraph; binding: BindingResult; checked: CheckResult;
-  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; functionIndices: number[];
+  offsets: number[]; nodes: number; points: EffectPoint[]; summaries: EffectSummary[]; kept: number[][]; functionIndices: number[];
   edges: EffectEdge[]; calls: EffectCall[]; changed: boolean; owners: number[]; trace: boolean;
   // originIndex: número de orden de cada parámetro (los únicos orígenes posibles).
   // borrowRoots: raíz del último préstamo de cada símbolo (-1 si no tiene).
@@ -53,11 +54,11 @@ export class EffectAnalyzer {
   // Quién puede estar detrás de un método de interfaz: por nombre, los métodos de clase y las
   // funciones escritas en un literal de objeto; undecided, los nombres que además guardan una
   // función que no se sabe cuál es.
-  providers: Map<string,number[]>; undecided: Map<string,boolean>; contracts: Map<number,number[]>;
+  providers: Map<string,number[]>; undecided: Map<string,boolean>; contracts: Map<number,number[]>; tree: ClassTree;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
-    this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>();
+    this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>(); this.tree = new ClassTree(graph,binding,checked);
     this.graph = graph; this.binding = binding; this.checked = checked; this.offsets = []; this.nodes = 0;
-    this.points = []; this.summaries = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
+    this.points = []; this.summaries = []; this.kept = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
     this.originIndex = []; this.originCount = 0; this.borrowRoots = []; for (const s of binding.symbols) { this.originIndex.push(-1); this.borrowRoots.push(-1); } for (const b of checked.borrows) if (b.symbol >= 0) this.borrowRoots[b.symbol] = b.root; this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
     for (const scope of binding.scopes) this.owners.push(-2);
     for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; for (let node: number = 0; node < m.cached.result.ast.nodes.length; node = node+1) this.functionIndices.push(-1); }
@@ -79,7 +80,7 @@ export class EffectAnalyzer {
   inertValue(module: number, id: number): boolean {
     const kind: NodeKind = this.kindOf(module,id);
     if (kind == NodeKind.LiteralExpression) return true;
-    if (kind == NodeKind.IdentifierExpression) return this.attributeOf(module,id,AttributeKind.Name) == "undefined";
+    if (kind == NodeKind.IdentifierExpression) return this.attributeOf(module,id,AttributeKind.Name) == "undefined" || this.attributeOf(module,id,AttributeKind.Name) == "null";
     if (kind != NodeKind.UnaryExpression && kind != NodeKind.ArrayLiteralExpression && kind != NodeKind.ObjectLiteralExpression) return false;
     if (kind == NodeKind.UnaryExpression && !["-","+","!","~"].includes(this.attributeOf(module,id,AttributeKind.Operator))) return false;
     for (const edge of this.node(module,id).edges) {
@@ -91,6 +92,8 @@ export class EffectAnalyzer {
   helper(module: number, id: number): string {
     if (this.kindOf(module,id) != NodeKind.CallExpression) return "";
     const sid: number = this.reference(module,id);
+    // Una clase no se llama: solo Number(x), con la de estatic:number, que es la conversión.
+    if (sid >= 0 && this.binding.symbols[sid].kind == "ClassDeclaration" && this.binding.symbols[sid].name == "Number") return "Number";
     return sid >= 0 && (this.binding.symbols[sid].module) < 0 ? this.binding.symbols[sid].name : "";
   }
   owner(scope: number): number {
@@ -258,6 +261,8 @@ export class EffectAnalyzer {
   }
   // new Promise(f) llama a f en el momento y crea una tarea que, como sleep, no ejecuta nada más.
   promiseNew(module: number, id: number): boolean { return this.kindOf(module,id) == NodeKind.NewExpression && genericBase(this.checked.files[module].types[id]) == "Promise"; }
+  // p.then(f), p.catch(f), p.finally(f): como setTimeout, guarda f y la llama más tarde.
+  promiseChain(module: number, id: number): boolean { return this.kindOf(module,id) == NodeKind.MemberCallExpression && ["then","catch","finally"].includes(this.attributeOf(module,id,AttributeKind.Method)) && genericBase(memoryValue(this.receiver(module,id))) == "Promise"; }
   callbackInputs(module: number, id: number): number[] {
     const n: rc<AstNode> = this.node(module,id); let inputs: number[] = []; if (n.kind == NodeKind.NewExpression) return inputs;
     if (this.helper(module,id) == "match") return [bindingChild(n,EdgeRole.Args)];
@@ -301,6 +306,9 @@ export class EffectAnalyzer {
     if (this.helper(module,id) != "") return true;
     if (n.kind == NodeKind.NewExpression && this.checked.files[module].selected[id] < 0) return true;
     if (n.kind == NodeKind.MemberCallExpression) {
+      if (this.promiseChain(module,id)) return true;
+      // Promise.all([…]).then(f): crear la tarea no ejecuta nada más.
+      const user: number = this.binding.files[module].parents[id]; if (user >= 0 && this.receiver(module,id) == "!Promise" && this.promiseChain(module,user) && this.childOf(module,user,EdgeRole.Object) == id) return true;
       const object: number = bindingChild(n,EdgeRole.Object); const receiver: string = memoryValue(this.receiver(module,id));
       if (nativeBuiltinSignatures(receiver+"."+n.get(AttributeKind.Method)).length > 0) return true;
       return ["string","!Math","!JSON","!Date","!Object","!Array","Console"].includes(receiver) || receiver.endsWith("[]") || ["Optional","Result","Map","Set"].includes(genericBase(receiver));
@@ -377,6 +385,17 @@ export class EffectAnalyzer {
     if (this.kindOf(module,id) != NodeKind.MemberCallExpression) return false;
     const sid: number = this.member(module,id); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && this.implementers(sid).length > 0;
   }
+  // Con sus clases padre: new B() da valor también a los campos de A.
+  constructed(classes: number[]): number[] {
+    if (!this.tree.any) return classes; let result: number[] = classes;
+    for (let at: number = 0; at < result.length; at = at+1) { const above: number = this.tree.above(result[at]); if (above >= 0 && !result.includes(above)) result.push(above); } return result;
+  }
+  // Un método redefinido puede ejecutar el de cualquier hija (--inheritance).
+  overriding(module: number, id: number, result: ref<number[]>): void {
+    if (!this.tree.any || this.kindOf(module,id) != NodeKind.MemberCallExpression || this.attributeOf(module,id,AttributeKind.Method).startsWith("$super.")) return;
+    const found: Optional<number[]> = this.tree.overriders.get(this.member(module,id)); if (!found.isPresent()) return;
+    for (const sid of found.value()) { const target: number = this.functionIndex(this.binding.symbols[sid].module,this.binding.symbols[sid].node); if (target >= 0 && !result.includes(target)) result.push(target); }
+  }
   callTargets(module: number, id: number): number[] {
     let result: number[] = []; const n: rc<AstNode> = this.node(module,id);
     if (this.suspensionNode(module,id)) {
@@ -391,8 +410,9 @@ export class EffectAnalyzer {
     if (payload >= 0) return this.points[this.vertex(module,payload)].targets;
     const selected: number = this.checked.files[module].selected[id]; const selectedModule: number = this.checked.files[module].selectedModules[id];
     if (selected >= 0 && this.childOf(selectedModule,selected,EdgeRole.Body) >= 0) {
-      const summaryId: number = this.functionIndex(selectedModule,selected); if (summaryId >= 0) result.push(summaryId); return result;
+      const summaryId: number = this.functionIndex(selectedModule,selected); if (summaryId >= 0) result.push(summaryId); this.overriding(module,id,result); return result;
     }
+    if (selected >= 0) this.overriding(module,id,result);
     const sid: number = n.kind == NodeKind.MemberCallExpression ? this.member(module,id) : this.reference(module,id);
     if (sid >= 0) for (const target of this.points[this.symbol(sid)].targets) if (!result.includes(target)) result.push(target);
     if (sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && !this.implemented(this.binding.symbols[sid].module,this.binding.symbols[sid].node)) {
@@ -630,6 +650,8 @@ export class EffectAnalyzer {
     for (const c of this.checked.captures) if (c.module == this.summaries[target].module && c.closure == this.summaries[target].node && c.symbol == sid && c.mode == "value") return -1;
     return sid;
   }
+  // Un número o un texto que llega a lo que captura una closure no es algo que se pueda llamar.
+  mayHoldFunction(sid: number): boolean { let text: string = memoryValue(this.checked.symbolTypes[sid]); while (text.endsWith("[]")) text = text.slice(0,text.length-2); return !primitiveType(text); }
   retain(summaryId: number, vertex: number): void {
     if (summaryId < 0 || vertex < 0) return;
     for (const origin of this.points[vertex].origins) if (!this.summaries[summaryId].retains.includes(origin)) { this.summaries[summaryId].retains.push(origin); this.changed = true; }
@@ -642,7 +664,7 @@ export class EffectAnalyzer {
   canRetain(module: number, id: number, position: number): boolean {
     if (this.synchronousCallbacks(module,id).length > 0) return false;
     const helper: string = this.helper(module,id);
-    if ((["setTimeout","setInterval"].includes(helper) && position == 0)) return true;
+    if ((["setTimeout","setInterval"].includes(helper) && position == 0) || this.promiseChain(module,id)) return true;
     if (this.kindOf(module,id) == NodeKind.MemberCallExpression && this.receiver(module,id) == "Server" && ["get","post","put","patch","delete"].includes(this.attributeOf(module,id,AttributeKind.Method)) && position == 1) return true;
     if (this.kindOf(module,id) == NodeKind.MemberCallExpression && this.attributeOf(module,id,AttributeKind.Method) == "on" && ["ProcessReadable","ChildProcess"].includes(this.receiver(module,id)) && position == 1) return true;
     if (this.helper(module,id) == "spawn") return true;
@@ -654,6 +676,27 @@ export class EffectAnalyzer {
       if (this.asynchronous(target) && !this.summaries[target].unknown) continue;
       if ((this.summaries[target].unknown && !this.implemented(this.summaries[target].module,this.summaries[target].node)) || (position < this.summaries[target].parameters.length && this.summaries[target].retains.includes(this.summaries[target].parameters[position]))) return true;
     } return false;
+  }
+  // Las funciones que se guardan los argumentos en un objeto que les llega: this.lista.push(f), o
+  // r.lista.push(f) con un rc<R>. Aparte de retains, que es un error si la closure toma prestado algo.
+  keepArguments(): void {
+    this.kept = []; for (const summary of this.summaries) this.kept.push([]);
+    for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.checked.files[m].types.length; id = id + 1) {
+      const kind: NodeKind = this.kindOf(m,id); if (kind != NodeKind.AssignmentExpression && !(kind == NodeKind.MemberCallExpression && ["push","set","add","unshift"].includes(this.attributeOf(m,id,AttributeKind.Method)))) continue;
+      const scope: number = this.binding.files[m].nodeScopes[id]; if (scope < 0) continue; const owner: number = this.executionOwner(m,id); if (owner < 0) continue;
+      const target: number = this.childOf(m,id,kind == NodeKind.AssignmentExpression ? EdgeRole.Target : EdgeRole.Object); const root: number = this.root(m,target); if (root < 0) continue;
+      const holder: string = this.binding.symbols[root].kind; if (holder != "receiver" && !(holder == "Parameter" && ["ref","rc"].includes(memoryMode(this.checked.symbolTypes[root])))) continue;
+      for (const e of this.graph.modules[m].cached.result.ast.nodes[id].edges) if (e.role == EdgeRole.Value || e.role == EdgeRole.Args) this.keep(owner,this.vertex(m,e.node));
+    }
+    this.changed = true;
+    while (this.changed) { this.changed = false; for (const call of this.calls) if (call.owner >= 0) { let at: number = 0; for (const e of this.node(call.module,call.node).edges) if (e.role == EdgeRole.Args) { if (this.keepsArgument(call.module,call.node,at)) this.keep(call.owner,this.vertex(call.module,e.node)); at = at + 1; } } }
+  }
+  keep(owner: number, vertex: number): void { for (const origin of this.points[vertex].origins) if (this.summaries[owner].parameters.includes(origin) && !this.kept[owner].includes(origin)) { this.kept[owner].push(origin); this.changed = true; } }
+  keepsArgument(module: number, id: number, position: number): boolean {
+    if (this.kindOf(module,id) != NodeKind.CallExpression && this.kindOf(module,id) != NodeKind.MemberCallExpression) return false; if (this.synchronousCallbacks(module,id).length > 0 || this.builtin(module,id)) return false;
+    let at: number = 0; let parameter: number = position; for (const e of this.node(module,id).edges) if (e.role == EdgeRole.Args) { if (at == position) { parameter = argumentParameter(this.checked.files[module],e.node,position); break; } at = at + 1; }
+    for (const target of this.callTargets(module,id)) if (parameter >= 0 && parameter < this.summaries[target].parameters.length && this.kept[target].includes(this.summaries[target].parameters[parameter])) return true;
+    return false;
   }
   analyze(): void {
     if (this.trace) progressDetail("frontend: effects graph");
@@ -679,7 +722,7 @@ export class EffectAnalyzer {
         if (["Server","Response","Request","Timer","HttpClientResponse"].includes(receiver)) this.summaries[owner].external = true;
         if (receiver == "Console" || receiver == "!Date" || (receiver == "!Math" && this.attributeOf(m,id,AttributeKind.Method) == "random")) this.summaries[owner].external = true;
       }
-      if (kind == NodeKind.NewExpression) for (const sid of newClasses(classes,canonicalSymbol(this.checked.files[m].types[id]))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {
+      if (kind == NodeKind.NewExpression) for (const sid of this.constructed(newClasses(classes,canonicalSymbol(this.checked.files[m].types[id])))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {
         const value: number = this.childOf(this.binding.symbols[sid].module,e.node,EdgeRole.DefaultValue); if (value >= 0 && !this.inertValue(this.binding.symbols[sid].module,value)) this.summaries[owner].unknown = true;
       }
       if (kind == NodeKind.IdentifierExpression || kind == NodeKind.CallExpression) {
@@ -710,7 +753,7 @@ export class EffectAnalyzer {
       }
     }
     for (const call of this.calls) if (call.owner >= 0 && !this.builtin(call.module,call.node)) {
-      for (const origin of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(origin) && !this.summaries[call.owner].invokes.includes(origin)) this.summaries[call.owner].invokes.push(origin);
+      for (const origin of this.callOrigins(call.module,call.node)) if (this.mayHoldFunction(origin) && this.summaries[call.owner].parameters.includes(origin) && !this.summaries[call.owner].invokes.includes(origin)) this.summaries[call.owner].invokes.push(origin);
       for (const callback of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(callback)) for (const parameter of this.summaries[call.owner].parameters) if (borrowedType(this.checked.symbolTypes[parameter])) this.obligation(call.owner,call.node,callback,parameter,memoryMode(this.checked.symbolTypes[parameter]));
       if (this.arrayCallback(call.module,call.node) >= 0) for (const callback of this.callOrigins(call.module,call.node)) if (this.summaries[call.owner].parameters.includes(callback)) this.obligation(call.owner,call.node,callback,this.root(call.module,this.childOf(call.module,call.node,EdgeRole.Object)),"constRef");
       const targets: number[] = this.executionTargets(call.module,call.node);
@@ -778,6 +821,7 @@ export class EffectAnalyzer {
       for (let at: number = 0; at < pending.length; at = at + 1) { const target: number = pending[at]; if (target == start) this.summaries[start].recursive = true; if (!seen.includes(target)) { seen.push(target); for (const next of this.summaries[target].callees) pending.push(next); } }
 
     }
+    this.keepArguments();
     profileEnd("effect-summaries",summariesProfile,"functions="+numberToString(this.summaries.length)+" calls="+numberToString(this.calls.length));
   }
 }

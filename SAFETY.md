@@ -95,6 +95,13 @@ Capturar préstamos u owners sin lifetime demostrado produce E4209. Las funcione
 nombradas anidadas conservan su entorno por identidad de símbolo. This se captura
 por referencia para uso local; su transporte fuera del ámbito produce E4210.
 
+Si la closure modifica lo que captura y sale de su función, y todo lo que captura son
+variables o parámetros por valor, esas variables pasan a modo `shared` en todas las closures
+que las usan: viven en una celda con contador. `scoped` es lo mismo para una closure que se
+usa a sí misma (o a otra posterior) sin salir de la función. Con `this` o préstamos entre lo
+capturado se mantiene E4210. El lowering pasa a `shared` las que chocarían como préstamos
+exclusivos (`shareConflicting`).
+
 Un grafo de procedencia separado enlaza variables, aliases, asignaciones,
 condicionales, capturas transitivas, literales de arrays/tuplas/objetos, push,
 índices y campos bajo su raíz. Una worklist propaga el origen de riesgo hasta
