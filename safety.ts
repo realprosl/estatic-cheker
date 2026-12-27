@@ -492,7 +492,7 @@ export class SafetyAnalyzer {
   }
   mutating(module: number, id: number): boolean {
     const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberCallExpression) return false;
-    if (["push","pop","sort","shift","unshift","reverse","fill","splice"].includes(n.get(AttributeKind.Method))) return true;
+    if (["push","pop","sort","shift","unshift","reverse","fill","splice","setLength"].includes(n.get(AttributeKind.Method))) return true;
     if (n.get(AttributeKind.Method) == "take" && genericBase(memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)])) == "Optional") return true;
     if (["Map","Set"].includes(genericBase(memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)])))) return ["set","add","delete","clear"].includes(n.get(AttributeKind.Method));
     const target: number = this.result.files[module].selected[id]; const targetModule: number = this.result.files[module].selectedModules[id];
@@ -772,6 +772,8 @@ export class SafetyAnalyzer {
     }
   }
   publicType(module: number, id: number, text: string): void {
+    // En código de Node, como en TypeScript: lo exportado puede usar tipos que no se exportan.
+    if (module >= 0 && module < this.graph.modules.length && this.graph.modules[module].refObjects) return;
     for (let at: number = 0; at < text.length; at = at + 1) if (text.charAt(at) == "#") {
       let sid: number = 0; at = at + 1;
       while (at < text.length && text.charCodeAt(at) >= 48 && text.charCodeAt(at) <= 57) { sid = sid * 10 + text.charCodeAt(at) - 48; at = at + 1; }

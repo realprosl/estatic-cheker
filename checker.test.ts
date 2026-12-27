@@ -1024,7 +1024,7 @@ for(const [name,source] of Object.entries({
  classKey:box+'let m=new Map<Box,number>();',
  ownerValue:box+'let m=new Map<string,ptr<Box>>();let p:ptr<Box> = new Box();m.set("s",p);',
 }))test(`native Map/Set rejects ${name}`,()=>run(fixture(source),1));
-test('native readonly collection properties cannot be assigned',()=>error('let a=[1,2];a.length=1;',/readonly/));
+test('native readonly collection properties cannot be assigned',()=>{check('let a=[1,2];a.length=1;');error('let a:readonly number[]=[1,2];a.length=1;',/readonly/);error('let a="ab";a.length=1;',/readonly/);});
 for(const [name,source] of Object.entries({
  direct:'class C{readonly x:number;constructor(){this.x=1;}}const c=new C();print(c.x);',
  branches:'class C{readonly x:number;constructor(b:boolean){if(b)this.x=1;else this.x=2;}}const c=new C(true);',
@@ -2115,8 +2115,11 @@ test('frontend closure for await consumes the task collection',()=>error(ownedAs
 
 for(const source of [
  'function f(x?:number):number{return optionalValueOr(x,0);}const g=f;print(g());',
- 'function f(x:number=1):number{return x;}const g=f;print(g());',
  'const g=(x:number=1):number=>x;print(g());',
+])test(`frontend closure function values admit missing optional arguments ${source.length}`,()=>check(source));
+for(const source of [
+ 'function f(x:number=1):number{return x;}const g=f;print(g());',
+ 'const g=(x:number):number=>x;print(g());',
 ])test(`frontend closure function values keep required callable arity ${source.length}`,()=>error(source,/Aridad incorrecta/));
 
 for(const [name,source] of Object.entries({

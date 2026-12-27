@@ -96,6 +96,8 @@ export function escapeLiteralValue(value: string): string {
     if (c == "\\") result = result + "\\\\";
     else if (c == "|") result = result + "\\|";
     else if (c == "=") result = result + "\\=";
+    // Los signos con los que se leen los tipos ("<", ",", "[]"…) van como una letra: nadie los confunde con un tipo.
+    else if ("<>()[],&#@".includes(c, 0)) result = result + "\\" + "lgocbdmaht".charAt("<>()[],&#@".indexOf(c, 0));
     else result = result + c;
   }
   return result;
@@ -107,6 +109,7 @@ export function unescapeLiteralValue(value: string): string {
     if (c == "\\" && at + 1 < value.length) {
       const next: string = value.charAt(at + 1);
       if (next == "\\" || next == "|" || next == "=") { result = result + next; at = at + 1; continue; }
+      const coded: number = "lgocbdmaht".indexOf(next, 0); if (coded >= 0) { result = result + "<>()[],&#@".charAt(coded); at = at + 1; continue; }
     }
     result = result + c;
   }

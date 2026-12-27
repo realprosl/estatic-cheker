@@ -1,6 +1,6 @@
-import { decodeEscapes } from "../lexer/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, nodeBegin, AstNode } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
+import { decodeEscapes } from "../lexer/index";
 import { BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { diagnosticAt, SourceDiagnostic, quoteSource } from "../diag/index";
 import { CheckResult, argumentParameter } from "./model";
