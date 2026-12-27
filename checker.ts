@@ -1743,7 +1743,7 @@ export class NativeChecker {
       if (this.kindOf(module,node) == NodeKind.ObjectLiteralExpression && this.attributeOf(module,node,AttributeKind.DeclaredType) != "") return this.annotation(module,node,this.attributeOf(module,node,AttributeKind.DeclaredType));
       let valueType: string = this.expression(module,node,"");
       // { title: s } con s: constRef<string> guarda una copia, no el préstamo (#503).
-      if (borrowedType(valueType)) valueType = memoryInner(valueType);
+      if (borrowedType(valueType)) valueType = memoryInner(valueType); if (valueType == "undefined" && this.graph.modules[module].anyValues) valueType = "any";
       return literalType(valueType) ? literalKind(valueType) : valueType; }
     const generic: number = text.indexOf("<",0);
     if (generic > 0 && text.endsWith(">")) {
@@ -2422,6 +2422,7 @@ export class NativeChecker {
       if (method == "race" || method == "any") context = "Promise<" + awaited + ">[]";
     }
     const input: string = memoryValue(this.expression(module,args[0],context));
+    if (this.dynamics && dynamicType(input)) { this.requireDynamic(module,args[0],input); return method == "race" || method == "any" ? "Promise<any>" : "Promise<any[]>"; }
     if (!input.endsWith("[]") || genericBase(semanticElement(input)) != "Promise") { this.report(module,args[0],"Promise." + method + " requiere Promise<T>[]"); return "!error"; }
     const element: string = genericArguments(semanticElement(input))[0];
     let result: string = element;
@@ -5118,7 +5119,9 @@ export class NativeChecker {
     else { if (!call && name == "length") return "number"; if (call && dynamicArrayMethods.includes(name)) return "!dyn." + name; }
     this.report(module,id,"E3002: El tipo '" + this.displayType(plain) + "' no declara el miembro '" + name + "'" + catalogArg("tipo",this.displayType(plain)) + catalogArg("miembro",name)); return "!error";
   }
-  requireDynamic(module: number, id: number, actual: string): void { if (actual != "!error") this.requireType(module,id,memoryValue(actual),"any"); }
+  requireDynamic(module: number, id: number, actual: string): void {
+    if (functionClose(memoryValue(actual)) >= 0 && this.kindOf(module,id) == NodeKind.MemberExpression && this.result.files[module].receivers[id].startsWith("!")) { this.report(module,id,"Un método de " + this.result.files[module].receivers[id].slice(1,this.result.files[module].receivers[id].length) + " no se puede usar como valor\nayuda: escribe una flecha, por ejemplo (a: number, b: number) => Math.max(a, b)"); return; }
+    if (actual != "!error") this.requireType(module,id,memoryValue(actual),"any"); }
   // El tipo T de una función guarda (x is T) que se pasa por su nombre, o "".
   guardTarget(module: number, id: number): string {
     let owner: number = module; let node: number = id;
@@ -5152,7 +5155,7 @@ export class NativeChecker {
     if (reduce) return accumulator; if (method == "keys") return "number[]"; if (method == "entries") return "[number," + element + "][]";
     if (method == "map" || method == "flatMap") {
       let returned: string = found.length > 0 && functionClose(memoryValue(found[0])) >= 0 ? memoryValue(functionReturn(memoryValue(found[0]))) : "any"; if (method == "flatMap") { if (returned.endsWith("[]")) returned = semanticElement(returned); else if (semanticTuple(returned)) returned = "any"; }
-      if (literalType(returned)) returned = literalKind(returned); return semanticArray(["void","undefined","never","!never","!error"].includes(returned) ? "any" : returned);
+      if (literalType(returned)) returned = literalKind(returned); if (genericBase(returned) == "Promise") return "any[]"; return semanticArray(["void","undefined","never","!never","!error"].includes(returned) ? "any" : returned);
     }
     if (method == "flat" || method == "concat") return semanticArray(this.looseResult(module)); return guard != "" ? semanticArray(guard) : semanticArray(element);
   }
