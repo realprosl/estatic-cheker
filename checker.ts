@@ -1540,7 +1540,7 @@ export class NativeChecker {
   // Lo que puede quedar de un valor cuando es falso: "" si nunca lo es (objetos, arrays, funciones).
   falsyType(text: string): string {
     const plain: string = memoryValue(text); let parts: string[] = [];
-    if (genericBase(plain) == "Optional") return "Optional<" + this.falsyType(genericArguments(plain)[0]) + ">";
+    if (genericBase(plain) == "Optional") { const inner: string = this.falsyType(genericArguments(plain)[0]); return inner == "" ? "undefined" : "Optional<" + inner + ">"; }
     for (const part of splitTypes(plain,"|")) {
       const owner: number = this.nominalSymbol(part);
       if (literalType(part)) { if (!this.truthyLiteral(part)) parts.push(part); }
