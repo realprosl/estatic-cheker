@@ -499,6 +499,7 @@ export class NativeChecker {
     return this.compatible(actual,memoryInner(expected));
   }
   requireType(module: number, id: number, actual: string, expected: string): void {
+    if (this.dynamics && id >= 0 && looseType(expected) && functionClose(memoryValue(actual)) >= 0 && this.kindOf(module,id) == NodeKind.MemberExpression && this.result.files[module].receivers[id].startsWith("!")) { this.report(module,id,"Un método de " + this.result.files[module].receivers[id].slice(1,this.result.files[module].receivers[id].length) + " no se puede usar como valor\nayuda: escribe una flecha, por ejemplo (a: number, b: number) => Math.max(a, b)"); return; }
     if (borrowedType(actual) && this.transferType(expected)) this.report(module,id,"E4101: una vista prestada no puede copiarse como owner");
     this.literalRange(module,id,expected);
     if (this.literalMismatch(module,id,actual,expected)) return;
@@ -5149,7 +5150,6 @@ export class NativeChecker {
     this.report(module,id,"E3002: El tipo '" + this.displayType(plain) + "' no declara el miembro '" + name + "'" + catalogArg("tipo",this.displayType(plain)) + catalogArg("miembro",name)); return "!error";
   }
   requireDynamic(module: number, id: number, actual: string): void {
-    if (functionClose(memoryValue(actual)) >= 0 && this.kindOf(module,id) == NodeKind.MemberExpression && this.result.files[module].receivers[id].startsWith("!")) { this.report(module,id,"Un método de " + this.result.files[module].receivers[id].slice(1,this.result.files[module].receivers[id].length) + " no se puede usar como valor\nayuda: escribe una flecha, por ejemplo (a: number, b: number) => Math.max(a, b)"); return; }
     if (actual != "!error") this.requireType(module,id,memoryValue(actual),"any"); }
   // El tipo T de una función guarda (x is T) que se pasa por su nombre, o "".
   guardTarget(module: number, id: number): string {
