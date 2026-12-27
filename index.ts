@@ -1,6 +1,7 @@
 // API pública de compiler/checker/ (#177): lo único que pueden importar las demás capas.
 // Generado a partir de los imports reales; añade aquí lo que otra capa necesite.
 
+export { ClassTree } from "./classes";
 export { NativeComptime } from "./comptime";
 export { constantIntegerText } from "./constant";
 export { analyzeProject } from "./expansion";
