@@ -2512,3 +2512,30 @@ for(const[name,source]of Object.entries({
 }))test(`una closure que sale no puede llevarse ${name}`,()=>error(source,/E4210/));
 test('una closure que se usa a sí misma no se guarda si no sale de la función',()=>{const g=check('function f():number{const fact=(n:number):number=>n<=1?1:n*fact(n-1);return fact(5);}');assert.deepEqual(g.captures.map((c:any)=>c.mode),['scoped']);});
 test('una variable de una closure no se lee antes de declararse',()=>error('function f():void{print(x);const x=1;const g=():void=>{print(x);};g();}',/E4001/));
+test('checker: operador no definido en clase nombra la clase y el operador (#490)',()=>{
+ const files={'v.ts':'export class V { x: number; constructor(x: number) { this.x = x; } "+"(o: constRef<V>): V { return new V(this.x + o.x); } }'};
+ const g=error('import { V } from "./v"; const a: V = new V(1); const c: V = a - a;',/La clase 'V' no define el operador '-'/ ,files);
+ for(const d of g.diagnostics)assert.doesNotMatch(d.message,/#\d+/);
+ const u=error('import { V } from "./v"; const a: V = new V(1); const c: V = -a;',/La clase 'V' no define el operador '-'/ ,files);
+ for(const d of u.diagnostics)assert.doesNotMatch(d.message,/#\d+/);
+ const iface=error('const o = { x: 1 }; const n = o - 1;',/Operador numérico sobre '\{ x: number \}'/);
+ for(const d of iface.diagnostics)assert.doesNotMatch(d.message,/#\d+/);
+});
+test('checker: valor por defecto al desestructurar un campo ausente (#498)',()=>{
+ const g=check('const { a, b = 2 } = { a: 1 }; print(a + b);');
+ for(const [name,type] of [['a','number'],['b','number']]){const sid=g.binding.symbols.findIndex((s:any)=>s.name===name);assert.equal(g.symbolTypes[sid],type);}
+ check('const { a, b: texto = "ok", c = a + 1 } = { a: 1 }; print(texto, c);');
+ check('interface I { a: number; } const o: I = { a: 1 }; const { a, b = 2 } = o; print(a + b);');
+ error('const { a, b } = { a: 1 };',/no declara el miembro 'b'/);
+ error('const { b = 2 } = 1;',/no declara el miembro 'b'/);
+ constantNumberResult('const { a, b = 2 } = { a: 1 }; return a + b;',3);
+});
+test('checker: comptime decodifica escapes en template literals (#500)',()=>{
+ const g=check('const s = comptime((): string => { return `a\\x1b[0m`; }); print(s);');
+ assert.equal(nativeConstants(g).at(-1).value,'a\x1b[0m');
+ const h=check('const s = comptime((): string => { const v = "ok"; return `${v}\\n\\t\\u0041\\x1b[0m`; }); print(s);');
+ assert.equal(nativeConstants(h).at(-1).value,'ok\n\tA\x1b[0m');
+});
+test('checker: identificadores Unicode (#492)',()=>{
+ check('interface Año { número: number; } const año: Año = { número: 2026 }; function función(entrada: Año): number { return entrada.número; } print(función(año));');
+});
