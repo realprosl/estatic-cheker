@@ -1240,7 +1240,10 @@ export class NativeChecker {
       const source: number = bindingChild(n,EdgeRole.Left); if (this.kindOf(module,source) != NodeKind.IdentifierExpression) return;
       const sid: number = this.reference(module,source); const receiver: string = this.result.files[module].types[bindingChild(n,EdgeRole.Right)]; const target: string = receiver.slice(6,receiver.length); const nominal: number = this.nominalSymbol(target);
       let parts: string[] = [];
-      for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && (this.nominalSymbol(value) == nominal || (this.hierarchy && this.derives(value,nominal))));
+      let known: string = this.flowType(sid,module,id);
+      // x: Animal | undefined: si es un Dog, está; si no, sigue pudiendo faltar.
+      if (this.sharing && genericBase(known) == "Optional" && nominal >= 0) { if (!truth) return; known = genericArguments(known)[0]; }
+      for (const part of splitTypes(known,"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && (this.nominalSymbol(value) == nominal || (this.hierarchy && this.derives(value,nominal))));
         // De una interfaz se pasa a la clase; si no lo es, sigue siendo la interfaz. instanceof Error es siempre cierto.
         if (!matches && value != "" && this.dynamicInterface(target) && this.compatible(value,target)) { if (truth) parts.push(part); }
         else if (!matches && nominal >= 0 && (this.remembersClass(value) || (this.hierarchy && this.nominalSymbol(value) >= 0 && this.derives(target,this.nominalSymbol(value)))) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
@@ -3105,6 +3108,10 @@ export class NativeChecker {
       sid = this.result.files[module].members[id];
       const object: number = bindingChild(n,EdgeRole.Object);
       const receiver: string = memoryValue(this.result.files[module].types[object]);
+      if (this.hierarchy && sid >= 0 && receiver.startsWith("class:") && this.binding.symbols[sid].kind == "ClassField" && this.binding.symbols[sid].scope >= 0) {
+        const holder: number = this.binding.files[this.binding.symbols[sid].module].declarations[this.binding.scopes[this.binding.symbols[sid].scope].node];
+        if (holder >= 0 && holder != this.nominalSymbol(receiver.slice(6,receiver.length))) this.report(module,id,"E4506: '" + n.get(AttributeKind.Member) + "' es static en '" + this.displayType(this.nominal(holder)) + "': cambiarlo desde una hija crearía otro en JavaScript\nayuda: escribe " + this.displayType(this.nominal(holder)) + "." + n.get(AttributeKind.Member));
+      }
       if (genericBase(receiver) == "Result" && ["kind","ok"].includes(n.get(AttributeKind.Member))) this.report(module,id,"El discriminador de Result es inmutable");
       const owner: number = this.nominalSymbol(receiver);
       if (owner >= 0 && this.binding.symbols[owner].kind == "UnionDeclaration") {
