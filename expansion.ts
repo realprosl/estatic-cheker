@@ -67,9 +67,9 @@ export class NativeExpansion {
     let output: string = ""; let at: number = 0;
     while (at < text.length) {
       const code: number = text.charCodeAt(at);
-      if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36) {
+      if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36 || code >= 128) {
         const begin: number = at; at = at+1;
-        while (at < text.length) { const c: number = text.charCodeAt(at); if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36)) break; at = at+1; }
+        while (at < text.length) { const c: number = text.charCodeAt(at); if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 36 || c >= 128)) break; at = at+1; }
         const word: string = text.slice(begin,at); let emitted: string = word;
         for (let p: number = 0; p < names.length; p = p+1) if (word == names[p]) emitted = replacements[p]; output = output+emitted;
       } else { output = output+text.charAt(at); at = at+1; }
@@ -201,7 +201,7 @@ export function analyzeProject(graph: ModuleGraph, trace: boolean = false): Fron
   // Partial/Pick/Omit/Required y { a, ...resto }: sus campos, antes de enlazar.
   const derivedProfile = profileBegin(); const expanded: ModuleGraph = expandDerivedTypes(generated); profileEnd("derived-types",derivedProfile);
   const bindingProfile = profileBegin(); const binding: BindingResult = bindProject(expanded); profileEnd("binding",bindingProfile);
-  let checker: NativeChecker = new NativeChecker(expanded,binding); const checked: CheckResult = finishCheck(checker,trace);
+  let checker: NativeChecker = new NativeChecker(expanded,binding); const checked: CheckResult = finishCheck(checker,expanded,binding,trace);
   // Si el checker ha añadido nodos, el resto del compilador trabaja con su árbol.
   return checker.patched ? new FrontendProject(checker.graph,checker.binding,checked) : new FrontendProject(expanded,binding,checked);
 }
