@@ -3994,7 +3994,7 @@ export class NativeChecker {
       else if (raw == "Map" && rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "builtin-type" && bindingChild(n,EdgeRole.Args) >= 0) { valueType = this.entriesType(module,id,bindingChild(n,EdgeRole.Args)); if (valueType == "!error") return valueType; }
       else if (raw == "Set" && rawSymbol >= 0 && this.binding.symbols[rawSymbol].kind == "builtin-type" && bindingChild(n,EdgeRole.Args) >= 0) {
         // new Set([1, 2]): el tipo sale de la lista.
-        const list: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Args),"")); if (list == "!error") return list;
+        let list: string = memoryValue(this.expression(module,bindingChild(n,EdgeRole.Args),"")); if (list == "!error") return list; const listed: string = this.iterableArray(list); if (listed != "" && list != "string") list = listed;
         if (!list.endsWith("[]")) { this.report(module,id,"new Set(…) necesita un array\nayuda: escribe new Set<Tipo>()"); return "!error"; }
         valueType = "Set<" + (literalType(semanticElement(list)) ? literalKind(semanticElement(list)) : semanticElement(list)) + ">";
       }
