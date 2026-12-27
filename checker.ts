@@ -2952,7 +2952,7 @@ export class NativeChecker {
   // ese método muta: un getter encadenado no invalida al receptor.
   // ¿Se usa el resultado de m.keys() como iterador? m.keys().next(), o const it = m.keys() con un it.next().
   cursor(module: number, id: number): boolean {
-    if (id < 0 || this.sharing || this.kindOf(module,id) != NodeKind.MemberCallExpression) return false; const parent: number = this.binding.files[module].parents[id]; if (parent < 0) return false; const user: rc<AstNode> = this.node(module,parent);
+    if (id < 0 || this.kindOf(module,id) != NodeKind.MemberCallExpression || (this.sharing && this.attributeOf(module,id,AttributeKind.Method) == "entries")) return false; const parent: number = this.binding.files[module].parents[id]; if (parent < 0) return false; const user: rc<AstNode> = this.node(module,parent);
     if (user.kind == NodeKind.MemberCallExpression) return user.get(AttributeKind.Method) == "next" && bindingChild(user,EdgeRole.Object) == id;
     if (user.kind != NodeKind.VariableDeclaration || user.get(AttributeKind.DeclaredType) != "" || user.get(AttributeKind.Pattern) != "" || bindingChild(user,EdgeRole.Initializer) != id) return false;
     if (!this.steppedReady) {
@@ -2962,6 +2962,14 @@ export class NativeChecker {
       }
     }
     return this.stepped.has(this.binding.files[module].declarations[parent]);
+  }
+  // Con --ref-objects, r[k] donde hace falta un V (r[k].push(x), const n: number = r[k]) es un V, como en
+  // TypeScript; si la clave no está, termina con un mensaje, igual que lista[i].
+  presentEntry(module: number, id: number, expected: string, value: string): boolean {
+    if (!this.sharing || genericBase(value) == "Optional" || splitTypes(value,"|").includes("undefined")) return false;
+    const plain: string = memoryValue(expected); if (plain != "" && plain == value) return true;
+    const parent: number = this.binding.files[module].parents[id]; if (parent < 0) return false; const user: rc<AstNode> = this.node(module,parent);
+    return [NodeKind.MemberExpression,NodeKind.MemberCallExpression,NodeKind.IndexExpression].includes(user.kind) && user.get(AttributeKind.Optional) != "true" && bindingChild(user,EdgeRole.Object) == id;
   }
   siblingMethod(s: rc<BindingSymbol>, name: string): number {
     if (name == "") return -1;
@@ -4287,6 +4295,12 @@ export class NativeChecker {
       if (items.length == 0) { this.report(module,id,"Un array vacío requiere anotación"); return "!error"; }
       let same: boolean = true; for (const item of items) if (item != items[0]) same = false;
       if (same) return semanticArray(items[0]);
+      // [p.sku, p.price].join(";"): al llamar a un método es un (string | number)[], no una tupla.
+      const user: number = this.binding.files[module].parents[id];
+      if (knownLength && user >= 0 && this.kindOf(module,user) == NodeKind.MemberCallExpression && bindingChild(this.node(module,user),EdgeRole.Object) == id) {
+        let kinds: string[] = []; for (const item of items) for (const part of splitTypes(memoryValue(item),"|")) { const one: string = literalType(part) ? literalKind(part) : part; if (!kinds.includes(one)) kinds.push(one); }
+        const mixed: string = kinds.length == 1 ? semanticArray(kinds[0]) : semanticArray(joinTypes(kinds,"|")); if (!mixed.includes("undefined") && !mixed.includes("Optional<")) return mixed;
+      }
       if (!knownLength) { this.report(module,id,"Un spread heterogéneo requiere anotación del array"); return "!error"; }
       return "[" + items.join(",") + "]";
     }
@@ -4302,6 +4316,7 @@ export class NativeChecker {
         this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">";
       }
       // Record<K, V> (un Map ordenado): r[k] es V | undefined.
+      if (genericBase(object) == "Map" && this.presentEntry(module,id,expected,genericArguments(object)[1])) { const parts: string[] = genericArguments(object); this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return parts[1]; }
       if (genericBase(object) == "Map") { const parts: string[] = genericArguments(object); this.requireType(module,indexId,this.expression(module,indexId,parts[0]),parts[0]); return "Optional<" + parts[1] + ">"; }
       // #457: un índice entero se queda como entero; convertirlo a number lo hacía
       // pasar por double antes de llegar a size_t (más del doble de lento en bucles).
