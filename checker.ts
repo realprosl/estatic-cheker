@@ -5117,7 +5117,9 @@ return valueType;
       if (kind == NodeKind.SatisfiesExpression && loose) return actual;
       if (kind == NodeKind.SatisfiesExpression) {
         this.literalRange(module,bindingChild(n,EdgeRole.Operand),valueType);
-        if (!this.compatible(actual,valueType)) this.report(module,id,"Tipo incompatible en satisfies");
+        let fits: boolean = this.compatible(actual,valueType);
+        if (!fits && genericBase(valueType) == "Map" && genericArguments(valueType)[0] == "string" && this.nominalSymbol(memoryValue(actual)) >= 0) { let names: string[] = []; let types: string[] = []; let optionals: boolean[] = []; this.shapeFields(module,id,memoryValue(actual),names,types,optionals); fits = true; for (const part of types) if (!this.compatible(part,genericArguments(valueType)[1])) fits = false; }
+        if (!fits) this.report(module,id,"Tipo incompatible en satisfies");
       }
       else if (memoryMode(valueType) == "readonly" && this.compatible(memoryValue(actual),memoryValue(valueType))) return valueType;
       else if (containsMemory(actual) || containsMemory(valueType)) this.report(module,id,"E4301: un cast no puede cambiar un contrato de memoria");
