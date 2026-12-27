@@ -21,7 +21,7 @@ export class NativeChecker {
   // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
   sharing: boolean;
   // Algún módulo usa --any o --unknown.
-  dynamics: boolean;
+  dynamics: boolean; sparing: boolean;
   // Variables que un bucle asigna y se han dado por estrechadas al entrar, y las que no lo estaban al volver.
   assumed: number[]; broken: number[]; loopReady: boolean;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
@@ -81,7 +81,7 @@ export class NativeChecker {
     this.deduced = new Map<string,string>(); this.deduceFailed = new Map<string,string>(); this.deducing = []; this.deducingTypes = []; this.deducingHit = []; this.deducingLowest = 1000000; this.deduceHits = 0;
     this.stepped = new Set<number>(); this.steppedReady = false; this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
-    this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
+    this.sparing = false; this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
     this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.hierarchy = false; for (const item of graph.modules) if (item.inheritance) this.hierarchy = true; this.parentTypes = new Map<number,string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
@@ -2341,6 +2341,7 @@ export class NativeChecker {
       } else if (s.kind == "TypeAliasDeclaration") valueType = this.annotation(s.module,s.node,n.get(AttributeKind.Type));
       else if (s.kind == "VariableDeclaration" || s.kind == "UsingDeclaration") {
         valueType = this.annotation(s.module,s.node,n.get(AttributeKind.DeclaredType));
+        if (this.sparing && valueType == "any") { const plain: string = this.spareAny(target,s.module,s.node); if (plain != "") { valueType = plain; this.result.spared.push(target); } }
         if (valueType == "" && bindingChild(n,EdgeRole.Initializer) < 0) {
           // La variable de un for…of que se consulta antes de comprobar el bucle (el retorno de una arrow).
           const loop: number = this.binding.files[s.module].parents[s.node]; if (loop >= 0 && [NodeKind.ForOfStatement,NodeKind.ForInStatement].includes(this.kindOf(s.module,loop))) { this.bindLoop(s.module,loop); valueType = this.result.symbolTypes[target]; }
@@ -2438,6 +2439,7 @@ export class NativeChecker {
     if (first >= 0 && this.kindOf(module,first) == NodeKind.ArrayLiteralExpression) { for (const edge of this.node(module,first).edges) if (edge.role == EdgeRole.Elements) { const found: string = this.kindOf(module,edge.node) == NodeKind.ArrayLiteralExpression && this.node(module,edge.node).edges.length == 0 ? "!empty" : this.expression(module,edge.node,""); if (found == "!error") return found; pair.push(literalType(found) ? literalKind(found) : found); } }
     else if (first >= 0 || this.kindOf(module,list) != NodeKind.ArrayLiteralExpression) {
       let source: string = memoryValue(this.expression(module,list,"")); if (source == "!error") return source;
+      if (this.dynamics && dynamicType(source) && !(source.endsWith("[]") && semanticTuple(semanticElement(source)))) { const loose: string = this.looseResult(module); return "Map<" + loose + "," + loose + ">"; }
       if (genericBase(source) == "Map") pair = genericArguments(source); else if (source.endsWith("[]") && semanticTuple(semanticElement(source))) { source = semanticElement(source); pair = splitTypes(source.slice(1,source.length - 1),","); }
     }
     if (pair.length == 2 && !pair.includes("!empty") && !pair.includes("undefined")) return "Map<" + pair[0].trim() + "," + pair[1].trim() + ">";
@@ -5079,7 +5081,7 @@ export class NativeChecker {
         let given: string = at < wanted.length && !wanted[at].startsWith("...") ? wanted[at] : rest >= 0 ? wanted[rest].slice(3,wanted[rest].length) : ""; if (given.endsWith("[]") && rest >= 0 && at >= rest && !inputs[at].startsWith("...")) given = semanticElement(given);
         if (given == "") return 0; if (!this.compatible(given,inputs[at].startsWith("...") ? inputs[at].slice(3,inputs[at].length) : inputs[at])) return 0;
       }
-      return functionReturn(e) == "void" || this.compatible(functionReturn(a),functionReturn(e)) ? 1 : 0;
+      return functionReturn(e) == "void" || (functionReturn(a) == "void" && looseType(functionReturn(e))) || this.compatible(functionReturn(a),functionReturn(e)) ? 1 : 0;
     }
     if (genericBase(e) == "Optional" || splitTypes(e,"|").length > 1 || genericBase(a) == "Optional" || splitTypes(a,"|").length > 1) return -1;
     if (e == "$some") return a == "unknown" || a == "undefined" || a == "void" ? 0 : 1;
@@ -5103,6 +5105,14 @@ export class NativeChecker {
   }
   // Lo que sale de una operación cuyo tipo no se sabe.
   looseResult(module: number): string { return this.graph.modules[module].anyValues ? "any" : "unknown"; }
+  // const n: any = 5: si nada más puede cambiarla y su valor es un texto, un número o un booleano, ese es su tipo.
+  spareAny(sid: number, module: number, id: number): string {
+    const n: rc<AstNode> = this.node(module,id); const init: number = bindingChild(n,EdgeRole.Initializer); if (init < 0 || n.get(AttributeKind.DeclaredType) != "any" || n.get(AttributeKind.Mutable) == "true") return "";
+    if (![NodeKind.LiteralExpression,NodeKind.TemplateLiteralExpression,NodeKind.BinaryExpression,NodeKind.UnaryExpression,NodeKind.MemberExpression].includes(this.kindOf(module,init)) || this.attributeOf(module,init,AttributeKind.Form) == "caught") return "";
+    // "abc"[9] es undefined en un any; en un string, un error.
+    for (const reference of this.binding.references) if (reference.target == sid && reference.node >= 0) { const parent: number = this.binding.files[reference.module].parents[reference.node]; if (parent >= 0 && this.kindOf(reference.module,parent) == NodeKind.IndexExpression) return ""; }
+    const found: string = memoryValue(this.expression(module,init,"")); const plain: string = literalType(found) ? literalKind(found) : found; return ["string","number","boolean"].includes(plain) ? plain : "";
+  }
   // El tipo de cada elemento al recorrerlo; "" si no se recorre.
   dynamicItem(text: string): string {
     const plain: string = memoryValue(text); const base: string = genericBase(plain); if (plain == "any") return "any"; if (plain.endsWith("[]") && functionClose(plain) < 0) return semanticElement(plain);
@@ -5377,4 +5387,9 @@ function undefinedDisplay(text: string): string {
   }
   return result;
 }
-export function checkProject(graph: ModuleGraph, binding: BindingResult, trace: boolean = false): CheckResult { let checker: NativeChecker = new NativeChecker(graph,binding); checker.trace = trace; let checked: CheckResult = checker.check(); if (trace) progressDetail("frontend: module records"); attachModuleRecords(graph,binding,checked); return checked; }
+export function checkProject(graph: ModuleGraph, binding: BindingResult, trace: boolean = false): CheckResult {
+  let checker: NativeChecker = new NativeChecker(graph,binding); checker.trace = trace; checker.sparing = checker.dynamics; let checked: CheckResult = checker.check();
+  // Un any que sobra solo se quita si el programa sigue siendo correcto sin él.
+  if (checked.spared.length > 0 && checked.diagnostics.length > 0) { let again: NativeChecker = new NativeChecker(graph,binding); again.trace = trace; checked = again.check(); }
+  if (trace) progressDetail("frontend: module records"); attachModuleRecords(graph,binding,checked); return checked;
+}
