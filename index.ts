@@ -11,4 +11,4 @@ export { TypeWriter } from "./writer";
 export { rewriteOperatorCall, awaitReturned } from "./operators";
 export { nativeBinaryPromotion, nativeInteger64, nativeNumericLiteral, nativeUnaryPromotion } from "./numeric";
 export { resourceSubstitution, resourceType, resourceFields, ResourceFields } from "./ownership";
-export { tupleRest, typedArrayElement, bytesType, dataViewAccessor, canonicalSymbol, fixedArrayElement, fixedArraySize, functionClose, functionParams, functionReturn, genericArguments, genericBase, joinTypes, literalKind, literalType, literalValue, numericType, primitiveType, replaceType, semanticElement, semanticTuple, splitTypes } from "./types";
+export { semanticArray, literalTypeText, tupleRest, typedArrayElement, bytesType, dataViewAccessor, canonicalSymbol, fixedArrayElement, fixedArraySize, functionClose, functionParams, functionReturn, genericArguments, genericBase, joinTypes, literalKind, literalType, literalValue, numericType, primitiveType, replaceType, semanticElement, semanticTuple, splitTypes } from "./types";

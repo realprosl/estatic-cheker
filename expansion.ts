@@ -4,7 +4,7 @@ import { AttributeKind, EdgeRole, NodeKind, AstNode, AstEdge, AstAttribute, copy
 import { ModuleGraph, claimGraph, ownModule, ownNode, LoadedFile, GeneratedSource, CachedSource, FileRecord } from "../modules/index";
 import { diagnosticAt, parseSource, SourceDiagnostic } from "../diag/index";
 import { bindProject, BindingResult, bindingChild, expandDerivedTypes } from "../binder/index";
-import { NativeChecker, checkProject } from "./checker";
+import { NativeChecker, finishCheck } from "./checker";
 import { CheckResult, TypedFile } from "./model";
 import { NativeComptime } from "./comptime";
 
@@ -201,5 +201,7 @@ export function analyzeProject(graph: ModuleGraph, trace: boolean = false): Fron
   // Partial/Pick/Omit/Required y { a, ...resto }: sus campos, antes de enlazar.
   const derivedProfile = profileBegin(); const expanded: ModuleGraph = expandDerivedTypes(generated); profileEnd("derived-types",derivedProfile);
   const bindingProfile = profileBegin(); const binding: BindingResult = bindProject(expanded); profileEnd("binding",bindingProfile);
-  return new FrontendProject(expanded,binding,checkProject(expanded,binding,trace));
+  let checker: NativeChecker = new NativeChecker(expanded,binding); const checked: CheckResult = finishCheck(checker,trace);
+  // Si el checker ha añadido nodos, el resto del compilador trabaja con su árbol.
+  return checker.patched ? new FrontendProject(checker.graph,checker.binding,checked) : new FrontendProject(expanded,binding,checked);
 }
