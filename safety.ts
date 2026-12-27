@@ -856,7 +856,7 @@ export class SafetyAnalyzer {
     }
   }
   fieldsInitialized(module: number, id: number, state: constRef<SafetyState>): void {
-    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1 && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) != "true") this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
+    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1 && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) != "true" && !(this.graph.modules[module].refObjects && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Form) == "definite")) this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
   }
   constructorField(module: number, id: number): number {
     const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberExpression) return -1;

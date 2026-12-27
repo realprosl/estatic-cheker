@@ -697,6 +697,7 @@ export class NativeChecker {
     // Iterable<T> admite una lista, un Set, un Map o un string.
     if (this.sharing && genericBase(expected) == "Generator" && genericArguments(expected).length == 1) { const listed: string = actual.endsWith("[]") ? actual : this.iterableArray(memoryValue(actual)); if (genericBase(actual) != "Generator" && listed != "") return semanticElement(listed) == genericArguments(expected)[0]; }
     if (typeCompatible(actual,expected)) return true;
+    if (this.sharing && memoryMode(actual) == "rc" && memoryInner(actual) == expected) return true;
     if (this.sharing && ((genericBase(expected) == "weak" && genericArguments(expected)[0] == actual) || this.sameObject(actual,expected))) return true;
     // Un rc<Dog> se comparte como rc<Animal> si Dog tiene lo que pide Animal: es el mismo objeto.
     if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && (this.interfaceType(memoryInner(expected)) || this.parentClass(memoryInner(actual)) != "") && this.compatible(memoryInner(actual),memoryInner(expected));
@@ -722,6 +723,8 @@ export class NativeChecker {
       // Como en TypeScript, puede declarar menos parámetros, o más si los de más pueden faltar.
       if (a.length != e.length && (restPosition(actual) >= 0 || restPosition(expected) >= 0)) return false;
       for (let p: number = 0; p < a.length; p = p + 1) if (p >= e.length ? genericBase(a[p]) != "Optional" : !this.compatible(e[p],a[p])) return false;
+      // Donde se espera () => void vale una función que devuelve algo: se descarta.
+      if (functionReturn(expected) == "void" && this.sharing) return true;
       return this.compatible(functionReturn(actual),functionReturn(expected));
     }
     const target: number = this.nominalSymbol(expected);
@@ -1575,7 +1578,7 @@ export class NativeChecker {
     if (n.kind == NodeKind.CallExpression) { this.narrowPredicate(module,id,truth); return; }
     // Array.isArray(x): de las alternativas de x, las que son listas.
     if (n.kind == NodeKind.MemberCallExpression && n.get(AttributeKind.Method) == "isArray") {
-      const operand: number = bindingChild(n,EdgeRole.Args); if (operand < 0 || this.kindOf(module,operand) != NodeKind.IdentifierExpression) return; const sid: number = this.reference(module,operand); const known: string = this.flowType(sid,module,id); const empty: boolean = genericBase(known) == "Optional";
+      let operand: number = bindingChild(n,EdgeRole.Args); if (operand >= 0 && this.kindOf(module,operand) == NodeKind.UnaryExpression && this.attributeOf(module,operand,AttributeKind.Operator) == "value!") operand = this.childOf(module,operand,EdgeRole.Operand); if (operand < 0 || this.kindOf(module,operand) != NodeKind.IdentifierExpression) return; const sid: number = this.reference(module,operand); const known: string = this.flowType(sid,module,id); const empty: boolean = genericBase(known) == "Optional";
       let parts: string[] = []; for (const part of splitTypes(empty ? genericArguments(known)[0] : known,"|")) { const value: string = memoryValue(part); if ((value.endsWith("[]") || semanticTuple(value)) == truth) parts.push(part); }
       if (sid >= 0 && parts.length > 0) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(empty && !truth ? this.optionalOf(joinTypes(parts,"|")) : joinTypes(parts,"|")); } return;
     }
@@ -2873,6 +2876,14 @@ export class NativeChecker {
     if (method == "isArray") {
       if (args.length != 1) { this.report(module,id,"Array.isArray requiere un argumento"); return "!error"; }
       const value: string = this.expression(module,args[0],"");
+      // Con x: T | undefined, Array.isArray(x) es x !== undefined && Array.isArray(x!).
+      if (this.sharing && genericBase(memoryValue(value)) == "Optional" && this.pure(module,args[0])) {
+        const none: number = this.addNode(module,NodeKind.IdentifierExpression,id,[new AstAttribute(AttributeKind.Name,"undefined")],[]); this.binding.files[module].valueTargets[none] = this.lookup(this.binding.files[module].nodeScopes[id],"undefined",false);
+        const there: number = this.addNode(module,NodeKind.BinaryExpression,id,[new AstAttribute(AttributeKind.Operator,"!="),new AstAttribute(AttributeKind.Form,"loose")],[new AstEdge(EdgeRole.Left,this.copyTree(module,args[0])),new AstEdge(EdgeRole.Right,none)]);
+        const own: rc<AstNode> = this.node(module,id); const inner: number = this.addNode(module,NodeKind.UnaryExpression,id,[new AstAttribute(AttributeKind.Operator,"value!")],[new AstEdge(EdgeRole.Operand,args[0])]);
+        const test: number = this.addNode(module,NodeKind.MemberCallExpression,id,own.attributes,[new AstEdge(EdgeRole.Object,bindingChild(own,EdgeRole.Object)),new AstEdge(EdgeRole.Args,inner)]);
+        this.setNode(module,id,NodeKind.BinaryExpression,[new AstAttribute(AttributeKind.Operator,"&&")],[new AstEdge(EdgeRole.Left,there),new AstEdge(EdgeRole.Right,test)]); return this.expressionInner(module,id,expected);
+      }
       this.result.files[module].signatures[id] = "(" + value + ")=>boolean"; return "boolean";
     }
     if (method == "of") {
