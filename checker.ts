@@ -30,7 +30,7 @@ export class NativeChecker {
   narrowedPaths: string[]; narrowableRoots: number[];
   // indexAssignments(): variables que se asignan, y las que se asignan o usan desde otra función.
   truthNodes: Set<string>;
-  bodySignatures: Map<string,number>; parameterContexts: Map<string,string>;
+  bodySignatures: Map<string,number>; parameterContexts: Map<string,string>; hierarchy: boolean; parentTypes: Map<number,string>;
   arrowSymbols: Map<string,number[]>; arrowTypes: Map<string,string[]>;
   assigned: Set<number>; closureAssigned: Set<number>; closureUsed: Set<number>; assignmentsReady: boolean;
   // Nombres de las funciones y métodos que reciben algún ref<T>.
@@ -78,7 +78,7 @@ export class NativeChecker {
     this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
-    this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
+    this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.hierarchy = false; for (const item of graph.modules) if (item.inheritance) this.hierarchy = true; this.parentTypes = new Map<number,string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
     this.offsets = []; this.referenceStart = []; this.referenceList = []; this.pendingFields = []; this.transferMemo = new Map<string,boolean>(); this.resourceIndex = new ResourceFields();
@@ -400,7 +400,7 @@ export class NativeChecker {
     if (typeCompatible(actual,expected)) return true;
     if (this.sharing && ((genericBase(expected) == "weak" && genericArguments(expected)[0] == actual) || this.sameObject(actual,expected))) return true;
     // Un rc<Dog> se comparte como rc<Animal> si Dog tiene lo que pide Animal: es el mismo objeto.
-    if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && this.interfaceType(memoryInner(expected)) && this.compatible(memoryInner(actual),memoryInner(expected));
+    if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && (this.interfaceType(memoryInner(expected)) || this.parentClass(memoryInner(actual)) != "") && this.compatible(memoryInner(actual),memoryInner(expected));
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
     if (literalType(actual) && primitiveType(expected)) return literalKind(actual) == expected;
     // El primitivo ensancha a un literal solo si el tipo literal es el primitivo
@@ -423,6 +423,7 @@ export class NativeChecker {
       return this.compatible(functionReturn(actual),functionReturn(expected));
     }
     const target: number = this.nominalSymbol(expected);
+    if (this.hierarchy && target >= 0 && this.binding.symbols[target].kind == "ClassDeclaration") { const base: string = this.parentClass(actual); return base != "" && this.compatible(base,expected); }
     if (target >= 0 && this.binding.symbols[target].kind == "InterfaceDeclaration") {
       if (this.nominalSymbol(actual) < 0 && (splitTypes(actual,"&").length) < 2) return false;
       const owner = this.binding.symbols[target];
@@ -928,6 +929,15 @@ export class NativeChecker {
     if (genericBase(memoryValue(declared)) != "Optional") { this.result.files[module].states[id] = 0; declared = this.expression(module,id,""); } return declared;
   }
   // a || b cierta (o a && b falsa): se cumple a, o no se cumple a y sí b. Queda lo que vale en los dos casos.
+  // Animal | Dog es Animal: el objeto es el mismo y su clase va con él.
+  widestObjects(parts: string[]): string[] {
+    let result: string[] = [];
+    for (let at: number = 0; at < parts.length; at = at + 1) {
+      let covered: boolean = false; if (this.objectType(parts[at])) for (let k: number = 0; k < parts.length; k = k + 1) if (k != at && !covered && this.objectType(parts[k]) && this.compatible(parts[at],parts[k]) && (k < at || !this.compatible(parts[k],parts[at]))) covered = true;
+      if (!covered) result.push(parts[at]);
+    }
+    return result;
+  }
   narrowEither(module: number, left: number, right: number, truth: boolean): void {
     const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
     this.narrowCondition(module,left,truth); const firstSymbols: number[] = this.narrowedSymbols; const firstTypes: string[] = this.narrowedTypes;
@@ -942,6 +952,7 @@ export class NativeChecker {
       else if (other != "!never" && other != first) {
         if (memoryMode(first) != memoryMode(other) || genericBase(first) == "Optional" || genericBase(other) == "Optional") continue;
         const mode: string = memoryMode(first); let parts: string[] = splitTypes(mode == "" ? first : memoryInner(first),"|"); for (const part of splitTypes(mode == "" ? other : memoryInner(other),"|")) if (!parts.includes(part)) parts.push(part);
+        if (this.sharing) parts = this.widestObjects(parts);
         joined = joinTypes(parts,"|"); if (mode != "") joined = mode + "<" + joined + ">";
       }
       mergedSymbols.push(sid); mergedTypes.push(joined);
@@ -1229,10 +1240,10 @@ export class NativeChecker {
       const source: number = bindingChild(n,EdgeRole.Left); if (this.kindOf(module,source) != NodeKind.IdentifierExpression) return;
       const sid: number = this.reference(module,source); const receiver: string = this.result.files[module].types[bindingChild(n,EdgeRole.Right)]; const target: string = receiver.slice(6,receiver.length); const nominal: number = this.nominalSymbol(target);
       let parts: string[] = [];
-      for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && this.nominalSymbol(value) == nominal);
+      for (const part of splitTypes(this.flowType(sid,module,id),"|")) { const value: string = memoryValue(part); const matches: boolean = value == target || (target == "number" && numericType(value)) || (nominal >= 0 && (this.nominalSymbol(value) == nominal || (this.hierarchy && this.derives(value,nominal))));
         // De una interfaz se pasa a la clase; si no lo es, sigue siendo la interfaz. instanceof Error es siempre cierto.
         if (!matches && value != "" && this.dynamicInterface(target) && this.compatible(value,target)) { if (truth) parts.push(part); }
-        else if (!matches && nominal >= 0 && this.remembersClass(value) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
+        else if (!matches && nominal >= 0 && (this.remembersClass(value) || (this.hierarchy && this.nominalSymbol(value) >= 0 && this.derives(target,this.nominalSymbol(value)))) && this.compatible(target,value)) parts.push(!truth ? part : sharedType(part) ? memoryMode(part) + "<" + target + ">" : target);
         else if (matches == truth) parts.push(part); }
       this.narrowedSymbols.push(sid); this.narrowedTypes.push(parts.length == 0 ? "!never" : joinTypes(parts,"|")); return;
     }
@@ -1291,6 +1302,10 @@ export class NativeChecker {
     for (const e of this.node(s.module,s.node).edges) if (e.role == EdgeRole.TypeParameters) result.push(e.node); return result;
   }
   instantiateMember(receiver: string, text: string): string {
+    // Lo heredado habla de los parámetros de tipo del padre.
+    const base: string = text.indexOf("@",0) >= 0 ? this.parentClass(receiver) : ""; return this.ownSubstitution(receiver,base == "" ? text : this.instantiateMember(base,text));
+  }
+  ownSubstitution(receiver: string, text: string): string {
     const value: string = receiver.startsWith("class:") ? receiver.slice(6,receiver.length) : memoryValue(receiver);
     const sid: number = this.nominalSymbol(value); const open: number = value.indexOf("<",0);
     if (sid < 0 || open < 0) return text;
@@ -2534,8 +2549,137 @@ export class NativeChecker {
     if (parts.length > 1) { for (const part of parts) { const found: number = this.memberSymbol(part,name); if (found >= 0) return found; } return -1; }
     const owner: number = this.nominalSymbol(receiver); if (owner < 0) return -1;
     const s: rc<BindingSymbol> = this.binding.symbols[owner];
-    for (const i of this.scopeMembers(s.module,s.node)) if (this.binding.symbols[i].name == name) return i;
-    return -1;
+    const base: string = s.kind == "ClassDeclaration" && name != "" ? this.parentClass(receiver) : "";
+    for (const i of this.scopeMembers(s.module,s.node)) if (this.binding.symbols[i].name == name && !(base != "" && this.inheritedCopy(i))) return i;
+    return base == "" ? -1 : this.memberSymbol(valueType.startsWith("class:") ? "class:" + base : base,name);
+  }
+  // --inheritance (#535). La clase de la que hereda ese tipo: Base<string> para Caja<string>. "" si ninguna.
+  parentClass(text: string): string {
+    if (!this.hierarchy) return ""; const value: string = text.startsWith("class:") ? text.slice(6,text.length) : memoryValue(text); const sid: number = this.nominalSymbol(value); if (sid < 0) return ""; const s = this.binding.symbols[sid];
+    if (s.kind != "ClassDeclaration" || s.module < 0 || s.node < 0 || !this.graph.modules[s.module].inheritance) return "";
+    let base: string = ""; const known: Optional<string> = this.parentTypes.get(sid);
+    if (known.isPresent()) base = known.value();
+    else {
+      const source: string = this.attributeOf(s.module,s.node,AttributeKind.Extends); this.parentTypes.set(sid,""); if (source == "") return "";
+      base = this.annotation(s.module,s.node,source); const owner: number = this.nominalSymbol(base); if (owner < 0 || this.binding.symbols[owner].kind != "ClassDeclaration") base = ""; this.parentTypes.set(sid,base);
+    }
+    return base == "" ? "" : this.ownSubstitution(value,base);
+  }
+  // Un campo que está en la clase solo como copia de la declaración de su padre.
+  inheritedCopy(sid: number): boolean { const s = this.binding.symbols[sid]; return s.kind == "ClassField" && s.node >= 0 && this.attributeOf(s.module,s.node,AttributeKind.Type).startsWith("$fieldof$"); }
+  // ¿Es `text` esa clase o una hija suya?
+  derives(text: string, target: number): boolean {
+    let at: string = memoryValue(text); let steps: number = 0; while (at != "" && steps < 64) { if (this.nominalSymbol(at) == target) return true; at = this.parentClass(at); steps = steps + 1; } return false;
+  }
+  // La clase con sus propios parámetros de tipo: Caja<@T>.
+  openClass(sid: number): string {
+    const s = this.binding.symbols[sid]; let inputs: string[] = []; for (const p of this.genericParameters(sid)) inputs.push("@" + numberToString(this.binding.files[s.module].declarations[p]));
+    return this.nominal(sid) + (inputs.length > 0 ? "<" + inputs.join(",") + ">" : "");
+  }
+  // Un método que devuelve `this`, llamado sobre un hijo, devuelve el hijo.
+  returnsReceiver(module: number, node: number, valueType: string, receiver: string): string {
+    if (!this.hierarchy || module < 0 || node < 0 || functionClose(valueType) < 0) return valueType; if (this.kindOf(module,node) != NodeKind.ClassMethod || this.attributeOf(module,node,AttributeKind.ReturnType) != "this" || this.nominalSymbol(memoryValue(receiver)) < 0) return valueType;
+    return "(" + functionParams(valueType).join(",") + ")=>" + memoryValue(receiver);
+  }
+  // super(…) y super.m(…), que llegan como this."$super."(…) y this."$super.m"(…).
+  superCall(module: number, id: number, expected: string): string {
+    const n: rc<AstNode> = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const own: string = memoryValue(this.expression(module,object,"")); const base: string = this.parentClass(own); if (base == "") return "!error";
+    const name: string = n.get(AttributeKind.Method).slice(7,n.get(AttributeKind.Method).length); this.result.files[module].receivers[id] = base;
+    if (name == "") {
+      const constructor: number = this.memberSymbol(base,"constructor"); if (constructor >= 0) { this.result.files[module].members[id] = constructor; this.call(module,id,this.instantiateMember(base,this.symbolType(constructor,module,id)),constructor,base); return "void"; }
+      for (const edge of n.edges) if (edge.role == EdgeRole.Args) { this.report(module,edge.node,"E4506: '" + this.displayType(base) + "' no tiene constructor: super() va sin argumentos"); return "void"; }
+      this.result.files[module].signatures[id] = "()=>void"; return "void";
+    }
+    const valueType: string = this.member(module,id,base,name); if (valueType == "!error") return valueType; const member: number = this.result.files[module].members[id];
+    if (member < 0 || this.binding.symbols[member].kind != "ClassMethod") { this.report(module,id,"E4506: super." + name + " no es un método de '" + this.displayType(base) + "'\nayuda: los campos heredados se usan con this"); return "!error"; }
+    if (this.attributeOf(this.binding.symbols[member].module,this.binding.symbols[member].node,AttributeKind.Abstract) == "true") { this.report(module,id,"E4507: super." + name + " es abstract: no hay nada que ejecutar"); return "!error"; }
+    return this.call(module,id,valueType,member,base,expected);
+  }
+  // Una clase hija: lo que redefine encaja con lo heredado, y no falta nada por implementar.
+  childContract(module: number, id: number): void {
+    const n: rc<AstNode> = this.node(module,id); const own: string = this.openClass(this.binding.files[module].declarations[id]); const base: string = this.parentClass(own); if (base == "") return;
+    this.result.files[module].types[id] = this.parentClass(own); const label: string = n.get(AttributeKind.Name);
+    for (const edge of n.edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) {
+      const member: rc<AstNode> = this.node(module,edge.node); const name: string = member.get(AttributeKind.Name); const sid: number = this.binding.files[module].declarations[edge.node]; if (sid < 0 || name == "constructor" || this.inheritedCopy(sid)) continue;
+      this.redefinition(module,edge.node,sid,base,own,label);
+    }
+    for (const sid of this.scopeMembers(module,id)) if (this.binding.symbols[sid].kind == "ClassField" && this.kindOf(module,this.binding.symbols[sid].node) == NodeKind.Parameter) this.redefinition(module,this.binding.symbols[sid].node,sid,base,own,label);
+    this.earlyCalls(module,id,own);
+    if (n.get(AttributeKind.Abstract) == "true") return; let missing: string[] = []; let at: string = base; let steps: number = 0;
+    while (at != "" && steps < 64) {
+      const owner = this.binding.symbols[this.nominalSymbol(at)];
+      for (const edge of this.node(owner.module,owner.node).edges) if ((edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) && this.attributeOf(owner.module,edge.node,AttributeKind.Abstract) == "true") {
+        const name: string = this.attributeOf(owner.module,edge.node,AttributeKind.Name); const found: number = this.memberSymbol(own,name);
+        if (found >= 0 && this.attributeOf(this.binding.symbols[found].module,this.binding.symbols[found].node,AttributeKind.Abstract) == "true" && !missing.includes(name)) missing.push(name);
+      }
+      at = this.parentClass(at); steps = steps + 1;
+    }
+    if (missing.length > 0) this.report(module,id,"E4507: '" + label + "' no implementa '" + missing.join("', '") + "' de '" + this.displayType(base) + "'\nayuda: escríbelo en '" + label + "', o declárala abstract class");
+  }
+  redefinition(module: number, node: number, sid: number, base: string, own: string, label: string): void {
+    const member: rc<AstNode> = this.node(module,node); const name: string = member.get(AttributeKind.Name); const isStatic: boolean = member.get(AttributeKind.IsStatic) == "true"; const inherited: number = this.memberSymbol(isStatic ? "class:" + base : base,name);
+    if (inherited < 0) { if (member.get(AttributeKind.Override) == "true") this.report(module,node,"E4506: '" + name + "' lleva override, pero '" + this.displayType(base) + "' no tiene ese método"); return; }
+    const s = this.binding.symbols[inherited]; const old: rc<AstNode> = this.node(s.module,s.node); const from: string = "'" + name + "' de '" + this.displayType(base) + "'"; const method: boolean = this.binding.symbols[sid].kind == "ClassMethod";
+    if ((old.get(AttributeKind.IsStatic) == "true") != isStatic) { this.report(module,node,"E4506: " + from + (isStatic ? " no es static" : " es static") + " y en '" + label + "' sí cambia"); return; }
+    if (old.get(AttributeKind.Access) == "private") { this.report(module,node,"E4506: " + from + " es privado: '" + label + "' no puede tener otro '" + name + "'\nayuda: declara el del padre protected, o usa otro nombre"); return; }
+    if (old.get(AttributeKind.Access) != "protected" && ["private","protected"].includes(member.get(AttributeKind.Access))) { this.report(module,node,"E4506: " + from + " es público y no puede ser " + member.get(AttributeKind.Access) + " en '" + label + "'"); return; }
+    if ((s.kind == "ClassMethod") != method) { this.report(module,node,"E4506: " + from + (method ? " es un campo" : " es un método") + " y en '" + label + "' es " + (method ? "un método" : "un campo")); return; }
+    const actual: string = this.symbolType(sid,module,node); const wanted: string = this.instantiateMember(base,this.symbolType(inherited,module,node)); if (actual.startsWith("!") || wanted.startsWith("!")) return;
+    if (!method) {
+      if (isStatic) return;
+      // El campo es el mismo: ocupa el sitio del heredado.
+      if (actual != wanted) this.report(module,node,"E4506: " + from + " es '" + this.displayType(wanted) + "' y en '" + label + "' es '" + this.displayType(actual) + "'\nayuda: un campo heredado conserva su tipo; dale valor en el constructor o usa un parámetro de tipo");
+      else if (member.kind == NodeKind.ClassField && this.childOf(module,node,EdgeRole.DefaultValue) < 0 && old.get(AttributeKind.Abstract) != "true") this.report(module,node,"E4506: " + from + " se declara otra vez en '" + label + "' sin valor: en JavaScript eso lo borra\nayuda: quita esta línea (ya se hereda) o dale un valor");
+      return;
+    }
+    if (old.get(AttributeKind.Generator) != member.get(AttributeKind.Generator)) { this.report(module,node,"E4506: " + from + " y el de '" + label + "' tienen que ser los dos generadores, o ninguno"); return; }
+    let generic: boolean = false; for (const edge of member.edges) if (edge.role == EdgeRole.TypeParameters) generic = true; for (const edge of old.edges) if (edge.role == EdgeRole.TypeParameters) generic = true;
+    if (isStatic) return; if (generic) { this.report(module,node,"E4506: no se puede redefinir un método con parámetros de tipo propios: " + from + "\nayuda: pon el parámetro de tipo en la clase"); return; }
+    // Como en TypeScript, los parámetros de un método valen si encajan en cualquiera de los dos sentidos.
+    const a: string[] = functionParams(actual); const w: string[] = functionParams(wanted); let fits: boolean = functionReturn(wanted) == functionReturn(actual) || this.compatible(functionReturn(actual),functionReturn(wanted));
+    for (let at: number = 0; at < a.length; at = at + 1) { if (at >= w.length) { if (genericBase(a[at]) != "Optional") fits = false; } else if (a[at].startsWith("...") || w[at].startsWith("...")) { if (a[at] != w[at] || a.length != w.length) fits = false; } else if (!this.compatible(w[at],a[at]) && !this.compatible(a[at],w[at])) fits = false; }
+    for (let at: number = a.length; at < w.length; at = at + 1) if (w[at].startsWith("...")) fits = false;
+    if (!fits) this.report(module,node,"E4506: '" + name + "' es '" + this.displayType(actual) + "' en '" + label + "' y '" + this.displayType(wanted) + "' en '" + this.displayType(base) + "'\nayuda: quien tenga un '" + this.displayType(base) + "' llamará a '" + name + "' con ese tipo");
+  }
+  // Un constructor que llama a un método redefinido lo ejecuta antes de que el hijo dé valor a sus
+  // campos: en JavaScript los lee como undefined, que aquí no se puede guardar en su tipo.
+  earlyCalls(module: number, id: number, own: string): void {
+    let at: string = this.parentClass(own); let steps: number = 0;
+    while (at != "" && steps < 64) {
+      const constructor: number = this.ownMember(at,"constructor"); let pending: string[] = []; let seen: string[] = []; const base = this.binding.symbols[this.nominalSymbol(at)];
+      if (constructor >= 0) this.thisUses(base.module,this.childOf(base.module,this.binding.symbols[constructor].node,EdgeRole.Body),pending,true,false);
+      for (const edge of this.node(base.module,base.node).edges) if (edge.role == EdgeRole.Fields) this.thisUses(base.module,this.childOf(base.module,edge.node,EdgeRole.DefaultValue),pending,true,false);
+      for (let k: number = 0; k < pending.length; k = k + 1) {
+        const name: string = pending[k]; if (seen.includes(name)) continue; seen.push(name); const method: number = this.memberSymbol(own,name); if (method < 0 || this.binding.symbols[method].kind != "ClassMethod") continue;
+        const m = this.binding.symbols[method]; const body: number = this.childOf(m.module,m.node,EdgeRole.Body); if (body < 0) continue; this.thisUses(m.module,body,pending,true,false);
+        let reads: string[] = []; this.thisUses(m.module,body,reads,false,false); let assigned: string[] = []; this.thisUses(m.module,body,assigned,false,true);
+        for (const field of reads) {
+          const found: number = this.memberSymbol(own,field); if (found < 0 || this.binding.symbols[found].kind != "ClassField") continue; const f = this.binding.symbols[found]; let owner: number = -1; if (f.scope >= 0) owner = this.binding.files[f.module].declarations[this.binding.scopes[f.scope].node];
+          if (owner < 0 || this.derives(at,owner) || this.attributeOf(f.module,f.node,AttributeKind.IsStatic) == "true" || assigned.includes(field) || !((f.module == module && this.binding.scopes[f.scope].node == id) || (m.module == module && this.binding.files[module].parents[m.node] == id))) continue;
+          this.report(m.module,m.node,"E4508: '" + name + "' lee 'this." + field + "', y el constructor de '" + this.displayType(at) + "' lo llama antes de que '" + this.displayType(own) + "' le dé valor: en JavaScript sería undefined\nayuda: llama a '" + name + "' después de crear el objeto, o pasa ese valor a super(…)"); return;
+        }
+      }
+      at = this.parentClass(at); steps = steps + 1;
+    }
+  }
+  // [new Dog(), new Cat()] sin anotar: el array es de la clase padre más cercana. "" si no hay, o si
+  // se desestructura ahí mismo (const [d, c] = […] conserva el tipo de cada uno).
+  commonClass(module: number, id: number, items: string[]): string {
+    const parent: number = this.binding.files[module].parents[id]; if (parent >= 0 && this.kindOf(module,parent) == NodeKind.VariableDeclaration && this.attributeOf(module,parent,AttributeKind.Pattern) != "") return "";
+    let common: string = items[0]; let steps: number = 0;
+    while (common != "" && steps < 64) { let all: boolean = memoryMode(common) == "" && this.nominalSymbol(common) >= 0 && this.binding.symbols[this.nominalSymbol(common)].kind == "ClassDeclaration"; for (const item of items) if (all && item != common && !this.compatible(item,common)) all = false; if (all) return common; common = this.parentClass(common); steps = steps + 1; }
+    return "";
+  }
+  ownMember(text: string, name: string): number { const s = this.binding.symbols[this.nominalSymbol(text)]; for (const i of this.scopeMembers(s.module,s.node)) if (this.binding.symbols[i].name == name) return i; return -1; }
+  // Los this.m(…) que ejecuta ese código (calls), o los this.campo que lee, o a los que da valor
+  // (writes). Una función guardada para luego no cuenta; la que se pasa a forEach o map, sí.
+  thisUses(module: number, id: number, found: ref<string[]>, calls: boolean, writes: boolean): void {
+    if (id < 0) return; const n: rc<AstNode> = this.node(module,id); if (n.kind == NodeKind.ClassDeclaration || n.kind == NodeKind.FunctionDeclaration) return;
+    if (n.kind == NodeKind.ArrowFunctionExpression) { const parent: number = this.binding.files[module].parents[id]; if (parent < 0 || this.kindOf(module,parent) != NodeKind.MemberCallExpression || !["forEach","map","filter","find","some","every","reduce","sort","flatMap","findIndex"].includes(this.attributeOf(module,parent,AttributeKind.Method))) return; }
+    const object: number = bindingChild(n,EdgeRole.Object); const self: boolean = object >= 0 && this.kindOf(module,object) == NodeKind.IdentifierExpression && this.attributeOf(module,object,AttributeKind.Name) == "this";
+    if (self && calls && n.kind == NodeKind.MemberCallExpression) { const name: string = n.get(AttributeKind.Method); if (!name.startsWith("$super.")) found.push(name); }
+    if (self && !calls && n.kind == NodeKind.MemberExpression) { const parent: number = this.binding.files[module].parents[id]; if ((parent >= 0 && this.kindOf(module,parent) == NodeKind.AssignmentExpression && this.childOf(module,parent,EdgeRole.Target) == id) == writes) found.push(n.get(AttributeKind.Member)); }
+    for (const edge of n.edges) this.thisUses(module,edge.node,found,calls,writes);
   }
   // #241: new ArrayBuffer(n); new Uint8Array(n | number[]); new Uint8Array(ref(buf), offset?, length?)
   // y new DataView(ref(buf), offset?, length?). Una vista es un préstamo del buffer: ref<X> o constRef<X>.
@@ -2825,9 +2969,14 @@ export class NativeChecker {
     if (n.get(AttributeKind.Access) == "private" || n.get(AttributeKind.Access) == "protected") {
       const owner: number = this.binding.scopes[s.scope].node; let scope: number = this.binding.files[module].nodeScopes[id]; let allowed: boolean = false;
       while (scope >= 0) { if (this.binding.scopes[scope].module == s.module && this.binding.scopes[scope].node == owner) allowed = true; scope = this.binding.scopes[scope].parent; }
+      if (this.hierarchy && !allowed && n.get(AttributeKind.Access) == "protected") {
+        const parent: number = this.binding.files[s.module].declarations[owner]; scope = this.binding.files[module].nodeScopes[id];
+        while (scope >= 0 && !allowed) { if (this.binding.scopes[scope].kind == "ClassDeclaration") { const inside: number = this.binding.files[module].declarations[this.binding.scopes[scope].node]; if (inside >= 0 && this.derives(this.openClass(inside),parent)) allowed = true; } scope = this.binding.scopes[scope].parent; }
+        if (!allowed) { this.report(module,id,"Miembro protegido '" + name + "': solo lo usan su clase y las que la extienden"); allowed = true; }
+      }
       if (!allowed) this.report(module,id,"Miembro privado '" + name + "'");
     }
-    return this.instantiateMember(valueType,this.symbolType(sid,module,id));
+    return this.returnsReceiver(s.module,s.node,this.instantiateMember(valueType,this.symbolType(sid,module,id)),valueType);
   }
   // Un método de la misma clase al que se llama sobre `this` solo muta si
   // ese método muta: un getter encadenado no invalida al receptor.
@@ -2900,7 +3049,17 @@ export class NativeChecker {
     for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.Fields && this.attributeOf(owner.module,edge.node,AttributeKind.IsStatic) != "true") fields.push(this.binding.files[owner.module].declarations[edge.node]);
     return fields;
   }
+  // Una clase hija sin constructor en toda la cadena: new B() sin argumentos, con valor en cada campo.
+  plainChild(module: number, id: number, valueType: string, sid: number): void {
+    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) { this.report(module,edge.node,"E4506: '" + this.displayType(valueType) + "' no tiene constructor: new va sin argumentos"); return; }
+    for (const field of this.compositionFields(sid)) {
+      const name: string = this.binding.symbols[field].name; const found: number = this.memberSymbol(valueType,name); if (found < 0) continue; const s = this.binding.symbols[found]; if (this.childOf(s.module,s.node,EdgeRole.DefaultValue) >= 0 || genericBase(this.symbolType(found,module,id)) == "Optional") continue;
+      this.report(module,id,"E4506: el campo '" + name + "' de '" + this.displayType(valueType) + "' no tiene valor\nayuda: dale uno en su declaración o en un constructor"); return;
+    }
+    this.result.files[module].signatures[id] = "()=>" + valueType;
+  }
   compositionConstructor(module: number, id: number, valueType: string, sid: number): void {
+    if (this.parentClass(valueType) != "") { this.plainChild(module,id,valueType,sid); return; }
     const fields: number[] = this.compositionFields(sid); let defaults: boolean = false; let parameters: string[] = [];
     for (const field of fields) { const s = this.binding.symbols[field]; if (this.childOf(s.module,s.node,EdgeRole.DefaultValue) >= 0) defaults = true; parameters.push(this.instantiateMember(valueType,this.symbolType(field,module,id))); }
     this.result.files[module].constructionFields[id] = fields;
@@ -3531,7 +3690,7 @@ export class NativeChecker {
     }
     const ownerModule: number = this.binding.symbols[sid].module; let selected: number = -1; let selectedType: string = "!error"; let selectedPositions: number[] = []; let selectedScore: number = -100000; let ambiguous: boolean = false;
     for (const candidate of candidates) {
-      const declaration: rc<AstNode> = this.node(ownerModule,candidate); const signature: string = this.instantiateMember(receiver,this.signature(ownerModule,candidate));
+      const declaration: rc<AstNode> = this.node(ownerModule,candidate); const signature: string = this.returnsReceiver(ownerModule,candidate,this.instantiateMember(receiver,this.signature(ownerModule,candidate)),n.kind == NodeKind.MemberCallExpression && n.get(AttributeKind.Method).startsWith("$super.") ? this.result.files[module].types[bindingChild(n,EdgeRole.Object)] : receiver);
       let parameters: string[] = functionParams(signature); let returns: string = functionReturn(signature);
       let positions: number[] = [];
       for (let at: number = 0; at < args.length; at = at + 1) positions.push(this.argumentPosition(ownerModule,candidate,module,args[at],at));
@@ -3782,6 +3941,7 @@ export class NativeChecker {
       if (sid < 0 || !["ClassDeclaration","UnionDeclaration"].includes(this.binding.symbols[sid].kind)) { this.report(module,id,"El identificador genérico requiere una clase o unión"); return "!error"; }
       return "class:" + text;
     }
+    if (kind == NodeKind.MemberCallExpression && this.hierarchy && n.get(AttributeKind.Method).startsWith("$super.")) return this.superCall(module,id,expected);
     if (kind == NodeKind.MemberExpression || kind == NodeKind.MemberCallExpression) {
       const object: number = bindingChild(n,EdgeRole.Object); const bound: number = this.reference(module,id);
       let receiver: string = "namespace";
@@ -3844,7 +4004,7 @@ export class NativeChecker {
           const owner = this.binding.symbols[rawSymbol]; const generic: number[] = this.genericParameters(rawSymbol); let values: string[] = []; for (const p of generic) values.push("");
           const constructor: number = this.memberSymbol(this.nominal(rawSymbol),"constructor");
           let patterns: string[] = []; let names: string[] = [];
-          if (constructor >= 0) patterns = functionParams(this.symbolType(constructor,module,id));
+          if (constructor >= 0) patterns = functionParams(this.instantiateMember(this.openClass(rawSymbol),this.symbolType(constructor,module,id)));
           else for (const field of this.compositionFields(rawSymbol)) { patterns.push(this.symbolType(field,module,id)); names.push(this.binding.symbols[field].name); }
           {
             let at: number = 0;
@@ -3892,6 +4052,7 @@ export class NativeChecker {
       }
       const sid: number = this.nominalSymbol(valueType);
       if (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration") { this.report(module,id,"new requiere una clase"); return "!error"; }
+      if (this.hierarchy && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) == "true") { this.report(module,id,"E4507: no se puede crear un '" + this.displayType(valueType) + "': es una clase abstract\nayuda: crea una clase que la extienda"); return "!error"; }
       const constructorId: number = this.memberSymbol(valueType,"constructor");
       if (constructorId >= 0) this.call(module,id,this.instantiateMember(valueType,this.symbolType(constructorId,module,id)),constructorId,valueType);
       else this.compositionConstructor(module,id,valueType,sid);
@@ -4136,6 +4297,7 @@ export class NativeChecker {
       if (items.length == 0) { this.report(module,id,"Un array vacío requiere anotación"); return "!error"; }
       let same: boolean = true; for (const item of items) if (item != items[0]) same = false;
       if (same) return semanticArray(items[0]);
+      const shared: string = this.hierarchy ? this.commonClass(module,id,items) : ""; if (shared != "") return semanticArray(shared);
       if (!knownLength) { this.report(module,id,"Un spread heterogéneo requiere anotación del array"); return "!error"; }
       return "[" + items.join(",") + "]";
     }
@@ -4591,6 +4753,7 @@ export class NativeChecker {
     if (!this.literalsReady && kind == NodeKind.InterfaceDeclaration && this.literalInterface(module,id)) { this.deferredModules.push(module); this.deferredNodes.push(id); return; }
     if (kind == NodeKind.ClassDeclaration || kind == NodeKind.InterfaceDeclaration) {
       if (n.get(AttributeKind.Extends) != "" || n.get(AttributeKind.Implements) != "") this.contracts(module,id);
+      if (this.hierarchy && kind == NodeKind.ClassDeclaration && n.get(AttributeKind.Extends) != "") this.childContract(module,id);
       for (const edge of n.edges) {
         if (edge.role == EdgeRole.TypeParameters) { const p: rc<AstNode> = this.node(module,edge.node); if (p.get(AttributeKind.Variadic) == "true") this.report(module,id,"Los packs de tipos sólo se admiten en funciones"); }
         if (edge.role == EdgeRole.Fields) {

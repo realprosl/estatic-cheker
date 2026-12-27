@@ -850,11 +850,11 @@ export class SafetyAnalyzer {
   initializeFields(module: number, id: number, state: ref<SafetyState>): void {
     for (const sid of this.constructorFields(module,id)) {
       const s = this.binding.symbols[sid]; const field: rc<AstNode> = this.node(s.module,s.node);
-      if (field.kind == NodeKind.Parameter || bindingChild(field,EdgeRole.DefaultValue) >= 0) this.putSlot(state,sid,1); else this.putSlot(state,sid,0);
+      if (field.kind == NodeKind.Parameter || bindingChild(field,EdgeRole.DefaultValue) >= 0 || field.get(AttributeKind.Type).startsWith("$fieldof$")) this.putSlot(state,sid,1); else this.putSlot(state,sid,0);
     }
   }
   fieldsInitialized(module: number, id: number, state: constRef<SafetyState>): void {
-    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1) this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
+    for (const sid of this.constructorFields(module,id)) if (this.slot(state,sid) != 1 && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) != "true") this.report(module,id,"Campo no inicializado en todas las rutas: '" + this.binding.symbols[sid].name + "'");
   }
   constructorField(module: number, id: number): number {
     const n: rc<AstNode> = this.node(module,id); if (n.kind != NodeKind.MemberExpression) return -1;
@@ -1052,7 +1052,7 @@ export class SafetyAnalyzer {
     if (summary.invokes.length > 0 || summary.moves.length > 0 || (call.kind == NodeKind.NewExpression && summary.unknown)) return this.summaryReason(summaryId,"effects invokes="+numberToString(summary.invokes.length)+" moves="+numberToString(summary.moves.length));
     const frame: number = this.owner(this.binding.files[module].nodeScopes[id]);
     if (frame >= 0 && this.attributeOf(module,frame-this.offsets[module],AttributeKind.Name) == "constructor") {
-      for (const field of this.constructorFields(module,id)) if (this.slot(state,field) != 1) return this.summaryReason(summaryId,"constructor fields pending");
+      for (const field of this.constructorFields(module,id)) if (this.slot(state,field) != 1 && this.attributeOf(this.binding.symbols[field].module,this.binding.symbols[field].node,AttributeKind.Abstract) != "true") return this.summaryReason(summaryId,"constructor fields pending");
     }
     let parameterAt: number = -1;
     for (const input of functionParams(this.result.files[module].signatures[id])) {

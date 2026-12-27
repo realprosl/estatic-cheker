@@ -4,6 +4,7 @@ import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, AstNode, nodeBeg
 import { nativeBuiltinSignatures, BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
 import { CheckResult, EffectSummary, EffectPoint, EffectBorrow, argumentParameter } from "./model";
+import { ClassTree } from "./classes";
 import { functionParams, borrowedType, memoryMode, memoryValue, genericBase, genericArguments, splitTypes, canonicalSymbol, primitiveType } from "./types";
 
 export class EffectEdge {
@@ -53,9 +54,9 @@ export class EffectAnalyzer {
   // Quién puede estar detrás de un método de interfaz: por nombre, los métodos de clase y las
   // funciones escritas en un literal de objeto; undecided, los nombres que además guardan una
   // función que no se sabe cuál es.
-  providers: Map<string,number[]>; undecided: Map<string,boolean>; contracts: Map<number,number[]>;
+  providers: Map<string,number[]>; undecided: Map<string,boolean>; contracts: Map<number,number[]>; tree: ClassTree;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
-    this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>();
+    this.providers = new Map<string,number[]>(); this.undecided = new Map<string,boolean>(); this.contracts = new Map<number,number[]>(); this.tree = new ClassTree(graph,binding,checked);
     this.graph = graph; this.binding = binding; this.checked = checked; this.offsets = []; this.nodes = 0;
     this.points = []; this.summaries = []; this.kept = []; this.edges = []; this.calls = []; this.changed = false; this.owners = []; this.trace = false; this.functionIndices = [];
     this.originIndex = []; this.originCount = 0; this.borrowRoots = []; for (const s of binding.symbols) { this.originIndex.push(-1); this.borrowRoots.push(-1); } for (const b of checked.borrows) if (b.symbol >= 0) this.borrowRoots[b.symbol] = b.root; this.outgoingHeads = []; this.outgoingNext = []; this.edgeQueued = []; this.agenda = new EffectAgenda(); this.deferredAgenda = new EffectAgenda(); this.propagating = false; this.edgeCursor = -1; this.edgeVisits = 0;
@@ -379,6 +380,17 @@ export class EffectAnalyzer {
     if (this.kindOf(module,id) != NodeKind.MemberCallExpression) return false;
     const sid: number = this.member(module,id); return sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && this.implementers(sid).length > 0;
   }
+  // Con sus clases padre: new B() da valor también a los campos de A.
+  constructed(classes: number[]): number[] {
+    if (!this.tree.any) return classes; let result: number[] = classes;
+    for (let at: number = 0; at < result.length; at = at+1) { const above: number = this.tree.above(result[at]); if (above >= 0 && !result.includes(above)) result.push(above); } return result;
+  }
+  // Un método redefinido puede ejecutar el de cualquier hija (--inheritance).
+  overriding(module: number, id: number, result: ref<number[]>): void {
+    if (!this.tree.any || this.kindOf(module,id) != NodeKind.MemberCallExpression || this.attributeOf(module,id,AttributeKind.Method).startsWith("$super.")) return;
+    const found: Optional<number[]> = this.tree.overriders.get(this.member(module,id)); if (!found.isPresent()) return;
+    for (const sid of found.value()) { const target: number = this.functionIndex(this.binding.symbols[sid].module,this.binding.symbols[sid].node); if (target >= 0 && !result.includes(target)) result.push(target); }
+  }
   callTargets(module: number, id: number): number[] {
     let result: number[] = []; const n: rc<AstNode> = this.node(module,id);
     if (this.suspensionNode(module,id)) {
@@ -393,8 +405,9 @@ export class EffectAnalyzer {
     if (payload >= 0) return this.points[this.vertex(module,payload)].targets;
     const selected: number = this.checked.files[module].selected[id]; const selectedModule: number = this.checked.files[module].selectedModules[id];
     if (selected >= 0 && this.childOf(selectedModule,selected,EdgeRole.Body) >= 0) {
-      const summaryId: number = this.functionIndex(selectedModule,selected); if (summaryId >= 0) result.push(summaryId); return result;
+      const summaryId: number = this.functionIndex(selectedModule,selected); if (summaryId >= 0) result.push(summaryId); this.overriding(module,id,result); return result;
     }
+    if (selected >= 0) this.overriding(module,id,result);
     const sid: number = n.kind == NodeKind.MemberCallExpression ? this.member(module,id) : this.reference(module,id);
     if (sid >= 0) for (const target of this.points[this.symbol(sid)].targets) if (!result.includes(target)) result.push(target);
     if (sid >= 0 && this.binding.symbols[sid].kind == "InterfaceMethod" && !this.implemented(this.binding.symbols[sid].module,this.binding.symbols[sid].node)) {
@@ -704,7 +717,7 @@ export class EffectAnalyzer {
         if (["Server","Response","Request","Timer","HttpClientResponse"].includes(receiver)) this.summaries[owner].external = true;
         if (receiver == "Console" || receiver == "!Date" || (receiver == "!Math" && this.attributeOf(m,id,AttributeKind.Method) == "random")) this.summaries[owner].external = true;
       }
-      if (kind == NodeKind.NewExpression) for (const sid of newClasses(classes,canonicalSymbol(this.checked.files[m].types[id]))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {
+      if (kind == NodeKind.NewExpression) for (const sid of this.constructed(newClasses(classes,canonicalSymbol(this.checked.files[m].types[id])))) for (const e of this.node(this.binding.symbols[sid].module,this.binding.symbols[sid].node).edges) if (e.role == EdgeRole.Fields) {
         const value: number = this.childOf(this.binding.symbols[sid].module,e.node,EdgeRole.DefaultValue); if (value >= 0 && !this.inertValue(this.binding.symbols[sid].module,value)) this.summaries[owner].unknown = true;
       }
       if (kind == NodeKind.IdentifierExpression || kind == NodeKind.CallExpression) {
