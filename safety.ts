@@ -1325,7 +1325,9 @@ export class SafetyAnalyzer {
       if (!this.projection(module,id)) this.readPaths(module,id,state);
       if (n.get(AttributeKind.Name) == "this") {
         const parent: number = this.binding.files[module].parents[id];
-        if (parent < 0 || this.kindOf(module,parent) != NodeKind.MemberExpression) this.fieldsInitialized(module,id,state);
+        // super(…) va antes de dar valor a los campos propios.
+        const before: boolean = parent >= 0 && this.kindOf(module,parent) == NodeKind.MemberCallExpression && this.attributeOf(module,parent,AttributeKind.Method) == "$super.";
+        if (!before && (parent < 0 || this.kindOf(module,parent) != NodeKind.MemberExpression)) this.fieldsInitialized(module,id,state);
       } return;
     }
     if ((n.kind == NodeKind.MemberExpression || n.kind == NodeKind.IndexExpression) && !this.projection(module,id)) this.readPaths(module,id,state);
