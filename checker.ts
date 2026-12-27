@@ -22,6 +22,8 @@ export class NativeChecker {
   sharing: boolean;
   // Algún módulo usa --any o --unknown.
   dynamics: boolean; sparing: boolean;
+  // Nombres con get o set en alguna clase: solo en ellos se mira si c.nombre es una llamada.
+  accessors: Set<string>;
   // Variables que un bucle asigna y se han dado por estrechadas al entrar, y las que no lo estaban al volver.
   assumed: number[]; broken: number[]; loopReady: boolean;
   narrowedSymbols: number[]; narrowedTypes: string[]; trace: boolean;
@@ -82,6 +84,7 @@ export class NativeChecker {
     this.stepped = new Set<number>(); this.steppedReady = false; this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
     this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
     this.sparing = false; this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
+    this.accessors = new Set<string>(); for (const symbol of binding.symbols) if (symbol.name.startsWith("get ") || symbol.name.startsWith("set ")) this.accessors.add(symbol.name.slice(4,symbol.name.length));
     this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.hierarchy = false; for (const item of graph.modules) if (item.inheritance) this.hierarchy = true; this.parentTypes = new Map<number,string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
@@ -2402,7 +2405,8 @@ export class NativeChecker {
   promiseStaticCall(module: number, id: number, method: string, expected: string): string {
     let args: number[] = []; for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
     if (method == "resolve") {
-      if (args.length != 1) { this.report(module,id,"Promise.resolve requiere un argumento"); return "!error"; }
+      if (args.length == 0) { this.result.files[module].signatures[id] = "()=>Promise<void>"; return "Promise<void>"; }
+      if (args.length != 1) { this.report(module,id,"Promise.resolve recibe como mucho un argumento"); return "!error"; }
       const inner: string = genericBase(expected) == "Promise" ? genericArguments(expected)[0] : "";
       let value: string = memoryValue(this.expression(module,args[0],inner)); if (literalType(value)) value = literalKind(value);
       if (inner != "") { this.requireType(module,args[0],value,inner); value = inner; }
@@ -3443,7 +3447,7 @@ export class NativeChecker {
     const inputs: string[] = functionParams(signature);
     // Como en TypeScript, el callback puede recibir también el índice.
     if (!sort && inputs.length == parameters.length + 1) parameters.push("number");
-    if (inputs.length != parameters.length) this.report(module,callback,"Aridad incorrecta del callback de array");
+    if (inputs.length > parameters.length) this.report(module,callback,"Aridad incorrecta del callback de array");
     for (let at: number = 0; at < inputs.length && at < parameters.length; at = at+1) {
       if (!this.compatible(parameters[at],inputs[at])) this.report(module,callback,"Parámetro de callback incompatible con el elemento de array");
       if (memoryMode(inputs[at]) == "ref" && !(reduce && at == 0)) this.report(module,callback,"E4300: el callback observa elementos readonly");
@@ -4015,6 +4019,18 @@ export class NativeChecker {
     if (this.kindOf(module,id) == NodeKind.UnaryExpression) this.result.files[module].types[bindingChild(this.node(module,id),EdgeRole.Operand)] = lent;
     this.result.files[module].types[id] = lent; return lent;
   }
+  // c.valor con `get valor()` es la llamada a ese método, y c.valor = v la de `set valor(v)`. El IR repite el cambio.
+  accessor(module: number, id: number): void {
+    const n: rc<AstNode> = this.node(module,id); const reads: boolean = n.kind == NodeKind.MemberExpression;
+    const target: number = reads ? id : bindingChild(n,n.kind == NodeKind.UpdateExpression ? EdgeRole.Operand : EdgeRole.Target); if (target < 0 || this.kindOf(module,target) != NodeKind.MemberExpression) return;
+    const name: string = this.attributeOf(module,target,AttributeKind.Member); if (!this.accessors.has(name)) return;
+    const object: number = this.childOf(module,target,EdgeRole.Object); const owner: string = this.expression(module,object,"");
+    const wanted: string = (reads ? "get " : "set ") + name; const found: number = this.memberSymbol(owner,wanted);
+    if (reads) { if (found >= 0) { if (n.get(AttributeKind.Optional) == "true") this.report(module,id,"'" + name + "' es un get: compruébalo antes en vez de usar ?."); rewriteOperatorCall(this.graph,module,id,wanted,object,[]); } return; }
+    if (found < 0) { if (this.memberSymbol(owner,"get " + name) >= 0) this.report(module,id,"'" + name + "' solo se puede leer: la clase tiene get " + name + "() pero no set " + name + "(valor)"); return; }
+    if (n.kind != NodeKind.AssignmentExpression) { this.report(module,id,"'" + name + "' tiene get y set: escribe la asignación entera\nayuda: objeto." + name + " = objeto." + name + " + …"); return; }
+    rewriteOperatorCall(this.graph,module,id,wanted,object,[bindingChild(n,EdgeRole.Value)]);
+  }
   expression(module: number, id: number, expected: string): string {
     if (id < 0) return "void";
     if ((this.depth) > 128) { this.report(module,id,"Límite de inferencia excedido"); return "!error"; }
@@ -4026,6 +4042,7 @@ export class NativeChecker {
     }
     if (this.result.files[module].states[id] == 1) { this.report(module,id,"Inferencia circular; añade una anotación de tipo"); return "!error"; }
     this.result.files[module].states[id] = 1; this.depth = this.depth + 1; const outerSharing: boolean = this.sharing; this.sharing = this.graph.modules[module].refObjects;
+    if (this.accessors.size > 0 && [NodeKind.MemberExpression,NodeKind.AssignmentExpression,NodeKind.CompoundAssignmentExpression,NodeKind.UpdateExpression].includes(this.kindOf(module,id))) this.accessor(module,id);
     let valueType: string = this.dispatchExpression(module,id,this.throwers.length() > 0 && genericBase(expected) == "Result" && this.settles(module,id) ? "" : expected);
     if (this.throwers.length() > 0 && this.settles(module,id)) valueType = this.settle(module,id,valueType); if (lent != "") valueType = this.lentLiteral(module,id,valueType,lent);
     if (this.dynamics && dynamicType(valueType)) valueType = this.plainDynamic(module,id,valueType);
