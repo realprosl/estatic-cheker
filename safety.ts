@@ -10,7 +10,7 @@ import { nativeNumericLiteral } from "./numeric";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { CheckResult, NativeCapture, BorrowLease, argumentParameter, readonlyMethodReceiver } from "./model";
-import { bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
+import { dynamicType, bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
 
 // "#12" o "#12<...>" → 12; cualquier otro tipo → -1.
 export class FlowFinding {
@@ -1127,6 +1127,8 @@ export class SafetyAnalyzer {
     }
   }
   consumeTask(module: number, id: number, state: ref<SafetyState>): void {
+    // Una promesa dentro de un any se puede esperar las veces que haga falta.
+    if (dynamicType(memoryValue(this.result.files[module].types[id]))) return;
     const root: number = this.root(module,id); this.access(module,id,root,"move");
     if (this.helper(module,id) == "move") return;
     if (this.kindOf(module,id) == NodeKind.IdentifierExpression) { if (root >= 0) this.putSlot(state,root,2); }

@@ -4628,7 +4628,7 @@ export class NativeChecker {
     if (kind == NodeKind.AsExpression || kind == NodeKind.SatisfiesExpression) {
       const valueType: string = this.annotation(module,id,n.get(kind == NodeKind.AsExpression ? AttributeKind.TargetType : AttributeKind.DeclaredType));
       const actual: string = this.expression(module,bindingChild(n,kind == NodeKind.AsExpression ? EdgeRole.Expression : EdgeRole.Operand),valueType);
-      if (actual == "undefined" && genericBase(valueType) == "Optional") { this.requireType(module,bindingChild(n,kind == NodeKind.AsExpression ? EdgeRole.Expression : EdgeRole.Operand),actual,valueType); return valueType; }
+      if (actual == "undefined" && (genericBase(valueType) == "Optional" || looseType(valueType))) { this.requireType(module,bindingChild(n,kind == NodeKind.AsExpression ? EdgeRole.Expression : EdgeRole.Operand),actual,valueType); return valueType; }
       if (kind == NodeKind.AsExpression && (this.transferType(actual) || this.transferType(valueType)) && !this.compatible(actual,valueType)) this.report(module,id,"E4101: un cast no puede borrar ni fabricar ownership");
       if (kind == NodeKind.SatisfiesExpression) {
         this.literalRange(module,bindingChild(n,EdgeRole.Operand),valueType);
@@ -5179,6 +5179,8 @@ export class NativeChecker {
       let wanted: string = memoryValue(expected); if (genericBase(wanted) == "Optional") wanted = memoryValue(genericArguments(wanted)[0]); let value: string = ""; if (looseType(wanted)) value = wanted == "any" ? "any" : "unknown"; else if (genericBase(wanted) == "$dict") value = genericArguments(wanted)[0];
       else for (const part of splitTypes(wanted,"|")) if (genericBase(part) == "$dict" && value == "") value = genericArguments(part)[0];
       let spread: boolean = false; if (value == "") for (const edge of n.edges) if (edge.role == EdgeRole.Properties && this.kindOf(module,edge.node) == NodeKind.SpreadElement) { const source: string = this.expression(module,bindingChild(this.node(module,edge.node),EdgeRole.Expression),""); if (dynamicType(memoryValue(source))) spread = true; } else if (value == "" && loose == "any" && edge.role == EdgeRole.Properties && this.childOf(module,edge.node,EdgeRole.Index) >= 0 && this.nominalSymbol(wanted) < 0 && genericBase(wanted) != "Map") spread = true;
+      // { id: x, … } con algún valor any y sin un tipo que lo pida: también es dinámico, y así puede pasar a ser de cualquier tipo.
+      if (value == "" && !spread && loose == "any" && expected == "") for (const edge of n.edges) if (edge.role == EdgeRole.Properties && this.kindOf(module,edge.node) == NodeKind.ObjectProperty && [NodeKind.ObjectLiteralExpression,NodeKind.ArrowFunctionExpression].includes(this.kindOf(module,this.childOf(module,edge.node,EdgeRole.Value))) == false && dynamicType(memoryValue(this.expression(module,this.childOf(module,edge.node,EdgeRole.Value),"")))) spread = true;
       if (value == "" && !spread) return ""; if (spread) value = "any";
       for (const edge of n.edges) if (edge.role == EdgeRole.Properties) {
         const property: rc<AstNode> = this.node(module,edge.node); if (property.kind == NodeKind.SpreadElement) { const source: string = memoryValue(this.expression(module,bindingChild(property,EdgeRole.Expression),"")); if (source == "unknown" || primitiveType(source)) this.unknownUse(module,edge.node,source); continue; }
