@@ -260,6 +260,8 @@ export class EffectAnalyzer {
   }
   // new Promise(f) llama a f en el momento y crea una tarea que, como sleep, no ejecuta nada más.
   promiseNew(module: number, id: number): boolean { return this.kindOf(module,id) == NodeKind.NewExpression && genericBase(this.checked.files[module].types[id]) == "Promise"; }
+  // p.then(f), p.catch(f), p.finally(f): como setTimeout, guarda f y la llama más tarde.
+  promiseChain(module: number, id: number): boolean { return this.kindOf(module,id) == NodeKind.MemberCallExpression && ["then","catch","finally"].includes(this.attributeOf(module,id,AttributeKind.Method)) && genericBase(memoryValue(this.receiver(module,id))) == "Promise"; }
   callbackInputs(module: number, id: number): number[] {
     const n: rc<AstNode> = this.node(module,id); let inputs: number[] = []; if (n.kind == NodeKind.NewExpression) return inputs;
     if (this.helper(module,id) == "match") return [bindingChild(n,EdgeRole.Args)];
@@ -303,6 +305,9 @@ export class EffectAnalyzer {
     if (this.helper(module,id) != "") return true;
     if (n.kind == NodeKind.NewExpression && this.checked.files[module].selected[id] < 0) return true;
     if (n.kind == NodeKind.MemberCallExpression) {
+      if (this.promiseChain(module,id)) return true;
+      // Promise.all([…]).then(f): crear la tarea no ejecuta nada más.
+      const user: number = this.binding.files[module].parents[id]; if (user >= 0 && this.receiver(module,id) == "!Promise" && this.promiseChain(module,user) && this.childOf(module,user,EdgeRole.Object) == id) return true;
       const object: number = bindingChild(n,EdgeRole.Object); const receiver: string = memoryValue(this.receiver(module,id));
       if (nativeBuiltinSignatures(receiver+"."+n.get(AttributeKind.Method)).length > 0) return true;
       return ["string","!Math","!JSON","!Date","!Object","!Array","Console"].includes(receiver) || receiver.endsWith("[]") || ["Optional","Result","Map","Set"].includes(genericBase(receiver));
@@ -646,7 +651,7 @@ export class EffectAnalyzer {
   canRetain(module: number, id: number, position: number): boolean {
     if (this.synchronousCallbacks(module,id).length > 0) return false;
     const helper: string = this.helper(module,id);
-    if ((["setTimeout","setInterval"].includes(helper) && position == 0)) return true;
+    if ((["setTimeout","setInterval"].includes(helper) && position == 0) || this.promiseChain(module,id)) return true;
     if (this.kindOf(module,id) == NodeKind.MemberCallExpression && this.receiver(module,id) == "Server" && ["get","post","put","patch","delete"].includes(this.attributeOf(module,id,AttributeKind.Method)) && position == 1) return true;
     if (this.kindOf(module,id) == NodeKind.MemberCallExpression && this.attributeOf(module,id,AttributeKind.Method) == "on" && ["ProcessReadable","ChildProcess"].includes(this.receiver(module,id)) && position == 1) return true;
     if (this.helper(module,id) == "spawn") return true;

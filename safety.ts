@@ -1393,6 +1393,8 @@ export class SafetyAnalyzer {
         if (s.kind == "ClassDeclaration") for (const edge of this.node(s.module,s.node).edges) if (edge.role == EdgeRole.Fields && this.attributeOf(s.module,edge.node,AttributeKind.IsStatic) != "true") this.expression(s.module,this.childOf(s.module,edge.node,EdgeRole.DefaultValue),state,active);
       } }
       for (const edge of n.edges) if (edge.role == EdgeRole.Args) this.expression(module,edge.node,state,active);
+      // p.then(f) se queda con la promesa, como await p.
+      if (this.effects.promiseChain(module,id)) { this.consumeTask(module,object,state); return; }
       if (this.helper(module,id) == "move") {
         const arg: number = bindingChild(n,EdgeRole.Args); const sid: number = this.root(module,arg); this.access(module,id,sid,"move");
         if (this.kindOf(module,arg) == NodeKind.IdentifierExpression) { if (sid >= 0) { this.putSlot(state,sid,2); this.moveLines[sid] = this.node(module,id).start.line; } }
