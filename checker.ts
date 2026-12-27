@@ -1564,7 +1564,7 @@ export class NativeChecker {
     else if (literalType(b) && literalKind(b) == a && splitTypes(a,"|").length == 1) joined = a; else if (literalType(a) && literalKind(a) == b) joined = b;
     else if (numericType(a) && numericType(b)) joined = nativeBinaryPromotion(a,b,"+");
     else { let parts: string[] = splitTypes(a,"|"); for (const part of splitTypes(b,"|")) if (!parts.includes(part)) parts.push(part); joined = joinTypes(parts,"|"); }
-    return absent ? this.optionalOf(joined) : joined;
+    if (absent && joined == "") return "undefined"; return absent ? this.optionalOf(joined) : joined;
   }
   // if (x) con x: T | undefined: dentro es T. También la base de una cadena: if (a?.b) → a está.
   narrowPresent(module: number, id: number): void {
