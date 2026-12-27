@@ -856,14 +856,14 @@ for(const [name,source] of Object.entries({
  optionalChain:box+'const b:Optional<Box> = optionalSome(new Box());const n=b?.value??0;',
  optionalChainField:'interface O{a?:string;p?:P;}interface P{x?:number;}function f(o?:O):string{return o?.a??"";}function g(o?:O):number{return o?.p?.x??0;}',
  optionalChainCall:'function f(m?:Map<string,string>):string{return m?.get("a")??"";}',
+ nullishType:'const o=optionalSome(1);print(o??"s");',
+ nullishPresent:'print(1??0);',
  callbackLocal:'function f():number{let n=0;const o=optionalSome(():number=>{n+=1;return n;});const cb=o.value();return cb();}',
 }))test(`native optional/result accepts ${name}`,()=>check(source));
 for(const [name,source] of Object.entries({
  wrongPayload:'const o:Optional<number> = optionalSome("s");',
  noContext:'const o=optionalNone();',
  wrongDefault:'const o=optionalSome(1);print(optionalValueOr(o,"s"));',
- nullishType:'const o=optionalSome(1);print(o??"s");',
- notOptional:'print(1??0);',
  optionalArity:'const o:Optional<number,string> = optionalSome(1);',
  chainNonOptional:box+'const b=new Box();print(b?.value);',
  chainWrite:box+'let b:Optional<Box> = optionalSome(new Box());b?.value=optionalSome(2);',
@@ -924,7 +924,7 @@ for(const [name,source] of Object.entries({
 test('native block return inference preserves the inferred signature',()=>{
  const g=check('const f=(x:number)=>{return x+1;};');assert.deepEqual(types(g,'ArrowFunctionExpression'),['(number)=>number']);
 });
-test('native block return inference rejects incomplete return paths',()=>error('const f=(b:boolean)=>{if(b)return 1;};',/rutas/));
+test('native block return inference adds undefined to incomplete return paths',()=>check('const f=(b:boolean)=>{if(b)return 1;};const n:number|undefined=f(true);'));
 test('native fixed arrays distinguish tuple elements from tuple syntax',()=>check('type Pair=[number,string];const a:Pair[2]=[[1,"a"],[2,"b"]];const t:Pair=a[0];const s:string=t[1];'));
 test('native dynamic arrays preserve tuple element types',()=>check('type Pair=[number,string];const a:Pair[]=[[1,"a"]];const t:Pair=a[0];const s:string=t[1];'));
 test('native tuples preserve fixed array members',()=>check('const a:[number[2],string]=[[1,2],"s"];const n:number[2]=a[0];'));
