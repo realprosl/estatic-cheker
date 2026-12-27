@@ -1,5 +1,6 @@
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, nodeBegin, AstNode } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
+import { decodeEscapes } from "../lexer/index";
 import { BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { diagnosticAt, SourceDiagnostic, quoteSource } from "../diag/index";
 import { CheckResult, argumentParameter } from "./model";
@@ -343,7 +344,7 @@ export class NativeComptime {
       value = this.convert(value,this.checked.files[module].types[target],module,id); this.store(location,value,module,target); return value;
     }
     if (n.kind == NodeKind.TemplateLiteralExpression) {
-      let text: string = ""; for (const edge of n.edges) { const part: string = edge.role == EdgeRole.Parts ? this.node(module,edge.node).get(AttributeKind.Value) : this.text(this.eval(module,edge.node,environment,mode),module,id); if (!this.charge(module,id,this.utf8(part))) return 0; text = text+part; } return this.put(constantString(text),module,id);
+      let text: string = ""; for (const edge of n.edges) { const part: string = edge.role == EdgeRole.Parts ? decodeEscapes(this.node(module,edge.node).get(AttributeKind.Value)) : this.text(this.eval(module,edge.node,environment,mode),module,id); if (!this.charge(module,id,this.utf8(part))) return 0; text = text+part; } return this.put(constantString(text),module,id);
     }
     if (n.kind == NodeKind.CallExpression) return this.call(module,id,environment,mode);
     if (n.kind == NodeKind.MemberCallExpression) return this.method(module,id,environment,mode);
