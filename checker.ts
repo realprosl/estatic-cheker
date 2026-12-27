@@ -487,9 +487,9 @@ export class NativeChecker {
     const owner: number = this.nominalSymbol(object); if (owner < 0 || !["InterfaceDeclaration","ClassDeclaration"].includes(this.binding.symbols[owner].kind)) return ""; const keys: string[] = this.literalKeys(key); if (keys.length == 0) return ""; let result: string = "";
     for (const word of keys) {
       const name: string = word.slice(word.indexOf(":",0) + 1,word.length); const member: number = word.startsWith("string:") || word.startsWith("number:") ? this.memberSymbol(object,name) : -1;
-      if (member < 0 || !["InterfaceField","ClassField"].includes(this.binding.symbols[member].kind)) { this.report(module,id,"E3001: '" + this.displayType(object) + "' no tiene el campo '" + name + "', que es una de las claves posibles"); return "!error"; }
+      if (member < 0 || !["InterfaceField","ClassField"].includes(this.binding.symbols[member].kind)) { this.report(module,id,"'" + this.displayType(object) + "' no tiene el campo '" + name + "', que es una de las claves posibles"); return "!error"; }
       const found: string = this.instantiateMember(object,this.symbolType(member,module,id));
-      if (result != "" && result != found) { this.report(module,id,"E3001: o[clave] necesita que todos los campos que puede elegir tengan el mismo tipo: hay '" + this.displayType(result) + "' y '" + this.displayType(found) + "'\nayuda: usa un switch sobre la clave"); return "!error"; }
+      if (result != "" && result != found) { this.report(module,id,"o[clave] necesita que todos los campos que puede elegir tengan el mismo tipo: hay '" + this.displayType(result) + "' y '" + this.displayType(found) + "'\nayuda: usa un switch sobre la clave"); return "!error"; }
       result = found;
     }
     return result;
@@ -3232,7 +3232,7 @@ export class NativeChecker {
         const loose: boolean = genericBase(actual) == "Optional" && this.spreadOptional(member);
         if (loose && genericBase(wanted) != "Optional" && !this.transferType(actual) && this.compatible(genericArguments(actual)[0],wanted)) continue;
         if (this.transferType(actual)) this.report(module,id,"E4101: el spread copiaría el campo con ownership '" + name + "'\nayuda: muévelo a mano: { campo: move(origen.campo), … }");
-        if (!this.compatible(actual,wanted)) this.report(module,id,"E3001: Tipos incompatibles en el campo '" + name + "' del spread: se esperaba '" + this.displayType(wanted) + "' y se encontró '" + this.displayType(actual) + "'");
+        if (!this.compatible(actual,wanted)) this.report(module,id,"E3001: Tipos incompatibles en el campo '" + name + "' del spread: se esperaba '" + this.displayType(wanted) + "' y se encontró '" + this.displayType(actual) + "'" + catalogArg("esperado",this.displayType(wanted)) + catalogArg("encontrado",this.displayType(actual)));
         if (!fields.includes(name)) fields.push(name);
       }
     }
