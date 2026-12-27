@@ -2314,6 +2314,13 @@ export class NativeChecker {
       if (inner != "") { this.requireType(module,args[0],value,inner); value = inner; }
       this.result.files[module].signatures[id] = "(" + value + ")=>Promise<" + value + ">"; return "Promise<" + value + ">";
     }
+    if (method == "reject") {
+      // Promise.reject(error): del tipo que se espera; suelta, Promise<void>.
+      if (args.length != 1) { this.report(module,id,"Promise.reject requiere un argumento"); return "!error"; }
+      const failure: string = memoryValue(this.expression(module,args[0],"")); this.requireType(module,args[0],failure,this.annotation(module,id,"Error"));
+      const wanted: string = genericBase(expected) == "Promise" ? expected : "Promise<void>";
+      this.result.files[module].signatures[id] = "(" + failure + ")=>" + wanted; this.result.files[module].argumentParameters[args[0]] = 0; return wanted;
+    }
     if (args.length != 1) { this.report(module,id,"Promise." + method + " requiere un array de Promise<T>"); return "!error"; }
     let context: string = "";
     if (genericBase(expected) == "Promise") {
@@ -2731,7 +2738,7 @@ export class NativeChecker {
     }
     if (valueType == "!Array" && ["isArray","from","of"].includes(name)) return "!arrayStatic." + name;
     if (valueType == "!Object" && ["keys","values","entries"].includes(name)) return "!objectStatic." + name;
-    if (valueType == "!Promise" && ["all","race","any","allSettled","resolve"].includes(name)) return "!promiseStatic." + name;
+    if (valueType == "!Promise" && (["all","race","any","allSettled","resolve"].includes(name) || (name == "reject" && this.graph.modules[module].exceptions))) return "!promiseStatic." + name;
     if (valueType.endsWith("[]")) {
       const element: string = semanticElement(valueType);
       if (["map","filter","reduce","reduceRight","forEach","find","findIndex","findLast","findLastIndex","some","every","flatMap","sort","toSorted","concat"].includes(name)) return "!array." + name;
@@ -2792,7 +2799,7 @@ export class NativeChecker {
       if (name == "forEach") return "!array.forEach";
       if (name == "has" || name == "delete") return "(" + parts[0] + ")=>boolean";
       if (name == "clear") return "()=>void";
-      if (container == "Map" && name == "get") return "(" + parts[0] + ")=>Optional<" + parts[1] + ">";
+      if (container == "Map" && name == "get") return "(" + parts[0] + ")=>" + this.optionalOf(parts[1]);
       if (container == "Map" && name == "set") return "(" + parts[0] + "," + parts[1] + ")=>Map<" + parts[0] + "," + parts[1] + ">";
       if (container == "Set" && name == "add") return "(" + parts[0] + ")=>Set<" + parts[0] + ">";
       // keys/values/entries devuelven arrays (en JavaScript son iteradores).
@@ -2803,6 +2810,8 @@ export class NativeChecker {
     if (container == "Optional" || container == "Result") {
       if (container == "Result" && name == "kind") return "string";
       if (container == "Result" && name == "ok") return "boolean";
+      // Promise.allSettled como en Node: r.status, r.value y r.reason. r.value con paréntesis es el método.
+      if (container == "Result" && this.graph.modules[module].exceptions && this.kindOf(module,id) == NodeKind.MemberExpression) { if (name == "status") return "string"; if (name == "value") return parts[0]; if (name == "reason") return parts[1]; }
       if (container == "Optional" && ["map","andThen"].includes(name)) return "!optional." + name;
       if (container == "Optional" && name == "orElse") return "(" + valueType + ")=>" + valueType;
       // #246: o.take() devuelve el contenido y deja o vacío.
@@ -3403,7 +3412,7 @@ export class NativeChecker {
       if (sid >= 0 && this.binding.symbols[sid].module >= 0 && callableBinding(this.binding.symbols[sid].kind)) position = this.argumentPosition(this.binding.symbols[sid].module,this.binding.symbols[sid].node,module,edge.node,args.length);
       else if (argument.kind == NodeKind.NamedArgumentExpression) this.report(module,edge.node,"Un argumento nombrado requiere una declaración con nombres de parámetros");
       if (sid < 0 || (this.binding.symbols[sid].module) < 0 || !callableBinding(this.binding.symbols[sid].kind)) { const rest: number = restPosition(callable); if (rest >= 0 && position >= rest) position = rest; }
-      let context: string = position >= 0 && position < contexts.length && contexts[position].indexOf("@",0) < 0 ? contexts[position] : "";
+      let context: string = position >= 0 && position < contexts.length && (contexts[position].indexOf("@",0) < 0 || sid < 0) ? contexts[position] : "";
       // #235: un parámetro de tipo <const T> deduce el literal exacto del argumento.
       if (position >= 0 && position < contexts.length && this.constTypeParameter(contexts[position])) { const exact: string = this.exactLiteralType(module,edge.node); if (exact != "") context = exact; }
       context = argumentType(context,argument.kind == NodeKind.SpreadElement);
@@ -3804,7 +3813,7 @@ export class NativeChecker {
         valueType = genericArguments(valueType)[0];
       }
       if (!this.sharing && this.generatorMethod(module,id)) this.generatorReceiver(module,id,kind == NodeKind.MemberCallExpression);
-      else if (this.asyncInstanceMethod(module,id)) {
+      else if (!this.sharing && this.asyncInstanceMethod(module,id)) {
         // #297: la tarea guarda `this` prestado, así que solo puede vivir mientras quien llama espera.
         const parent: number = this.binding.files[module].parents[id];
         if (kind == NodeKind.MemberExpression || parent < 0 || this.kindOf(module,parent) != NodeKind.AwaitExpression) this.report(module,id,"E4204: un método async de instancia guarda 'this' prestado y hay que esperarlo en la misma expresión\nayuda: escribe 'await objeto." + (kind == NodeKind.MemberExpression ? n.get(AttributeKind.Member) : n.get(AttributeKind.Method)) + "(...)', o usa un método 'static async' que reciba lo que necesita");
@@ -3922,6 +3931,8 @@ export class NativeChecker {
         if (genericBase(left) != "Optional" && !left.startsWith("!") && left != "undefined" && left != "void" && !this.transferType(left) && this.kindOf(module,leftId) != NodeKind.IndexExpression) { const value: string = memoryValue(left); this.requireType(module,rightId,this.expression(module,rightId,value),value); this.result.files[module].signatures[id] = "!present"; return value; }
         if (genericBase(left) != "Optional" || parts.length != 1) { this.report(module,leftId,"El operador ?? requiere Optional<T>"); this.expression(module,rightId,""); return "!error"; }
         // x ?? null, x ?? y con y también vacío: sigue siendo un T | undefined.
+        // for (const x of mapa.get(k) ?? []): con un Set o un Map a la izquierda, [] es uno vacío.
+        if (["Set","Map"].includes(genericBase(memoryValue(parts[0]))) && this.kindOf(module,rightId) == NodeKind.ArrayLiteralExpression && bindingChild(this.node(module,rightId),EdgeRole.Elements) < 0) { this.result.files[module].types[rightId] = memoryValue(parts[0]); return parts[0]; }
         const wide: string = "Optional<" + parts[0] + ">"; const other: string = this.expression(module,rightId,this.undefinedLiteral(module,rightId) ? wide : parts[0]);
         if (!this.transferType(parts[0]) && (other == "undefined" || (genericBase(memoryValue(other)) == "Optional" && this.compatible(memoryValue(other),wide)))) { this.requireType(module,rightId,memoryValue(other),wide); return wide; }
         this.requireType(module,rightId,other,parts[0]); return parts[0];
