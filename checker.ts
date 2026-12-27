@@ -4361,8 +4361,13 @@ export class NativeChecker {
         return "boolean";
       }
       if (op == "&&" || op == "||") { this.requireType(module,id,left,"boolean"); this.requireType(module,id,right,"boolean"); return "boolean"; }
-      if (!numericType(left) && left != "!error") this.report(module,id,"Operador numérico sobre '" + left + "'");
-      if (!numericType(right) && right != "!error") this.report(module,id,"Operador numérico sobre '" + right + "'");
+      const leftOwner: number = this.nominalSymbol(left);
+      if (leftOwner >= 0 && this.binding.symbols[leftOwner].kind == "ClassDeclaration" && operatorMethodNames().includes(op)) {
+        this.report(module,id,"La clase '" + this.displayType(left) + "' no define el operador '" + op + "'");
+        return "!error";
+      }
+      if (!numericType(left) && left != "!error") this.report(module,id,"Operador numérico sobre '" + this.displayType(left) + "'");
+      if (!numericType(right) && right != "!error") this.report(module,id,"Operador numérico sobre '" + this.displayType(right) + "'");
       if (op == "??" || op == "instanceof") return this.unsupported(module,id,op);
       // #412: a >>> b es ToUint32(a) desplazado sin signo; el resultado es un number (0..2^32-1).
       if (op == ">>>") return "number";
@@ -4410,7 +4415,12 @@ export class NativeChecker {
       if (op == "!") {
         return "boolean";
       }
-      if (!numericType(operand) && operand != "!error") this.report(module,id,"Operador numérico sobre '" + operand + "'");
+      const operandOwner: number = this.nominalSymbol(operand);
+      if (op == "-" && operandOwner >= 0 && this.binding.symbols[operandOwner].kind == "ClassDeclaration") {
+        this.report(module,id,"La clase '" + this.displayType(operand) + "' no define el operador '-'");
+        return "!error";
+      }
+      if (!numericType(operand) && operand != "!error") this.report(module,id,"Operador numérico sobre '" + this.displayType(operand) + "'");
       if (op == "~" && ["f32","f64"].includes(operand)) this.report(module,id,"Los operadores bitwise requieren operandos enteros");
       return nativeUnaryPromotion(operand);
     }
@@ -4706,6 +4716,23 @@ export class NativeChecker {
       if (s.kind == "VariableDeclaration" && this.attributeOf(s.module,s.node,AttributeKind.Mutable) != "true") return this.caseKey(s.module,this.childOf(s.module,s.node,EdgeRole.Initializer),next);
     } return "";
   }
+  // #498: un campo ausente en un objeto o clase cuando el binding lleva valor por defecto.
+  absentObjectMember(source: string, property: string): boolean {
+    const bound: string = this.parameterBound(source);
+    const resolved: string = bound == "" ? source : bound;
+    if (resolved == "!error" || resolved == "!never") return false;
+    const parts: string[] = splitTypes(resolved,"&");
+    for (const part of parts) {
+      const sid: number = this.nominalSymbol(part);
+      if (sid < 0) return false;
+      const kind: string = this.binding.symbols[sid].kind;
+      if (kind != "InterfaceDeclaration" && kind != "ClassDeclaration") return false;
+    }
+    if (resolved == "ChildProcess" && ["stdin","stdout","stderr"].includes(property)) return false;
+    if (resolved == "Request" && ["method","path","rawQuery","body"].includes(property)) return false;
+    if (nativeBuiltinSignatures(resolved + "." + property).length > 0) return false;
+    return this.memberSymbol(resolved,property) < 0;
+  }
   destructure(module: number, id: number): void {
     const n: rc<AstNode> = this.node(module,id); const init: number = bindingChild(n,EdgeRole.Initializer);
     let context: string = this.annotation(module,id,n.get(AttributeKind.DeclaredType));
@@ -4725,6 +4752,8 @@ export class NativeChecker {
     for (const e of n.edges) if (e.role == EdgeRole.ArrayBindings || e.role == EdgeRole.ObjectBindings) {
       const b: rc<AstNode> = this.node(module,e.node); const sid: number = this.binding.files[module].declarations[e.node];
       const fallback: number = bindingChild(b,EdgeRole.DefaultValue); let actual: string = "!error";
+      const declared: string = this.annotation(module,e.node,b.get(AttributeKind.DeclaredType));
+      let absent: boolean = false;
       if (e.role == EdgeRole.ArrayBindings) {
         if (this.dynamics && dynamicType(source) && !semanticTuple(source)) { actual = this.dynamicItem(source); if (actual == "") actual = this.unknownUse(module,e.node,source); }
         else if (source.endsWith("[]")) actual = semanticElement(source);
@@ -4732,20 +4761,25 @@ export class NativeChecker {
         else if (semanticTuple(source)) {
           const items: string[] = splitTypes(source.slice(1,source.length-1),",");
           if (position < items.length) actual = items[position];
-          else if (fallback >= 0) actual = this.expression(module,fallback,"");
+          else if (fallback >= 0) { absent = true; actual = this.expression(module,fallback,declared); }
           else this.report(module,e.node,"Binding fuera del tamaño de la tupla");
         } else this.report(module,e.node,"Destructuring de array requiere un array o tupla");
       } else {
-        actual = this.member(module,e.node,source,b.get(AttributeKind.Property));
-        // #223: { b = 1 } sobre un campo b?: T: el valor por defecto cubre el undefined.
-        if (fallback >= 0 && this.nulls && this.writtenAbsent(this.memberSymbol(source,b.get(AttributeKind.Property)),"null")) this.report(module,e.node,"El valor por defecto de '" + b.get(AttributeKind.Property) + "' no cubre null, solo undefined\nayuda: desestructura sin valor por defecto y usa ?? después");
-        if (fallback >= 0 && genericBase(actual) == "Optional") actual = genericArguments(actual)[0];
+        const property: string = b.get(AttributeKind.Property);
+        if (fallback >= 0 && this.absentObjectMember(source,property)) {
+          absent = true;
+          actual = this.expression(module,fallback,declared);
+        } else {
+          actual = this.member(module,e.node,source,property);
+          // #223: { b = 1 } sobre un campo b?: T: el valor por defecto cubre el undefined.
+          if (fallback >= 0 && this.nulls && this.writtenAbsent(this.memberSymbol(source,property),"null")) this.report(module,e.node,"El valor por defecto de '" + property + "' no cubre null, solo undefined\nayuda: desestructura sin valor por defecto y usa ?? después");
+          if (fallback >= 0 && genericBase(actual) == "Optional") actual = genericArguments(actual)[0];
+        }
       }
-      const declared: string = this.annotation(module,e.node,b.get(AttributeKind.DeclaredType));
-      if (declared != "") this.requireType(module,e.node,actual,declared);
+      if (!absent && declared != "") this.requireType(module,e.node,actual,declared);
       const target: string = declared == "" ? actual : declared;
       if (target == "void") this.report(module,e.node,"Un binding no puede ser void");
-      if (fallback >= 0) this.requireType(module,fallback,this.expression(module,fallback,target),target);
+      if (fallback >= 0) this.requireType(module,fallback,absent ? actual : this.expression(module,fallback,target),target);
       this.result.files[module].types[e.node] = target;
       if (sid >= 0) { this.result.symbolTypes[sid] = target; this.symbolStates[sid] = 2; }
       position = position + 1;

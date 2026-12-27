@@ -1,3 +1,4 @@
+import { isIdentifierStartCode, isIdentifierPartCode, utf8CodePoint, utf8Width } from "../lexer/index";
 import { AttributeKind, EdgeRole, AstNode } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol } from "../binder/index";
@@ -6,7 +7,12 @@ import { CheckResult } from "./model";
 
 function identifier(text: string): boolean {
   if (text == "") return false;
-  for (let at: number = 0; at < text.length; at = at + 1) { const c: number = text.charCodeAt(at); if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c == 36 || (at > 0 && c >= 48 && c <= 57))) return false; }
+  let at: number = 0;
+  while (at < text.length) {
+    const code: number = utf8CodePoint(text, at);
+    if (at == 0 ? !isIdentifierStartCode(code) : !isIdentifierPartCode(code)) return false;
+    at = at + utf8Width(text.charCodeAt(at));
+  }
   return true;
 }
 function quoted(text: string): string {
