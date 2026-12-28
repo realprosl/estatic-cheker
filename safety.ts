@@ -1,4 +1,4 @@
-import { catalogArg, diagnosticAt, SourceDiagnostic, quoteSource } from "../diag/index";
+import { catalogArg, diagnosticAt, relatedArg, SourceDiagnostic, quoteSource } from "../diag/index";
 import { jsonObjectGet, jsonArrayGet, jsonArrayLength, jsonAsString, jsonAsNumber, jsonIsArray, jsonIsString, jsonIsNumber } from "estatic:json";
 import {analysisJobs,profileBegin,profileEnd} from "../analysis/index";
 import { forkWorker, finishWorker, waitWorker, temporaryDirectory, poll, pause, terminate, readText, writeText, remove, hostError, progressDetail, environment, contentHash, syntaxIdentity, publishRecord, readSnapshot } from "../platform/index";
@@ -9,7 +9,7 @@ import { resourceType, resourceSubstitution, resourceFields, ResourceFields } fr
 import { nativeNumericLiteral } from "./numeric";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
-import { CheckResult, NativeCapture, BorrowLease, argumentParameter, readonlyMethodReceiver } from "./model";
+import { CheckResult, NativeCapture, BorrowLease, argumentParameter, readonlyMethodReceiver, getMetaNodeIndex } from "./model";
 import { dynamicType, looseType, bytesType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticElement, semanticTuple, splitTypes, functionClose, functionParams, functionReturn, argumentType, fixedArraySize, fixedArrayElement, localBinding, genericBase, genericArguments, replaceType, canonicalSymbol } from "./types";
 
 // "#12" o "#12<...>" → 12; cualquier otro tipo → -1.
@@ -347,7 +347,14 @@ export class SafetyAnalyzer {
     if (text.startsWith("...")) { this.memoryType(module,id,text.slice(3,text.length),position); return; }
     const mode: string = memoryMode(text);
     if (mode != "") {
-      if (borrowedType(text) && position != "parameter" && position != "local") this.report(module,id,"E4203: un préstamo no puede almacenarse ni retornarse en " + position);
+      if (borrowedType(text) && position != "parameter" && position != "local") {
+        const where: string = position == "global" ? "una variable global"
+          : position == "field" ? "un campo"
+          : position == "return" || position == "retorno" ? "un retorno"
+          : position == "argument" ? "un argumento genérico"
+          : position;
+        this.report(module,id,"E4203: un préstamo no puede almacenarse ni retornarse en " + where);
+      }
       if (borrowedType(text) && memoryInner(text) == "DataView") return;
       this.memoryType(module,id,memoryInner(text),"argument"); return;
     }
@@ -375,7 +382,7 @@ export class SafetyAnalyzer {
   }
   memoryContracts(): void {
     for (let sid: number = 0; sid < this.binding.symbols.length; sid = sid + 1) {
-      const s: rc<BindingSymbol> = this.binding.symbols[sid]; if ((s.module) < 0 || (s.node) < 0 || s.target >= 0) continue;
+      const s: rc<BindingSymbol> = this.binding.symbols[sid]; if ((s.module) < 0 || (s.node) < 0 || s.target >= 0 || s.name.startsWith("__meta_obj_")) continue;
       const text: string = this.result.symbolTypes[sid];
       if (s.kind == "Parameter") this.memoryType(s.module,s.node,text,"parameter");
       else if (localBinding(s.kind)) this.memoryType(s.module,s.node,text,this.owner(s.scope) < 0 ? "global" : "local");
@@ -409,7 +416,7 @@ export class SafetyAnalyzer {
       if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration || n.kind == NodeKind.ClassField) || n.kind == NodeKind.AssignmentExpression || n.kind == NodeKind.ReturnStatement) {
         const value: number = bindingChild(n,n.kind == NodeKind.ClassField ? EdgeRole.DefaultValue : (n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) ? EdgeRole.Initializer : EdgeRole.Value);
         if (value >= 0 && this.transferType(this.result.files[m].types[value]) && !this.freshTransfer(m,value)) this.report(m,value,"E4101: transferir ownership requiere move(identifier)");
-        if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && sid >= 0 && this.borrowedSymbol(sid)) {
+        if ((n.kind == NodeKind.VariableDeclaration || n.kind == NodeKind.UsingDeclaration) && sid >= 0 && this.borrowedSymbol(sid) && !this.binding.symbols[sid].name.startsWith("__meta_obj_")) {
           const root: number = this.root(m,value);
           if (root < 0) this.report(m,id,"E4208: no se puede demostrar el origen del préstamo local");
           else {
@@ -630,7 +637,7 @@ export class SafetyAnalyzer {
         const value: number = bindingChild(n,EdgeRole.Value);
         if (value >= 0) { const pendingPush = new EscapeSite(m,id,this.vertex(m,value),"retorno"); this.escapes.push(pendingPush); }
       }
-      if (n.kind == NodeKind.ArrowFunctionExpression) {
+      if (n.kind == NodeKind.ArrowFunctionExpression && this.result.files[m].types[id] != "!meta-unrolled") {
         const body: number = bindingChild(n,EdgeRole.Body);
         if (this.kindOf(m,body) != NodeKind.BlockStatement) { const pendingPush = new EscapeSite(m,body,this.vertex(m,body),"retorno implícito"); this.escapes.push(pendingPush); }
       }
@@ -905,7 +912,19 @@ export class SafetyAnalyzer {
       const offset: number = nodeBegin(this.node(site.module,site.node));
       if (lease.module == site.module && lease.owner == this.owner(this.binding.files[site.module].nodeScopes[site.node]) && (lease.begin) <= offset && offset <= lease.end) live = true;
     }
-    if (live) this.report(module,id,"E4207: acceso a la fuente durante un préstamo activo");
+    if (live) {
+      let rel: string = "";
+      if (lease.symbol >= 0 && lease.symbol < this.binding.symbols.length) {
+        const borrowSym: rc<BindingSymbol> = this.binding.symbols[lease.symbol];
+        if (borrowSym.module >= 0 && borrowSym.node >= 0) {
+          const borrowNode: rc<AstNode> = this.node(borrowSym.module, borrowSym.node);
+          rel = relatedArg(this.graph.modules[borrowSym.module].file, borrowNode.start.offset, borrowNode.end.endOffset, "el préstamo activo '" + borrowSym.name + "' empieza aquí");
+        }
+      } else if (lease.module >= 0 && lease.begin >= 0) {
+        rel = relatedArg(this.graph.modules[lease.module].file, lease.begin, lease.end > lease.begin ? lease.end : lease.begin + 1, "el préstamo activo empieza aquí");
+      }
+      this.report(module,id,"E4207: acceso a la fuente durante un préstamo activo" + rel);
+    }
   }
   capturedByValue(owner: number, sid: number): boolean { return owner >= 0 && this.valueCaptures.has(owner*this.binding.symbols.length+sid); }
   // Capturas y préstamos ya son definitivos al empezar el flujo.
@@ -1318,6 +1337,23 @@ export class SafetyAnalyzer {
   }
   expression(module: number, id: number, state: ref<SafetyState>, active: number[]): void {
     if (id < 0) return; const n: rc<AstNode> = this.node(module,id);
+    const metaIdx: number = getMetaNodeIndex(this.result.files[module],id);
+    if (metaIdx >= 0) {
+      const meta = this.result.files[module].metaNodes[metaIdx];
+      if (meta.kind == "forEachField") {
+        if (meta.objArg >= 0) this.expression(module,meta.objArg,state,active);
+        if (meta.objSym >= 0) {
+          const objRoot: number = meta.objArg >= 0 ? this.root(module,meta.objArg) : -1;
+          if (objRoot >= 0) this.borrowSources[meta.objSym] = objRoot;
+          this.putSlot(state,meta.objSym,1); this.initializePath(state,"s" + numberToString(meta.objSym));
+        }
+        for (const step of meta.stepNodes) {
+          if (this.kindOf(module,step) == NodeKind.BlockStatement) this.walk(module,step,state,active);
+          else this.expression(module,step,state,active);
+        }
+      }
+      return;
+    }
     if (this.substitutions.length > 0) {
       if (n.kind == NodeKind.AsExpression) {
         const source: string = this.result.files[module].types[bindingChild(n,EdgeRole.Expression)]; const target: string = this.result.files[module].types[id];
@@ -1567,7 +1603,7 @@ export class SafetyAnalyzer {
     const cacheProfile=profileBegin(); const cache: FlowCacheState = this.flowCache(); profileEnd("flow-cache",cacheProfile,"hits="+numberToString(cache.hits));
     const definitionsProfile=profileBegin();const jobs:number=analysisJobs();
     this.collectFlow = true; this.deferFlow = true; this.findings = []; this.bodyDeps = new Map<number,boolean>();
-    for(let m:number=0;m<this.graph.modules.length;m=m+1)if(!cache.hit[m])for(let id:number=0;id<this.result.files[m].types.length;id=id+1)if(isCallableNodeKind(this.kindOf(m,id))&&this.binding.files[m].nodeScopes[id]>=0){modules.push(m);nodes.push(id);}
+    for(let m:number=0;m<this.graph.modules.length;m=m+1)if(!cache.hit[m])for(let id:number=0;id<this.result.files[m].types.length;id=id+1)if(isCallableNodeKind(this.kindOf(m,id))&&this.binding.files[m].nodeScopes[id]>=0&&this.result.files[m].types[id]!="!meta-unrolled"){modules.push(m);nodes.push(id);}
     if(jobs>1&&nodes.length>1)this.parallelDefinitions(modules,nodes,jobs);else this.definitions(modules,nodes,0,nodes.length);
     this.collectFlow = false; this.deferFlow = false; this.rootModule = -1;
     this.publishFlows(cache);

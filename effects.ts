@@ -3,7 +3,7 @@ import {progressDetail} from "../platform/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, AstNode, nodeBegin } from "../parser/index";
 import { nativeBuiltinSignatures, BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph } from "../modules/index";
-import { CheckResult, EffectSummary, EffectPoint, EffectBorrow, argumentParameter } from "./model";
+import { CheckResult, EffectSummary, EffectPoint, EffectBorrow, argumentParameter, getMetaNodeIndex } from "./model";
 import { ClassTree } from "./classes";
 import { functionParams, borrowedType, memoryMode, memoryValue, genericBase, genericArguments, splitTypes, canonicalSymbol, primitiveType } from "./types";
 
@@ -528,7 +528,7 @@ export class EffectAnalyzer {
       if (n.kind == NodeKind.BinaryExpression && n.get(AttributeKind.Operator) == "??") for (const edge of n.edges) this.addEdge(this.vertex(m,edge.node),vertex,true);
       if (n.kind == NodeKind.ReturnStatement && owner >= 0) { const value: number = bindingChild(n,EdgeRole.Value); if (value >= 0) this.addEdge(this.vertex(m,value),this.returnVertex(owner),true); }
       if (n.kind == NodeKind.ArrowFunctionExpression) { const body: number = bindingChild(n,EdgeRole.Body); if (this.kindOf(m,body) != NodeKind.BlockStatement) this.addEdge(this.vertex(m,body),this.returnVertex(this.functionIndex(m,id)),true); }
-      if (n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression || n.kind == NodeKind.NewExpression || n.kind == NodeKind.AwaitExpression || (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true")) this.calls.push(new EffectCall(m,id,owner));
+      if (getMetaNodeIndex(this.checked.files[m],id) < 0 && (n.kind == NodeKind.CallExpression || n.kind == NodeKind.MemberCallExpression || n.kind == NodeKind.NewExpression || n.kind == NodeKind.AwaitExpression || (n.kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true"))) this.calls.push(new EffectCall(m,id,owner));
       if (n.kind == NodeKind.MemberCallExpression && ["push","set","add"].includes(n.get(AttributeKind.Method))) {
         const root: number = this.root(m,bindingChild(n,EdgeRole.Object)); if (root >= 0) for (const e of n.edges) if (e.role == EdgeRole.Args) this.addEdge(this.vertex(m,e.node),this.symbol(root),true);
       }

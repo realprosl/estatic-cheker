@@ -1,14 +1,42 @@
 import { SourceDiagnostic } from "../diag/index";
 import { BindingResult } from "../binder/index";
 
+// Metadatos resueltos en tiempo de compilación para estatic:meta (#449).
+export class MetaParamEntry {
+  name: string; typeName: string; index: number; hasDefault: boolean; isRest: boolean;
+  constructor(name: string, typeName: string, index: number, hasDefault: boolean, isRest: boolean) {
+    this.name = name; this.typeName = typeName; this.index = index; this.hasDefault = hasDefault; this.isRest = isRest;
+  }
+}
+
+export class MetaNode {
+  kind: string; text: string; numberValue: number; items: string[];
+  // Para funcInfo / fieldNames / typeName<T> / argText / forEachField:
+  targetModule: number; targetNode: number; typeExpr: string; returnType: string; isAsync: boolean; moduleName: string; line: number;
+  params: MetaParamEntry[];
+  paramIndex: number;
+  objSym: number; objArg: number; stepNodes: number[];
+  constructor(kind: string) {
+    this.kind = kind; this.text = ""; this.numberValue = 0; this.items = [];
+    this.targetModule = -1; this.targetNode = -1; this.typeExpr = ""; this.returnType = ""; this.isAsync = false; this.moduleName = ""; this.line = 0;
+    this.params = []; this.paramIndex = -1; this.objSym = -1; this.objArg = -1; this.stepNodes = [];
+  }
+}
+
 export class TypedFile {
   // Llamadas desde código sin excepciones a funciones que pueden lanzar: el tipo que devuelve
   // la función. El de la llamada es su Result<T, Error> (#533).
   settled: Map<number,string>;
+  // Intrínsecos de estatic:meta (#449): índice disperso (vacío si no se usa).
+  metaIndex: Map<number,number>;
+  metaNodes: MetaNode[];
+  // Argumentos de tipo resueltos para llamadas genéricas (p. ej. describe<User>(), keysOf<T>()).
+  typeArgs: Map<number,string[]>;
   matchCoverage: string[]; receivers: string[]; types: string[]; members: number[]; selected: number[]; selectedModules: number[]; signatures: string[]; states: number[];
   constructionFields: number[][]; constantCodes: string[]; constantStates: string[]; constantValues: string[]; taskSources: number[][]; exactIntegers: string[]; conversions: string[]; caseValues: string[]; argumentParameters: number[]; argumentElements: number[];
   constructor(count: number) {
-    this.settled = new Map<number,string>(); this.matchCoverage = []; this.receivers = []; this.types = []; this.members = []; this.selected = []; this.selectedModules = []; this.signatures = []; this.states = [];
+    this.settled = new Map<number,string>(); this.metaIndex = new Map<number,number>(); this.metaNodes = []; this.typeArgs = new Map<number,string[]>();
+    this.matchCoverage = []; this.receivers = []; this.types = []; this.members = []; this.selected = []; this.selectedModules = []; this.signatures = []; this.states = [];
     this.constructionFields = []; this.constantCodes = []; this.constantStates = []; this.constantValues = []; this.taskSources = []; this.exactIntegers = []; this.conversions = []; this.caseValues = []; this.argumentParameters = []; this.argumentElements = [];
     for (let i: number = 0; i < count; i = i + 1) this.grow();
   }
@@ -16,6 +44,17 @@ export class TypedFile {
   grow(): void {
     { this.constructionFields.push([]); this.constantCodes.push(""); this.constantStates.push(""); this.constantValues.push(""); this.taskSources.push([]); this.matchCoverage.push(""); this.receivers.push(""); this.types.push(""); this.members.push(-1); this.selected.push(-1); this.selectedModules.push(-1); this.signatures.push(""); this.states.push(0); this.exactIntegers.push(""); this.conversions.push(""); this.caseValues.push(""); this.argumentParameters.push(-1); this.argumentElements.push(-1); }
   }
+}
+export function setMetaNode(file: ref<TypedFile>, id: number, node: MetaNode): void {
+  const existing: Optional<number> = file.metaIndex.get(id);
+  if (existing.isPresent()) { file.metaNodes[existing.value()] = node; return; }
+  file.metaIndex.set(id, file.metaNodes.length);
+  file.metaNodes.push(node);
+}
+export function getMetaNodeIndex(file: constRef<TypedFile>, id: number): number {
+  if (file.metaNodes.length == 0) return -1;
+  const found: Optional<number> = file.metaIndex.get(id);
+  return found.isPresent() ? found.value() : -1;
 }
 export function argumentParameter(file: constRef<TypedFile>, node: number, position: number): number {
   return file.argumentParameters[node] >= 0 ? file.argumentParameters[node] : position;

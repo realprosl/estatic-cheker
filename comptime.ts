@@ -3,7 +3,9 @@ import { ModuleGraph } from "../modules/index";
 import { decodeEscapes } from "../lexer/index";
 import { BindingResult, bindingChild, callableBinding } from "../binder/index";
 import { diagnosticAt, SourceDiagnostic, quoteSource } from "../diag/index";
-import { CheckResult, argumentParameter } from "./model";
+import { readText } from "../platform/index";
+import { CheckResult, argumentParameter, getMetaNodeIndex } from "./model";
+import { enclosingCallableInfo, formatMetaType, metaClassSymbol, sourceSliceOf } from "./meta";
 import { ConstantValue, constantNumber, constantInteger, constantIntegerText, constantBoolean, constantString, constantCast, constantNumeric, constantFloat, constantWord, constantSignedDouble } from "./constant";
 import { nativeNumericLiteral, nativeIntegerText, nativeBinaryPromotion } from "./numeric";
 import { numericType, functionParams, functionReturn, genericBase, genericArguments, semanticElement, semanticTuple, splitTypes, fixedArrayElement, fixedArraySize, replaceType, containsMemory } from "./types";
@@ -25,10 +27,12 @@ export class ConstantLocation {
 export class NativeComptime {
   graph: ModuleGraph; binding: BindingResult; checked: CheckResult;
   values: ConstantValue[]; cells: ConstantCell[]; environments: ConstantEnvironment[];
+  callSiteModules: number[]; callSiteNodes: number[];
   instructions: number; bytes: number; depth: number; rootModule: number; rootNode: number;
   lastValue: number; failureCode: string; failure: string; failureModule: number; failureNode: number; signal: string; returned: number;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
     this.graph = graph; this.binding = binding; this.checked = checked; this.values = []; this.cells = []; this.environments = [];
+    this.callSiteModules = []; this.callSiteNodes = [];
     this.instructions = 0; this.bytes = 0; this.depth = 0; this.rootModule = 0; this.rootNode = 0;
     this.lastValue = 0; this.failureCode = ""; this.failure = ""; this.failureModule = 0; this.failureNode = 0; this.signal = ""; this.returned = 0;
   }
@@ -258,8 +262,87 @@ export class NativeComptime {
     if (parent >= 0 && this.node(module,parent).kind == NodeKind.MemberCallExpression) { const object: number = bindingChild(this.node(module,parent),EdgeRole.Object); if (object >= 0 && this.checked.files[module].types[object] == "!Math") return value; }
     return conversion == "" ? value : this.convert(value,conversion,module,id);
   }
+  evalMeta(module: number, id: number, environment: number, mode: string, metaIdx: number): number {
+    const meta = this.checked.files[module].metaNodes[metaIdx];
+    if (meta.kind == "string") return this.put(constantString(meta.text),module,id);
+    if (meta.kind == "typeName" || meta.kind == "nameofType") {
+      const text: string = meta.text != "" ? meta.text : formatMetaType(this.graph,this.binding,this.checked,meta.typeExpr);
+      return this.put(constantString(text),module,id);
+    }
+    if (meta.kind == "stringArray") {
+      let arr = new ConstantValue("array","string[]");
+      for (const item of meta.items) arr.entries.push(this.put(constantString(item),module,id));
+      return this.put(arr,module,id);
+    }
+    if (meta.kind == "funcInfo") {
+      const fiSid: number = metaClassSymbol(this.graph,this.binding,"FuncInfo");
+      const piSid: number = metaClassSymbol(this.graph,this.binding,"ParamInfo");
+      const fiType: string = fiSid >= 0 ? "#" + numberToString(fiSid) : this.checked.files[module].types[id];
+      const piType: string = piSid >= 0 ? "#" + numberToString(piSid) : "ParamInfo";
+      let paramsArr = new ConstantValue("array",piType + "[]");
+      for (const p of meta.params) {
+        let pObj = new ConstantValue("object",piType);
+        pObj.keys = ["name","type","index","hasDefault","isRest"];
+        pObj.entries = [
+          this.put(constantString(p.name),module,id),
+          this.put(constantString(p.typeName),module,id),
+          this.put(constantNumber(p.index),module,id),
+          this.put(constantBoolean(p.hasDefault),module,id),
+          this.put(constantBoolean(p.isRest),module,id)
+        ];
+        paramsArr.entries.push(this.put(pObj,module,id));
+      }
+      let fObj = new ConstantValue("object",fiType);
+      fObj.keys = ["name","params","returnType","isAsync","module","line"];
+      fObj.entries = [
+        this.put(constantString(meta.text),module,id),
+        this.put(paramsArr,module,id),
+        this.put(constantString(meta.returnType),module,id),
+        this.put(constantBoolean(meta.isAsync),module,id),
+        this.put(constantString(meta.moduleName),module,id),
+        this.put(constantNumber(meta.line),module,id)
+      ];
+      return this.put(fObj,module,id);
+    }
+    if (meta.kind == "callerName" || meta.kind == "callerLine" || meta.kind == "argText") {
+      if (this.callSiteNodes.length == 0) return this.fail(module,id,"COMPTIME_VALUE_UNAVAILABLE","punto de llamada no disponible");
+      const siteMod: number = this.callSiteModules[this.callSiteModules.length - 1];
+      const siteNode: number = this.callSiteNodes[this.callSiteNodes.length - 1];
+      if (meta.kind == "callerName") return this.put(constantString(enclosingCallableInfo(this.graph,this.binding,siteMod,siteNode).name),module,id);
+      if (meta.kind == "callerLine") return this.put(constantNumber(this.node(siteMod,siteNode).start.line),module,id);
+      let at: number = 0;
+      let argNode: number = -1;
+      for (const edge of this.node(siteMod,siteNode).edges) if (edge.role == EdgeRole.Args) {
+        const pos: number = argumentParameter(this.checked.files[siteMod],edge.node,at);
+        if (pos == meta.paramIndex) { argNode = this.node(siteMod,edge.node).kind == NodeKind.NamedArgumentExpression ? bindingChild(this.node(siteMod,edge.node),EdgeRole.Value) : edge.node; break; }
+        at = at + 1;
+      }
+      const fileText: string = argNode >= 0 ? readText(this.graph.modules[siteMod].file) : "";
+      return this.put(constantString(argNode >= 0 ? sourceSliceOf(this.graph,siteMod,argNode,fileText) : ""),module,id);
+    }
+    if (meta.kind == "forEachField") {
+      const objVal: number = this.eval(module,meta.objArg,environment,mode);
+      if (this.failure != "") return 0;
+      const cell: number = this.reserve(environment,meta.objSym);
+      if (cell >= 0) { this.cells[cell].value = objVal; this.cells[cell].state = 1; }
+      for (const step of meta.stepNodes) {
+        if (this.node(module,step).kind == NodeKind.BlockStatement) {
+          const prevSignal: string = this.signal;
+          this.walk(module,step,environment,mode);
+          if (this.signal == "return") this.signal = prevSignal;
+        } else {
+          this.eval(module,step,environment,mode);
+        }
+        if (this.failure != "") return 0;
+      }
+      return 0;
+    }
+    return this.fail(module,id,"COMPTIME_UNSUPPORTED","intrínseco meta no soportado en comptime: " + meta.kind);
+  }
   inner(module: number, id: number, environment: number, mode: string): number {
     if (id < 0 || !this.step(module,id)) return 0;
+    const metaIdx: number = getMetaNodeIndex(this.checked.files[module],id);
+    if (metaIdx >= 0) return this.evalMeta(module,id,environment,mode,metaIdx);
     const n: rc<AstNode> = this.node(module,id); const name: string = this.checked.files[module].types[id];
     const exact: string = this.checked.files[module].exactIntegers[id]; if (exact != "") return this.put(constantInteger(exact,name),module,id);
     if (n.kind == NodeKind.LiteralExpression) {
@@ -485,7 +568,11 @@ export class NativeComptime {
       } else for (let a: number = 0; a < args.length; a = a+1) if ((a < positions.length ? positions[a] : a) == p) { value = this.convert(args[a],target,module,id); supplied = true; }
       if (!supplied) {
         const fallback: number = bindingChild(parameter,EdgeRole.DefaultValue);
-        if (fallback >= 0) value = this.convert(this.eval(fn.module,fallback,frame,mode),target,fn.module,fallback);
+        if (fallback >= 0) {
+          this.callSiteModules.push(module); this.callSiteNodes.push(id);
+          value = this.convert(this.eval(fn.module,fallback,frame,mode),target,fn.module,fallback);
+          this.callSiteModules.pop(); this.callSiteNodes.pop();
+        }
         else if (genericBase(target) == "Optional") value = this.put(new ConstantValue("optional",target),module,id);
         else { this.fail(module,id,"COMPTIME_ARITY","argumento requerido ausente"); break; }
       }

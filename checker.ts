@@ -1,4 +1,4 @@
-import { catalogArg, catalogVariant, closestName, diagnosticAt, SourceDiagnostic } from "../diag/index";
+import { catalogArg, catalogVariant, closestName, diagnosticAt, primaryLabelArg, relatedArg, suggestionArg, SourceDiagnostic } from "../diag/index";
 import {progressDetail} from "../platform/index";
 import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode, AstAttribute, AstEdge } from "../parser/index";
@@ -6,8 +6,9 @@ import { nativeBuiltinSignatures, BindingScope, BoundReference, BindingResult, B
 import { ModuleGraph, claimGraph, ownModule, ownNode } from "../modules/index";
 import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
-import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery } from "./model";
+import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery, MetaNode, MetaParamEntry, setMetaNode } from "./model";
 export { TypedFile, CheckResult } from "./model";
+import { metaIntrinsicName, metaClassSymbol, formatMetaType, formatMetaModuleName, enclosingCallableInfo, collectVisibleFields } from "./meta";
 import { attachModuleRecords } from "./module-records";
 import { evaluateNativeComptime } from "./comptime";
 import { rewriteOperatorCall, awaitReturned } from "./operators";
@@ -823,7 +824,34 @@ export class NativeChecker {
     if (this.freshShared(module,id,actual,genericBase(expected) == "Optional" ? genericArguments(expected)[0] : expected)) { this.result.files[module].conversions[id] = expected; return; }
     if (id >= 0 && actual != expected && actual != "!error" && expected != "!error" && expected != "" && this.compatible(actual,expected)) this.result.files[module].conversions[id] = expected;
     if (id >= 0 && functionClose(expected) >= 0 && !this.compatible(actual,expected)) { const padded: string = this.asyncArrow(module,id,actual,expected); if (padded != "") { this.requireType(module,id,padded,expected); return; } }
-    if (!this.compatible(actual, expected)) this.report(module, id, "E3001: Tipos incompatibles: se esperaba '" + this.displayType(expected) + "' y se encontró '" + this.displayType(actual) + "'" + catalogArg("esperado", this.displayType(expected)) + catalogArg("encontrado", this.displayType(actual)));
+    if (!this.compatible(actual, expected)) {
+      const shownExpected: string = this.displayType(expected);
+      const shownActual: string = this.displayType(actual);
+      let extra: string = "";
+      if (id >= 0) {
+        const parent: number = this.binding.files[module].parents[id];
+        if (parent >= 0 && this.kindOf(module, parent) == NodeKind.VariableDeclaration && this.attributeOf(module, parent, AttributeKind.DeclaredType) != "") {
+          const declNode: rc<AstNode> = this.node(module, parent);
+          extra = extra + relatedArg(this.graph.modules[module].file, declNode.start.offset, declNode.end.endOffset, "se espera '" + shownExpected + "' por esta declaración");
+        }
+      }
+      if (id >= 0 && genericBase(actual) == "Promise" && genericArguments(actual).length == 1 && this.compatible(genericArguments(actual)[0], expected)) {
+        const exprNode: rc<AstNode> = this.node(module, id);
+        const file: string = this.graph.modules[module].file;
+        this.report(
+          module,
+          id,
+          "E3001: Tipos incompatibles: se esperaba '" + shownExpected + "' y se encontró '" + shownActual + "'"
+            + catalogVariant("promesa")
+            + catalogArg("esperado", shownExpected)
+            + catalogArg("encontrado", shownActual)
+            + extra
+            + suggestionArg(file, exprNode.start.offset, exprNode.start.offset, "await ", "espera el resultado con 'await':")
+        );
+      } else {
+        this.report(module, id, "E3001: Tipos incompatibles: se esperaba '" + shownExpected + "' y se encontró '" + shownActual + "'" + catalogArg("esperado", shownExpected) + catalogArg("encontrado", shownActual) + extra);
+      }
+    }
   }
   // Comprueba si el valor de la posicion coincide con un tipo literal. Un
   // literal de tipo solo acepta el valor exacto: `"Hola"` no satisface
@@ -3034,24 +3062,38 @@ export class NativeChecker {
     const declaration: rc<AstNode> = this.node(ownerModule,candidate);
     for (const edge of declaration.edges) if (edge.role == EdgeRole.TypeParameters) return false;
     for (const argument of args) { const kind: NodeKind = this.kindOf(module,argument); if (kind == NodeKind.SpreadElement || kind == NodeKind.NamedArgumentExpression) return false; }
-    let required: number = 0; let total: number = 0; let names: string[] = [];
+    let required: number = 0; let total: number = 0; let names: string[] = []; let paramNodes: number[] = [];
     for (const edge of declaration.edges) if (edge.role == EdgeRole.Params) {
       const param: rc<AstNode> = this.node(ownerModule,edge.node);
       if (param.get(AttributeKind.Variadic) == "true") return false;
       if (param.get(AttributeKind.Optional) != "true" && bindingChild(param,EdgeRole.DefaultValue) < 0) required = required + 1;
-      names.push(param.get(AttributeKind.Name)); total = total + 1;
+      names.push(param.get(AttributeKind.Name)); paramNodes.push(edge.node); total = total + 1;
     }
     const name: string = this.attributeOf(ownerModule,candidate,AttributeKind.Name); const shown: string = this.signatureText(ownerModule,candidate);
+    const ownerFile: string = this.graph.modules[ownerModule].file;
+    const parameters: string[] = functionParams(this.signature(ownerModule,candidate));
     if (args.length < required || args.length > total) {
       const expected: string = required == total ? numberToString(total) : "de " + numberToString(required) + " a " + numberToString(total);
-      this.report(module,id,"E3007: Número de argumentos incorrecto al llamar a '" + name + "': esperados " + expected + ", recibidos " + numberToString(args.length) + "\nnota: firma: " + shown + catalogArg("funcion",name) + catalogArg("esperado",expected) + catalogArg("recibidos",numberToString(args.length)) + catalogArg("firma",shown));
+      let extra: string = relatedArg(ownerFile, declaration.start.offset, declaration.end.endOffset, "'" + name + "' se declara aquí");
+      if (args.length < required && args.length < paramNodes.length && args.length < parameters.length) {
+        const missingNode: rc<AstNode> = this.node(ownerModule, paramNodes[args.length]);
+        const missingName: string = names[args.length];
+        const missingType: string = this.displayType(parameters[args.length]);
+        extra = extra + relatedArg(ownerFile, missingNode.start.offset, missingNode.end.endOffset, "parámetro '" + missingName + "' declarado aquí");
+        extra = extra + primaryLabelArg("falta el argumento '" + missingName + ": " + missingType + "'");
+      }
+      this.report(module,id,"E3007: Número de argumentos incorrecto al llamar a '" + name + "': esperados " + expected + ", recibidos " + numberToString(args.length) + "\nnota: firma: " + shown + catalogArg("funcion",name) + catalogArg("esperado",expected) + catalogArg("recibidos",numberToString(args.length)) + catalogArg("firma",shown) + extra);
       return true;
     }
-    const parameters: string[] = functionParams(this.signature(ownerModule,candidate));
     for (let a: number = 0; a < args.length && a < parameters.length; a = a + 1) {
       const target: string = parameters[a]; const inner: string = genericBase(target) == "Optional" ? genericArguments(target)[0] : target;
       if (this.compatible(actual[a],target) || this.compatible(actual[a],inner)) continue;
-      this.report(module,args[a],"E3008: Argumento " + numberToString(a + 1) + " de '" + name + "' ('" + names[a] + "'): se esperaba '" + this.displayType(target) + "' y se encontró '" + this.displayType(actual[a]) + "'\nnota: firma: " + shown + catalogArg("numero",numberToString(a + 1)) + catalogArg("funcion",name) + catalogArg("parametro",names[a]) + catalogArg("esperado",this.displayType(target)) + catalogArg("encontrado",this.displayType(actual[a])) + catalogArg("firma",shown));
+      let extra: string = "";
+      if (a < paramNodes.length) {
+        const pNode: rc<AstNode> = this.node(ownerModule, paramNodes[a]);
+        extra = relatedArg(ownerFile, pNode.start.offset, pNode.end.endOffset, "parámetro '" + names[a] + "' declarado aquí");
+      }
+      this.report(module,args[a],"E3008: Argumento " + numberToString(a + 1) + " de '" + name + "' ('" + names[a] + "'): se esperaba '" + this.displayType(target) + "' y se encontró '" + this.displayType(actual[a]) + "'\nnota: firma: " + shown + catalogArg("numero",numberToString(a + 1)) + catalogArg("funcion",name) + catalogArg("parametro",names[a]) + catalogArg("esperado",this.displayType(target)) + catalogArg("encontrado",this.displayType(actual[a])) + catalogArg("firma",shown) + extra);
       return true;
     }
     return false;
@@ -4099,6 +4141,549 @@ export class NativeChecker {
     const target: number = sid < 0 ? -1 : this.origin(sid); if (target < 0 || this.binding.symbols[target].kind != "ClassDeclaration" || this.binding.symbols[target].module < 0) return false;
     return this.binding.symbols[target].name == "Number" && this.graph.modules[this.binding.symbols[target].module].file.endsWith("runtime/lib/number.ts");
   }
+  // ── Metaprogramación en compilación: estatic:meta (#449) ──────────────────
+  metaStringArrayType(): string { return this.sharing ? "rc<string[]>" : "string[]"; }
+  metaClassType(className: string): string {
+    const sid: number = metaClassSymbol(this.graph,this.binding,className);
+    if (sid < 0) return "!error";
+    return this.sharing ? "rc<" + this.nominal(sid) + ">" : this.nominal(sid);
+  }
+  // Comprueba si un nodo `id` está dentro del valor por defecto de un parámetro de una función.
+  // Devuelve [callableNode, paramNode] o [-1, -1] si no está en un valor por defecto.
+  metaDefaultContext(module: number, id: number): number[] {
+    let cur: number = id;
+    while (cur >= 0) {
+      const parent: number = this.binding.files[module].parents[cur];
+      if (parent >= 0 && this.kindOf(module,parent) == NodeKind.Parameter && bindingChild(this.node(module,parent),EdgeRole.DefaultValue) == cur) {
+        const fnNode: number = this.binding.files[module].parents[parent];
+        if (fnNode >= 0 && isCallableNodeKind(this.kindOf(module,fnNode))) return [fnNode, parent];
+      }
+      cur = parent;
+    }
+    return [-1, -1];
+  }
+  // Selecciona una declaración de función/método (con desambiguación explícita por <Firma> si hay sobrecargas).
+  selectMetaOverload(module: number, id: number, targetModule: number, declarations: number[], explicitTypes: string[], label: string): number {
+    if (declarations.length == 0) return -1;
+    if (declarations.length == 1) return declarations[0];
+    if (explicitTypes.length == 0) {
+      this.report(module,id,"META_AMBIGUOUS_OVERLOAD: '" + label + "' tiene varias sobrecargas; indica la firma como argumento de tipo (ej. funcInfo<(a: string) => void>(" + label + "))");
+      return -1;
+    }
+    const wanted: string = this.annotation(module,id,explicitTypes[0]);
+    if (wanted == "!error" || functionClose(wanted) < 0) {
+      this.report(module,id,"META_AMBIGUOUS_OVERLOAD: el argumento de tipo para desambiguar '" + label + "' debe ser una firma de función");
+      return -1;
+    }
+    const wantedParams: string[] = functionParams(wanted);
+    const wantedReturn: string = functionReturn(wanted);
+    let exact: number[] = [];
+    let compat: number[] = [];
+    for (const decl of declarations) {
+      const sig: string = this.signature(targetModule,decl);
+      const candParams: string[] = functionParams(sig);
+      const candReturn: string = functionReturn(sig);
+      if (candParams.length == wantedParams.length) {
+        let sameParams: boolean = true;
+        for (let i: number = 0; i < candParams.length; i = i + 1) if (memoryValue(candParams[i]) != memoryValue(wantedParams[i])) sameParams = false;
+        if (sameParams && memoryValue(candReturn) == memoryValue(wantedReturn)) { exact.push(decl); continue; }
+      }
+      if (this.compatible(sig,wanted) && this.compatible(wanted,sig)) compat.push(decl);
+    }
+    if (exact.length == 1) return exact[0];
+    if (exact.length == 0 && compat.length == 1) return compat[0];
+    this.report(module,id,"META_AMBIGUOUS_OVERLOAD: ninguna sobrecarga única de '" + label + "' coincide con '" + this.displayType(wanted) + "'");
+    return -1;
+  }
+  // Clona el cuerpo de la arrow de forEachField sustituyendo `name` por literal string y `value` por `__meta_obj.campo`.
+  cloneMetaBody(
+    module: number,
+    id: number,
+    nameParamSid: number,
+    valueParamSid: number,
+    fieldName: string,
+    objSym: number,
+    remapOld: ref<number[]>,
+    remapNew: ref<number[]>
+  ): number {
+    if (id < 0) return -1;
+    const n: rc<AstNode> = this.node(module,id);
+    if (n.kind == NodeKind.IdentifierExpression) {
+      const refSid: number = this.reference(module,id);
+      if (nameParamSid >= 0 && refSid == nameParamSid) {
+        return this.addNode(module,NodeKind.LiteralExpression,id,[new AstAttribute(AttributeKind.LiteralType,"string"),new AstAttribute(AttributeKind.Value,fieldName)],[]);
+      }
+      if (valueParamSid >= 0 && refSid == valueParamSid) {
+        const objRead: number = this.addNode(module,NodeKind.IdentifierExpression,id,[new AstAttribute(AttributeKind.Name,"__meta_obj")],[]);
+        this.binding.files[module].valueTargets[objRead] = objSym;
+        return this.addNode(module,NodeKind.MemberExpression,id,[new AstAttribute(AttributeKind.Optional,"false"),new AstAttribute(AttributeKind.Member,fieldName)],[new AstEdge(EdgeRole.Object,objRead)]);
+      }
+    }
+    // Pre-registrar cualquier símbolo local declarado por este nodo antes de clonar sus hijos.
+    const oldDeclSid: number = this.binding.files[module].declarations[id];
+    let newDeclSid: number = -1;
+    let declScope: number = this.binding.files[module].nodeScopes[id];
+    if (oldDeclSid >= 0 && oldDeclSid < this.binding.symbols.length) {
+      const oldSym: rc<BindingSymbol> = this.binding.symbols[oldDeclSid];
+      if (["VariableDeclaration","UsingDeclaration","ArrayBinding","ObjectBinding","Parameter"].includes(oldSym.kind)) {
+        this.binding.symbols.push(new BindingSymbol(oldSym.name,oldSym.kind,oldSym.scope,module,-1,oldSym.values,oldSym.types));
+        newDeclSid = this.binding.symbols.length - 1;
+        this.binding.scopes[oldSym.scope].symbols.push(newDeclSid);
+        this.result.symbolTypes.push("");
+        this.symbolStates.push(0);
+        remapOld.push(oldDeclSid);
+        remapNew.push(newDeclSid);
+      }
+    }
+    let edges: AstEdge[] = [];
+    for (const edge of n.edges) {
+      edges.push(new AstEdge(edge.role,this.cloneMetaBody(module,edge.node,nameParamSid,valueParamSid,fieldName,objSym,remapOld,remapNew)));
+    }
+    let attributes: AstAttribute[] = [];
+    for (const a of n.attributes) attributes.push(a);
+    const made: number = this.addNode(module,n.kind,id,attributes,edges);
+    this.binding.files[module].nodeScopes[made] = declScope;
+    if (newDeclSid >= 0) {
+      this.binding.symbols[newDeclSid].node = made;
+      this.binding.symbols[newDeclSid].declarations = [made];
+      this.binding.files[module].declarations[made] = newDeclSid;
+    }
+    let targetSid: number = this.binding.files[module].valueTargets[id];
+    if (targetSid >= 0) {
+      for (let i: number = remapOld.length - 1; i >= 0; i = i - 1) if (remapOld[i] == targetSid) { targetSid = remapNew[i]; break; }
+      this.binding.files[module].valueTargets[made] = targetSid;
+    }
+    let names: number[] = [];
+    for (const r of this.nodeReferences(module,id)) {
+      const old: rc<BoundReference> = this.binding.references[r];
+      let mappedSym: number = old.symbol;
+      let mappedTarget: number = old.target;
+      for (let i: number = remapOld.length - 1; i >= 0; i = i - 1) {
+        if (remapOld[i] == mappedSym) mappedSym = remapNew[i];
+        if (remapOld[i] == mappedTarget) mappedTarget = remapNew[i];
+      }
+      this.binding.references.push(new BoundReference(module,made,old.scope,old.name,old.space,mappedSym,mappedTarget,old.deferred));
+      names.push(this.binding.references.length - 1);
+    }
+    if (names.length > 0) this.extraReferences.set(numberToString(module) + ":" + numberToString(made),names);
+    return made;
+  }
+  checkMetaCall(module: number, id: number, name: string, expected: string): string {
+    const n: rc<AstNode> = this.node(module,id);
+    let args: number[] = [];
+    let explicitTypes: string[] = [];
+    for (const edge of n.edges) if (edge.role == EdgeRole.Args) args.push(edge.node);
+    for (const attr of n.attributes) if (attr.name == AttributeKind.TypeArgument) explicitTypes.push(attr.value);
+
+    // 1. nameof
+    if (name == "nameof") {
+      if (args.length == 0 && explicitTypes.length == 1) {
+        const typeText: string = this.annotation(module,id,explicitTypes[0]);
+        if (typeText == "!error") return "!error";
+        if (typeText.indexOf("@",0) >= 0) {
+          let meta = new MetaNode("nameofType"); meta.typeExpr = typeText;
+          setMetaNode(this.result.files[module],id,meta);
+          return "string";
+        }
+        let meta = new MetaNode("string");
+        meta.text = formatMetaType(this.graph,this.binding,this.result,typeText);
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      if (args.length == 0 && explicitTypes.length == 0) {
+        this.report(module,id,"META_TYPE_REQUIRED: nameof requiere un argumento o un parámetro de tipo <T>");
+        return "!error";
+      }
+      if (args.length != 1 || explicitTypes.length > 0) {
+        this.report(module,id,"META_NAMEOF_INVALID: nameof admite un único identificador, acceso a campo o parámetro de tipo <T>");
+        return "!error";
+      }
+      const arg: number = args[0];
+      const argNode: rc<AstNode> = this.node(module,arg);
+      if (argNode.kind == NodeKind.IdentifierExpression) {
+        const argSid: number = this.reference(module,arg);
+        if (argSid < 0) {
+          this.report(module,arg,"META_NAMEOF_INVALID: identificador desconocido '" + argNode.get(AttributeKind.Name) + "'");
+          return "!error";
+        }
+        let meta = new MetaNode("string");
+        meta.text = argNode.get(AttributeKind.Name);
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      if (argNode.kind == NodeKind.MemberExpression) {
+        const memberName: string = argNode.get(AttributeKind.Member);
+        const obj: number = bindingChild(argNode,EdgeRole.Object);
+        const objNode: rc<AstNode> = this.node(module,obj);
+        // Admitir Clase.prototype.metodo y Clase.constructor también en nameof.
+        let specialOk: boolean = false;
+        if (objNode.kind == NodeKind.IdentifierExpression) {
+          const clsSid: number = this.origin(this.reference(module,obj));
+          if (clsSid >= 0 && this.binding.symbols[clsSid].kind == "ClassDeclaration" && memberName == "constructor") specialOk = true;
+        } else if (objNode.kind == NodeKind.MemberExpression && objNode.get(AttributeKind.Member) == "prototype") {
+          const protoObj: number = bindingChild(objNode,EdgeRole.Object);
+          if (protoObj >= 0 && this.kindOf(module,protoObj) == NodeKind.IdentifierExpression) {
+            const clsSid: number = this.origin(this.reference(module,protoObj));
+            if (clsSid >= 0 && this.binding.symbols[clsSid].kind == "ClassDeclaration" && this.memberSymbol(this.nominal(clsSid),memberName) >= 0) specialOk = true;
+          }
+        }
+        if (!specialOk) {
+          const bound: number = this.reference(module,arg);
+          if (bound < 0) {
+            const recv: string = this.expression(module,obj,"");
+            if (recv == "!error") return "!error";
+            if (this.member(module,arg,recv,memberName) == "!error") return "!error";
+          }
+        }
+        let meta = new MetaNode("string");
+        meta.text = memberName;
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      this.report(module,arg,"META_NAMEOF_INVALID: nameof solo admite variables, funciones, campos o tipos, no expresiones arbitrarias");
+      return "!error";
+    }
+
+    // 2. typeName
+    if (name == "typeName") {
+      if (args.length == 0 && explicitTypes.length == 1) {
+        const typeText: string = this.annotation(module,id,explicitTypes[0]);
+        if (typeText == "!error") return "!error";
+        let meta = new MetaNode("typeName");
+        meta.typeExpr = typeText;
+        if (typeText.indexOf("@",0) < 0) meta.text = formatMetaType(this.graph,this.binding,this.result,typeText);
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      if (args.length == 1 && explicitTypes.length == 0) {
+        const exprType: string = this.expression(module,args[0],"");
+        if (exprType == "!error") return "!error";
+        let meta = new MetaNode("typeName");
+        meta.typeExpr = exprType;
+        if (exprType.indexOf("@",0) < 0) meta.text = formatMetaType(this.graph,this.binding,this.result,exprType);
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      this.report(module,id,"META_TYPE_REQUIRED: typeName requiere una expresión o un parámetro de tipo <T>");
+      return "!error";
+    }
+
+    // 3. funcInfo & paramNames
+    if (name == "funcInfo" || name == "paramNames") {
+      if (args.length != 1 || explicitTypes.length > 1) {
+        this.report(module,id,"META_FUNCTION_NOT_STATIC: " + name + " requiere una función, método o constructor estático");
+        return "!error";
+      }
+      const arg: number = args[0];
+      const argNode: rc<AstNode> = this.node(module,arg);
+      let targetMod: number = -1;
+      let targetNode: number = -1;
+      let fnName: string = "";
+      let overrideReturn: string = "";
+      let implicitCtorLine: number = 0;
+
+      if (argNode.kind == NodeKind.IdentifierExpression) {
+        const rawSid: number = this.reference(module,arg);
+        const symId: number = rawSid >= 0 ? this.origin(rawSid) : -1;
+        if (symId < 0) {
+          this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + argNode.get(AttributeKind.Name) + "' no es una función conocida");
+          return "!error";
+        }
+        const sym: rc<BindingSymbol> = this.binding.symbols[symId];
+        if (sym.kind == "FunctionDeclaration" && sym.module >= 0) {
+          const picked: number = this.selectMetaOverload(module,id,sym.module,sym.declarations,explicitTypes,sym.name);
+          if (picked < 0) return "!error";
+          targetMod = sym.module;
+          targetNode = picked;
+          fnName = sym.name;
+          // Garantizar que el retorno deducido esté calculado.
+          this.symbolType(symId,sym.module,picked);
+        } else if (sym.kind == "VariableDeclaration" && sym.module >= 0 && this.attributeOf(sym.module,sym.node,AttributeKind.Mutable) != "true") {
+          const init: number = bindingChild(this.node(sym.module,sym.node),EdgeRole.Initializer);
+          if (init >= 0 && this.kindOf(sym.module,init) == NodeKind.ArrowFunctionExpression) {
+            targetMod = sym.module;
+            targetNode = init;
+            fnName = sym.name;
+            this.symbolType(symId,sym.module,sym.node);
+          } else {
+            this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + sym.name + "' no es una función conocida en tiempo de compilación");
+            return "!error";
+          }
+        } else {
+          this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + sym.name + "' es un valor dinámico o parámetro, no una función conocida");
+          return "!error";
+        }
+      } else if (argNode.kind == NodeKind.MemberExpression) {
+        const memberName: string = argNode.get(AttributeKind.Member);
+        const obj: number = bindingChild(argNode,EdgeRole.Object);
+        const objNode: rc<AstNode> = this.node(module,obj);
+        const bound: number = this.reference(module,arg);
+        if (bound >= 0) {
+          const symId: number = this.origin(bound);
+          const sym: rc<BindingSymbol> = this.binding.symbols[symId];
+          if (sym.kind == "FunctionDeclaration" && sym.module >= 0) {
+            const picked: number = this.selectMetaOverload(module,id,sym.module,sym.declarations,explicitTypes,sym.name);
+            if (picked < 0) return "!error";
+            targetMod = sym.module; targetNode = picked; fnName = sym.name;
+            this.symbolType(symId,sym.module,picked);
+          } else {
+            this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + memberName + "' no es una función conocida");
+            return "!error";
+          }
+        } else if (objNode.kind == NodeKind.MemberExpression && objNode.get(AttributeKind.Member) == "prototype") {
+          // Clase.prototype.metodo
+          const clsExpr: number = bindingChild(objNode,EdgeRole.Object);
+          const clsSid: number = clsExpr >= 0 && this.kindOf(module,clsExpr) == NodeKind.IdentifierExpression ? this.origin(this.reference(module,clsExpr)) : -1;
+          if (clsSid < 0 || this.binding.symbols[clsSid].kind != "ClassDeclaration") {
+            this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + memberName + "' requiere una clase conocida antes de '.prototype'");
+            return "!error";
+          }
+          const mSid: number = this.memberSymbol(this.nominal(clsSid),memberName);
+          if (mSid < 0 || this.binding.symbols[mSid].kind != "ClassMethod") {
+            this.report(module,arg,"META_FUNCTION_NOT_STATIC: la clase '" + this.binding.symbols[clsSid].name + "' no declara el método '" + memberName + "'");
+            return "!error";
+          }
+          const mSym: rc<BindingSymbol> = this.binding.symbols[mSid];
+          const picked: number = this.selectMetaOverload(module,id,mSym.module,mSym.declarations,explicitTypes,this.binding.symbols[clsSid].name + ".prototype." + memberName);
+          if (picked < 0) return "!error";
+          targetMod = mSym.module; targetNode = picked; fnName = memberName;
+          this.symbolType(mSid,mSym.module,picked);
+        } else if (objNode.kind == NodeKind.IdentifierExpression) {
+          const clsSid: number = this.origin(this.reference(module,obj));
+          if (clsSid < 0 || this.binding.symbols[clsSid].kind != "ClassDeclaration") {
+            this.report(module,arg,"META_FUNCTION_NOT_STATIC: solo se admite una función, Clase.prototype.metodo o Clase.constructor");
+            return "!error";
+          }
+          const clsSym: rc<BindingSymbol> = this.binding.symbols[clsSid];
+          if (memberName == "constructor") {
+            let ctors: number[] = [];
+            for (const edge of this.node(clsSym.module,clsSym.node).edges) {
+              if (edge.role == EdgeRole.Methods && this.attributeOf(clsSym.module,edge.node,AttributeKind.Name) == "constructor") ctors.push(edge.node);
+            }
+            if (ctors.length == 0) {
+              targetMod = clsSym.module; targetNode = -1; fnName = "constructor";
+              overrideReturn = clsSym.name; implicitCtorLine = this.node(clsSym.module,clsSym.node).start.line;
+            } else {
+              const picked: number = this.selectMetaOverload(module,id,clsSym.module,ctors,explicitTypes,clsSym.name + ".constructor");
+              if (picked < 0) return "!error";
+              targetMod = clsSym.module; targetNode = picked; fnName = "constructor"; overrideReturn = clsSym.name;
+            }
+          } else {
+            const mSid: number = this.memberSymbol("class:" + this.nominal(clsSid),memberName);
+            if (mSid < 0 || this.binding.symbols[mSid].kind != "ClassMethod") {
+              this.report(module,arg,"META_FUNCTION_NOT_STATIC: '" + clsSym.name + "." + memberName + "' no es un método estático conocido");
+              return "!error";
+            }
+            const mSym: rc<BindingSymbol> = this.binding.symbols[mSid];
+            const picked: number = this.selectMetaOverload(module,id,mSym.module,mSym.declarations,explicitTypes,clsSym.name + "." + memberName);
+            if (picked < 0) return "!error";
+            targetMod = mSym.module; targetNode = picked; fnName = memberName;
+            this.symbolType(mSid,mSym.module,picked);
+          }
+        } else {
+          this.report(module,arg,"META_FUNCTION_NOT_STATIC: la función no se puede determinar estáticamente en compilación");
+          return "!error";
+        }
+      } else {
+        this.report(module,arg,"META_FUNCTION_NOT_STATIC: la función no se puede determinar estáticamente en compilación");
+        return "!error";
+      }
+
+      let paramEntries: MetaParamEntry[] = [];
+      let pNames: string[] = [];
+      if (targetNode >= 0) {
+        const declNode: rc<AstNode> = this.node(targetMod,targetNode);
+        let idx: number = 0;
+        for (const edge of declNode.edges) if (edge.role == EdgeRole.Params) {
+          const pNode: rc<AstNode> = this.node(targetMod,edge.node);
+          const pName: string = pNode.get(AttributeKind.Name);
+          const pSid: number = this.binding.files[targetMod].declarations[edge.node];
+          const pTypeRaw: string = pSid >= 0 ? this.symbolType(pSid,targetMod,edge.node) : this.parameterType(targetMod,edge.node);
+          const pHasDefault: boolean = bindingChild(pNode,EdgeRole.DefaultValue) >= 0;
+          const pIsRest: boolean = pNode.get(AttributeKind.Variadic) == "true";
+          const cleanType: string = pTypeRaw.startsWith("...") ? pTypeRaw.slice(3,pTypeRaw.length) : pTypeRaw;
+          paramEntries.push(new MetaParamEntry(pName,formatMetaType(this.graph,this.binding,this.result,cleanType),idx,pHasDefault,pIsRest));
+          pNames.push(pName);
+          idx = idx + 1;
+        }
+      }
+      if (name == "paramNames") {
+        let meta = new MetaNode("stringArray");
+        meta.items = pNames;
+        setMetaNode(this.result.files[module],id,meta);
+        return this.metaStringArrayType();
+      }
+      let meta = new MetaNode("funcInfo");
+      meta.text = fnName;
+      meta.targetModule = targetMod;
+      meta.targetNode = targetNode;
+      meta.params = paramEntries;
+      meta.isAsync = targetNode >= 0 ? this.asynchronous(targetMod,targetNode) : false;
+      meta.moduleName = formatMetaModuleName(this.graph,targetMod);
+      meta.line = targetNode >= 0 ? this.node(targetMod,targetNode).start.line : implicitCtorLine;
+      if (overrideReturn != "") meta.returnType = overrideReturn;
+      else {
+        const sig: string = this.signature(targetMod,targetNode);
+        meta.returnType = formatMetaType(this.graph,this.binding,this.result,functionReturn(sig));
+      }
+      setMetaNode(this.result.files[module],id,meta);
+      return this.metaClassType("FuncInfo");
+    }
+
+    // 4. currentFunction & currentParams
+    if (name == "currentFunction" || name == "currentParams") {
+      if (args.length != 0 || explicitTypes.length != 0) {
+        this.report(module,id,name + " no recibe argumentos");
+        return "!error";
+      }
+      const enc = enclosingCallableInfo(this.graph,this.binding,module,id);
+      if (name == "currentFunction") {
+        let meta = new MetaNode("string"); meta.text = enc.name;
+        setMetaNode(this.result.files[module],id,meta);
+        return "string";
+      }
+      let meta = new MetaNode("stringArray"); meta.items = enc.params;
+      setMetaNode(this.result.files[module],id,meta);
+      return this.metaStringArrayType();
+    }
+
+    // 5. callerName, callerLine & argText (solo como valor por defecto de un parámetro)
+    if (name == "callerName" || name == "callerLine" || name == "argText") {
+      const ctx: number[] = this.metaDefaultContext(module,id);
+      const fnNode: number = ctx[0];
+      const paramNode: number = ctx[1];
+      if (fnNode < 0 || paramNode < 0) {
+        const code: string = name == "argText" ? "META_ARGTEXT_INVALID" : "META_CALLER_DEFAULT_ONLY";
+        this.report(module,id,code + ": " + name + "() solo puede usarse como valor por defecto de un parámetro");
+        return "!error";
+      }
+      if (name == "callerName") {
+        if (args.length != 0 || explicitTypes.length != 0) { this.report(module,id,"callerName() no recibe argumentos"); return "!error"; }
+        setMetaNode(this.result.files[module],id,new MetaNode("callerName"));
+        return "string";
+      }
+      if (name == "callerLine") {
+        if (args.length != 0 || explicitTypes.length != 0) { this.report(module,id,"callerLine() no recibe argumentos"); return "!error"; }
+        setMetaNode(this.result.files[module],id,new MetaNode("callerLine"));
+        return "number";
+      }
+      if (args.length != 1 || explicitTypes.length != 0 || this.kindOf(module,args[0]) != NodeKind.IdentifierExpression) {
+        this.report(module,id,"META_ARGTEXT_INVALID: argText requiere el nombre de un parámetro de la misma función");
+        return "!error";
+      }
+      const targetSid: number = this.reference(module,args[0]);
+      let foundIdx: number = -1;
+      let idx: number = 0;
+      for (const edge of this.node(module,fnNode).edges) if (edge.role == EdgeRole.Params) {
+        if (edge.node != paramNode && this.binding.files[module].declarations[edge.node] == targetSid) foundIdx = idx;
+        idx = idx + 1;
+      }
+      if (foundIdx < 0) {
+        this.report(module,args[0],"META_ARGTEXT_INVALID: '" + this.attributeOf(module,args[0],AttributeKind.Name) + "' no es otro parámetro de esta función");
+        return "!error";
+      }
+      let meta = new MetaNode("argText");
+      meta.paramIndex = foundIdx;
+      setMetaNode(this.result.files[module],id,meta);
+      return "string";
+    }
+
+    // 6. fieldNames<T>()
+    if (name == "fieldNames") {
+      if (explicitTypes.length != 1 || args.length != 0) {
+        this.report(module,id,"META_TYPE_REQUIRED: fieldNames<T>() requiere exactamente un argumento de tipo <T>");
+        return "!error";
+      }
+      const typeText: string = this.annotation(module,id,explicitTypes[0]);
+      if (typeText == "!error") return "!error";
+      if (typeText.indexOf("@",0) >= 0) {
+        let meta = new MetaNode("fieldNames");
+        meta.typeExpr = typeText;
+        meta.targetModule = module;
+        meta.targetNode = id;
+        setMetaNode(this.result.files[module],id,meta);
+        return this.metaStringArrayType();
+      }
+      const plain: string = memoryValue(typeText);
+      const ownerSid: number = this.nominalSymbol(plain);
+      if (ownerSid < 0 || !["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[ownerSid].kind)) {
+        this.report(module,id,"META_FIELD_TARGET_INVALID: fieldNames<T>() requiere una clase o interfaz, no '" + this.displayType(typeText) + "'");
+        return "!error";
+      }
+      const fields = collectVisibleFields(this.graph,this.binding,this.result,module,id,typeText);
+      let names: string[] = [];
+      for (const f of fields) names.push(f.name);
+      let meta = new MetaNode("stringArray");
+      meta.items = names;
+      setMetaNode(this.result.files[module],id,meta);
+      return this.metaStringArrayType();
+    }
+
+    // 7. forEachField(obj, (name, value) => ...)
+    if (name == "forEachField") {
+      if (args.length != 2) {
+        this.report(module,id,"META_FIELD_TARGET_INVALID: forEachField requiere (objeto, (nombre, valor) => ...)");
+        return "!error";
+      }
+      const objArg: number = args[0];
+      const visitArg: number = args[1];
+      const objType: string = this.expression(module,objArg,"");
+      if (objType == "!error") return "!error";
+      const objPlain: string = memoryValue(objType);
+      const ownerSid: number = this.nominalSymbol(objPlain);
+      if (ownerSid < 0 || !["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[ownerSid].kind)) {
+        this.report(module,objArg,"META_FIELD_TARGET_INVALID: forEachField requiere un objeto de clase o interfaz, no '" + this.displayType(objType) + "'");
+        return "!error";
+      }
+      const visitNode: rc<AstNode> = this.node(module,visitArg);
+      if (visitNode.kind != NodeKind.ArrowFunctionExpression) {
+        this.report(module,visitArg,"META_FIELD_TARGET_INVALID: el segundo argumento de forEachField debe ser una arrow function literal '(name, value) => ...'");
+        return "!error";
+      }
+      let nameParamSid: number = -1;
+      let valueParamSid: number = -1;
+      let paramCount: number = 0;
+      for (const edge of visitNode.edges) if (edge.role == EdgeRole.Params) {
+        const pSid: number = this.binding.files[module].declarations[edge.node];
+        if (paramCount == 0) nameParamSid = pSid;
+        else if (paramCount == 1) valueParamSid = pSid;
+        paramCount = paramCount + 1;
+      }
+      if (paramCount > 2) {
+        this.report(module,visitArg,"META_FIELD_TARGET_INVALID: el callback de forEachField admite como máximo 2 parámetros (nombre, valor)");
+        return "!error";
+      }
+      const visitBody: number = bindingChild(visitNode,EdgeRole.Body);
+      // Marcar la arrow original y sus parámetros como comprobados: cada campo tiene su propia copia tipada.
+      this.result.files[module].types[visitArg] = "!meta-unrolled";
+      this.result.files[module].states[visitArg] = 2;
+      if (nameParamSid >= 0) { this.result.symbolTypes[nameParamSid] = "string"; this.symbolStates[nameParamSid] = 2; }
+      if (valueParamSid >= 0) { this.result.symbolTypes[valueParamSid] = "void"; this.symbolStates[valueParamSid] = 2; }
+
+      const fields = collectVisibleFields(this.graph,this.binding,this.result,module,id,objType);
+      const objDecl: number = this.addNode(module,NodeKind.VariableDeclaration,id,[new AstAttribute(AttributeKind.Name,"__meta_obj_" + numberToString(id)),new AstAttribute(AttributeKind.Mutable,"false")],[]);
+      const objSymType: string = this.sharing ? objType : (borrowedType(objType) ? objType : "constRef<" + objPlain + ">");
+      const objSym: number = this.addSymbol("__meta_obj_" + numberToString(id),"VariableDeclaration",this.binding.files[module].nodeScopes[id],module,objDecl,objSymType);
+      this.result.files[module].types[objDecl] = objSymType;
+      this.result.files[module].states[objDecl] = 2;
+
+      let meta = new MetaNode("forEachField");
+      meta.objSym = objSym;
+      meta.objArg = objArg;
+      for (const f of fields) {
+        let remapOld: number[] = [];
+        let remapNew: number[] = [];
+        const cloned: number = this.cloneMetaBody(module,visitBody,nameParamSid,valueParamSid,f.name,objSym,remapOld,remapNew);
+        if (this.kindOf(module,cloned) == NodeKind.BlockStatement) this.statement(module,cloned,"void",0);
+        else this.expression(module,cloned,"");
+        meta.stepNodes.push(cloned);
+      }
+      setMetaNode(this.result.files[module],id,meta);
+      return "void";
+    }
+
+    return "!error";
+  }
   call(module: number, id: number, callable: string, sid: number, receiver: string = "", expected: string = ""): string {
     if (callable.startsWith("!dyn.")) return this.dynamicCall(module,id,callable.slice(5,callable.length),receiver);
     if (this.dynamics && looseType(memoryValue(callable))) return memoryValue(callable) == "any" ? this.dynamicCall(module,id,"","any") : this.unknownUse(module,id,callable);
@@ -4405,7 +4990,7 @@ export class NativeChecker {
       if (matches) {
         let score: number = rest >= 0 ? -1 : 0; const patterns: string[] = functionParams(signature);
         for (let a: number = 0; a < args.length; a = a+1) { const p: number = positions[a]; const pattern: string = argumentType(patterns[p],this.kindOf(module,args[a]) == NodeKind.SpreadElement); score = score+(genericNames.includes(pattern) ? 2 : 4); }
-        if (score > selectedScore) { selected = candidate; selectedScore = score; ambiguous = false; selectedType = returns; selectedPositions = positions; this.result.files[module].signatures[id] = "(" + parameters.join(",") + ")=>" + returns; }
+        if (score > selectedScore) { selected = candidate; selectedScore = score; ambiguous = false; selectedType = returns; selectedPositions = positions; this.result.files[module].signatures[id] = "(" + parameters.join(",") + ")=>" + returns; if (genericValues.length > 0) this.result.files[module].typeArgs.set(id,genericValues); }
         else if (score == selectedScore) { let loose: boolean = false; if (this.dynamics) for (const value of actual) if (dynamicType(memoryValue(value))) loose = true; ambiguous = !loose; }
       }
     }
@@ -4609,7 +5194,13 @@ export class NativeChecker {
       if (functionClose(callable) < 0) { this.report(module,callee,"No se puede llamar a un valor de tipo '" + this.displayType(callable) + "': no es una función"); return "!error"; }
       return this.call(module,id,callable,-1,"",expected);
     }
-    if (kind == NodeKind.CallExpression) { const sid: number = this.reference(module,id); const called: string = this.runtimeNumber(sid) ? this.call(module,id,"!Number",-1,"",expected) : this.call(module,id,this.flowType(sid,module,id),sid,"",expected); this.jsonConstant(module,id,this.result.files[module].selectedModules[id]); return called; }
+    if (kind == NodeKind.CallExpression) {
+      const sid: number = this.reference(module,id);
+      const metaName: string = metaIntrinsicName(this.graph,this.binding,sid);
+      if (metaName != "") return this.checkMetaCall(module,id,metaName,expected);
+      const called: string = this.runtimeNumber(sid) ? this.call(module,id,"!Number",-1,"",expected) : this.call(module,id,this.flowType(sid,module,id),sid,"",expected);
+      this.jsonConstant(module,id,this.result.files[module].selectedModules[id]); return called;
+    }
     if (kind == NodeKind.GenericIdentifierExpression) {
       let args: string[] = []; for (const a of n.attributes) if (a.name == AttributeKind.TypeArgument) args.push(a.value);
       const text: string = this.annotation(module,id,n.get(AttributeKind.Name) + "<" + args.join(",") + ">");
@@ -4620,6 +5211,23 @@ export class NativeChecker {
     if (kind == NodeKind.MemberCallExpression && this.hierarchy && n.get(AttributeKind.Method).startsWith("$super.")) return this.superCall(module,id,expected);
     if (kind == NodeKind.MemberExpression || kind == NodeKind.MemberCallExpression) {
       const object: number = bindingChild(n,EdgeRole.Object); const bound: number = this.reference(module,id);
+      if (kind == NodeKind.MemberCallExpression && bound >= 0) {
+        const metaName: string = metaIntrinsicName(this.graph,this.binding,bound);
+        if (metaName != "") {
+          this.result.files[module].types[object] = "namespace";
+          this.result.files[module].states[object] = 2;
+          return this.checkMetaCall(module,id,metaName,expected);
+        }
+      }
+      // Alias estilo TypeScript: fn.name para funciones conocidas en compilación (#449).
+      if (kind == NodeKind.MemberExpression && bound < 0 && n.get(AttributeKind.Member) == "name" && this.kindOf(module,object) == NodeKind.IdentifierExpression) {
+        const fnSid: number = this.origin(this.reference(module,object));
+        if (fnSid >= 0 && this.binding.symbols[fnSid].kind == "FunctionDeclaration" && this.binding.symbols[fnSid].module >= 0) {
+          let meta = new MetaNode("string"); meta.text = this.binding.symbols[fnSid].name;
+          setMetaNode(this.result.files[module],id,meta);
+          return "string";
+        }
+      }
       let receiver: string = "namespace";
       if (bound < 0) receiver = this.expression(module,object,"");
       else { this.result.files[module].types[object] = "namespace"; this.result.files[module].states[object] = 2; }
@@ -4732,7 +5340,18 @@ export class NativeChecker {
         this.result.files[module].signatures[id] = (sourceCount > 0 ? "(" + source + ")=>" : "()=>") + valueType; return valueType;
       }
       const sid: number = this.nominalSymbol(valueType);
-      if (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration") { this.report(module,id,"new requiere una clase"); return "!error"; }
+      if (sid < 0 || this.binding.symbols[sid].kind != "ClassDeclaration") {
+        const className: string = n.get(AttributeKind.ClassName);
+        const isArr: boolean = className == "Array" || className.startsWith("Array<");
+        this.report(
+          module,
+          id,
+          "E3014: 'new' requiere una clase, pero '" + className + "' no es una clase"
+            + catalogArg("nombre", className)
+            + (isArr ? catalogVariant("array") : "")
+        );
+        return "!error";
+      }
       if (this.hierarchy && this.attributeOf(this.binding.symbols[sid].module,this.binding.symbols[sid].node,AttributeKind.Abstract) == "true") { this.report(module,id,"E4507: no se puede crear un '" + this.displayType(valueType) + "': es una clase abstract\nayuda: crea una clase que la extienda"); return "!error"; }
       const constructorId: number = this.memberSymbol(valueType,"constructor");
       if (constructorId >= 0) this.call(module,id,this.instantiateMember(valueType,this.symbolType(constructorId,module,id)),constructorId,valueType);
@@ -5145,7 +5764,32 @@ export class NativeChecker {
         // #232: con index signature, las claves que no son campos fijos van al diccionario #resto.
         const rest: number = field < 0 ? this.memberSymbol(expected,"#resto") : -1;
         if (rest >= 0) { const parts: string[] = genericArguments(this.symbolType(rest,module,id)); if (parts[0] != "string") this.report(module,edge.node,"Solo una index signature con clave string admite campos en el literal"); this.requireType(module,value,this.expression(module,value,parts[1]),parts[1]); }
-        else if (field < 0) { this.report(module,edge.node,"Campo desconocido '" + name + "'"); this.expression(module,value,""); }
+        else if (field < 0) {
+          const shownType: string = this.displayType(expected);
+          const validFields: string[] = this.memberNames(expected);
+          const sug: string = closestName(name, validFields);
+          let rel: string = "";
+          const expSid: number = this.nominalSymbol(expected);
+          if (expSid >= 0) {
+            const expOwner = this.binding.symbols[expSid];
+            if (expOwner.module >= 0 && expOwner.node >= 0) {
+              const expNode: rc<AstNode> = this.node(expOwner.module, expOwner.node);
+              rel = relatedArg(this.graph.modules[expOwner.module].file, expNode.start.offset, expNode.end.endOffset, "'" + shownType + "' se declara aquí");
+            }
+          }
+          const fieldList: string = validFields.length > 0 ? validFields.join(", ") : "(ninguno)";
+          this.report(
+            module,
+            edge.node,
+            "E3015: Campo desconocido '" + name + "' en '" + shownType + "'"
+              + catalogArg("campo", name)
+              + catalogArg("tipo", shownType)
+              + catalogArg("campos", fieldList)
+              + (sug != "" ? catalogArg("sugerencia", sug) + catalogVariant("sugerencia") : "")
+              + rel
+          );
+          this.expression(module,value,"");
+        }
         else {
           const valueType: string = this.instantiateMember(expected,this.symbolType(field,module,id)); const actual: string = this.expression(module,value,valueType);
           for (const contract of contracts) { const requirement: number = this.memberSymbol(contract,name); if (requirement >= 0) this.requireType(module,value,actual,this.instantiateMember(contract,this.symbolType(requirement,module,id))); }
@@ -5153,9 +5797,21 @@ export class NativeChecker {
       }
       for (const contract of contracts) {
         const sid: number = this.nominalSymbol(contract); const owner = this.binding.symbols[sid]; const declaration: rc<AstNode> = this.node(owner.module,owner.node);
+        const ownerFile: string = this.graph.modules[owner.module].file;
+        const shownContract: string = this.displayType(contract);
         for (const edge of declaration.edges) if (edge.role == EdgeRole.Fields || edge.role == EdgeRole.Methods) {
           const field: rc<AstNode> = this.node(owner.module,edge.node);
-          if (!provided.includes(field.get(AttributeKind.Name)) && !spreadFields.includes(field.get(AttributeKind.Name)) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") this.report(module,id,"Falta el campo '" + field.get(AttributeKind.Name) + "'");
+          const fieldName: string = field.get(AttributeKind.Name);
+          if (!provided.includes(fieldName) && !spreadFields.includes(fieldName) && field.get(AttributeKind.Optional) != "true" && field.get(AttributeKind.Optional) != "rest") {
+            this.report(
+              module,
+              id,
+              "E3016: Falta el campo '" + fieldName + "' en '" + shownContract + "'"
+                + catalogArg("campo", fieldName)
+                + catalogArg("tipo", shownContract)
+                + relatedArg(ownerFile, field.start.offset, field.end.endOffset, "campo '" + fieldName + "' declarado aquí")
+            );
+          }
         }
       } return expected;
     }
@@ -5349,8 +6005,17 @@ return valueType;
     else if (genericBase(container) == "Set" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
     else if (genericBase(container) == "Generator" && kind == NodeKind.ForOfStatement) element = genericArguments(container)[0];
     else if (genericBase(container) == "AsyncGenerator" && kind == NodeKind.ForOfStatement && n.get(AttributeKind.Await) == "true") element = "Promise<" + genericArguments(container)[0] + ">";
-    else if (genericBase(container) == "AsyncGenerator") this.report(module,source,"Un AsyncGenerator se recorre con for await (const x of g)");
-    else this.report(module,source,"El tipo no es iterable en " + nodeKindName(kind));
+    else if (genericBase(container) == "AsyncGenerator") this.report(module,source,"E3020: Un AsyncGenerator se recorre con for await (const x of g)");
+    else {
+      const shownContainer: string = this.displayType(container);
+      this.report(
+        module,
+        source,
+        "E3020: El tipo '" + shownContainer + "' no es iterable"
+          + catalogArg("tipo", shownContainer)
+          + (container == "number" ? catalogVariant("numero") : "")
+      );
+    }
     if (kind == NodeKind.ForInStatement && !(this.dynamics && dynamicType(container))) { if (genericBase(container) == "Map") element = genericArguments(container)[0]; else element = "number"; }
     if (n.get(AttributeKind.Await) == "true") {
       this.awaitContext(module,id);
@@ -5589,7 +6254,13 @@ return valueType;
       }
       this.afterSwitch(module,id); this.switches = this.switches - 1; return;
     }
-    if (kind == NodeKind.BreakStatement || kind == NodeKind.ContinueStatement) { if (loop == 0 && (kind == NodeKind.ContinueStatement || this.switches == 0)) this.report(module,id,nodeKindName(kind) + " fuera de su contexto de bucle/switch"); return; }
+    if (kind == NodeKind.BreakStatement || kind == NodeKind.ContinueStatement) {
+      if (loop == 0 && (kind == NodeKind.ContinueStatement || this.switches == 0)) {
+        const kw: string = kind == NodeKind.BreakStatement ? "break" : "continue";
+        this.report(module,id,"E3023: '" + kw + "' solo se puede usar dentro de un bucle" + catalogArg("palabra", kw));
+      }
+      return;
+    }
     if (!this.literalsReady && kind == NodeKind.InterfaceDeclaration && this.literalInterface(module,id)) { this.deferredModules.push(module); this.deferredNodes.push(id); return; }
     if (kind == NodeKind.ClassDeclaration || kind == NodeKind.InterfaceDeclaration) {
       if (n.get(AttributeKind.Extends) != "" || n.get(AttributeKind.Implements) != "") this.contracts(module,id);
@@ -5936,7 +6607,7 @@ return valueType;
     profileEnd("types-statements",statementsProfile); const arrowsProfile = profileBegin();
     // Arrows may be reached only as values, not statements. Validate their bodies too.
     for (let m: number = 0; m < this.graph.modules.length; m = m + 1) for (let id: number = 0; id < this.result.files[m].types.length; id = id + 1) {
-      if (this.binding.files[m].nodeScopes[id] >= 0 && this.kindOf(m,id) == NodeKind.ArrowFunctionExpression) this.statement(m,id,"",0);
+      if (this.binding.files[m].nodeScopes[id] >= 0 && this.kindOf(m,id) == NodeKind.ArrowFunctionExpression && this.result.files[m].types[id] != "!meta-unrolled") this.statement(m,id,"",0);
       if (this.binding.files[m].nodeScopes[id] >= 0 && this.kindOf(m,id) == NodeKind.Decorator) this.decorator(m,id);
     }
     // Las formas de los literales, cuando sus valores ya se han comprobado con su
