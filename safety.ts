@@ -690,17 +690,30 @@ export class SafetyAnalyzer {
     }
     // Una closure que se usa a sí misma, o a otra declarada después: al crearla su variable aún no
     // tiene valor. Si ninguna sale de la función, la variable se vacía al terminar (scoped): así no
-    // queda el ciclo de la closure que se guarda a sí misma.
+    // queda el ciclo de la closure que se guarda a sí misma. Si una const autorrecursiva escapa,
+    // usa modo "self" (sin Cell ni ciclo).
     let scoped: Set<number> = new Set<number>();
     for (const capture of this.result.captures) if (this.usedAhead(capture) && !this.sharedSymbols.has(capture.symbol)) { this.sharedSymbols.add(capture.symbol); scoped.add(capture.symbol); }
     if (this.sharedSymbols.size == 0) return;
+    let selfRec: Set<number> = new Set<number>();
     for (const capture of this.result.captures) if (scoped.has(capture.symbol)) {
       let reached: number[] = [this.vertex(capture.module,capture.closure)]; let seen: Set<number> = new Set<number>(); seen.add(reached[0]); let escapes: boolean = false;
       for (let at: number = 0; at < reached.length; at = at+1) { if (sites.has(reached[at]) || kept.has(reached[at])) escapes = true; for (const edge of this.edges) if (edge.source == reached[at] && !seen.has(edge.target)) { seen.add(edge.target); reached.push(edge.target); } }
       for (const store of stores) if (seen.has(store.vertex) && this.storedOutside(store,capture)) escapes = true;
-      if (escapes) scoped.delete(capture.symbol);
+      if (escapes) {
+        scoped.delete(capture.symbol);
+        const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol];
+        if (s.kind == "VariableDeclaration" && this.attributeOf(s.module,s.node,AttributeKind.Mutable) != "true" && this.onlyOwn(capture)) {
+          selfRec.add(capture.symbol);
+          this.sharedSymbols.delete(capture.symbol);
+        }
+      }
     }
-    for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.sharedSymbols.has(this.result.captures[c].symbol)) this.result.captures[c].mode = scoped.has(this.result.captures[c].symbol) ? "scoped" : "shared";
+    for (let c: number = 0; c < this.result.captures.length; c = c+1) {
+      const sym: number = this.result.captures[c].symbol;
+      if (selfRec.has(sym)) this.result.captures[c].mode = "self";
+      else if (this.sharedSymbols.has(sym)) this.result.captures[c].mode = scoped.has(sym) ? "scoped" : "shared";
+    }
     let left: number[] = [];
     for (const seed of this.seeds) { let borrowed: boolean = false; for (const capture of this.result.captures) if (capture.mode == "reference" && this.vertex(capture.module,capture.closure) == seed) borrowed = true; if (borrowed) left.push(seed); }
     this.seeds = left;
@@ -718,17 +731,19 @@ export class SafetyAnalyzer {
     for (const reference of this.binding.references) if (reference.target >= 0 && reference.space == "value" && !reference.deferred && reference.node >= 0 && this.graph.modules[reference.module].refObjects) {
       const kind: NodeKind = this.kindOf(reference.module,reference.node); if (kind != NodeKind.CallExpression) used.set(reference.target,true);
     }
-    let shared: Set<number> = new Set<number>(); let kept: Set<number> = new Set<number>();
+    let shared: Set<number> = new Set<number>(); let kept: Set<number> = new Set<number>(); let selfRec: Set<number> = new Set<number>();
     for (const capture of this.result.captures) if (this.graph.modules[capture.module].refObjects) {
       const s: rc<BindingSymbol> = this.binding.symbols[capture.symbol]; if (s.kind == "receiver" || s.kind == "FunctionDeclaration") continue;
       const later: boolean = nodeBegin(this.node(capture.module,capture.closure)) < nodeEnd(this.node(s.module,s.node)) && s.kind != "Parameter";
       if (later && capture.mode == "scoped" && !used.has(capture.symbol) && !assigned.has(capture.symbol) && this.onlyOwn(capture)) { kept.add(capture.symbol); continue; }
+      if (later && s.kind == "VariableDeclaration" && !assigned.has(capture.symbol) && this.attributeOf(s.module,s.node,AttributeKind.Mutable) != "true" && this.onlyOwn(capture)) { selfRec.add(capture.symbol); continue; }
       if (later || assigned.has(capture.symbol)) { if (this.immediate(capture.module,capture.closure) && !later) continue; shared.add(capture.symbol); }
     }
     for (let c: number = 0; c < this.result.captures.length; c = c+1) if (this.graph.modules[this.result.captures[c].module].refObjects) {
       const symbol: number = this.result.captures[c].symbol; const receiver: boolean = this.binding.symbols[symbol].kind == "receiver";
       if (shared.has(symbol)) { this.sharedSymbols.add(symbol); this.result.captures[c].mode = "shared"; }
       else if (kept.has(symbol)) this.sharedSymbols.add(symbol);
+      else if (selfRec.has(symbol)) { this.sharedSymbols.delete(symbol); this.result.captures[c].mode = "self"; }
       else { this.sharedSymbols.delete(symbol); this.result.captures[c].mode = !receiver && assigned.has(symbol) ? "reference" : "value"; }
     }
   }
@@ -896,7 +911,7 @@ export class SafetyAnalyzer {
   // Capturas y préstamos ya son definitivos al empezar el flujo.
   indexFlow(): void {
     this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = this.leases.length;
-    for (const c of this.result.captures) if (c.mode == "value") this.valueCaptures.add(this.vertex(c.module,c.closure)*this.binding.symbols.length+c.symbol);
+    for (const c of this.result.captures) if (c.mode == "value" || c.mode == "self") this.valueCaptures.add(this.vertex(c.module,c.closure)*this.binding.symbols.length+c.symbol);
     for (let at: number = 0; at < this.leases.length; at = at + 1) {
       let list: number[] = this.leaseOrigins.get(this.leases[at].root) ?? []; list.push(at); this.leaseOrigins.set(this.leases[at].root,list);
     }
@@ -1339,7 +1354,7 @@ export class SafetyAnalyzer {
       const field: number = this.constructorField(module,id);
       if (field >= 0 && this.slot(state,field) != 1) this.report(module,id,"Lectura de campo antes de inicializar '" + this.binding.symbols[field].name + "'");
     }
-    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && (this.graph.modules[module].refObjects || this.usedAhead(c)))) {
+    if (n.kind == NodeKind.ArrowFunctionExpression) { for (const c of this.result.captures) if (c.module == module && c.closure == id && c.mode != "self" && !(this.sharedSymbols.has(c.symbol) && this.slot(state,c.symbol) == 0 && (this.graph.modules[module].refObjects || this.usedAhead(c)))) {
       this.read(module,id,c.symbol,state);
       if (this.substitutions.length > 0 && (this.transferType(this.result.symbolTypes[c.symbol]) || borrowedType(this.resolved(this.result.symbolTypes[c.symbol])))) this.report(module,id,"E4209: una instancia genérica no puede ocultar captura de ownership");
     } return; }
