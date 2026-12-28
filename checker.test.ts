@@ -2514,6 +2514,7 @@ for(const[name,source]of Object.entries({
   prestamo:'function f(a:ref<number[]>):()=>void{return ():void=>{a.push(1);};}',
 }))test(`una closure que sale no puede llevarse ${name}`,()=>error(source,/E4210/));
 test('una closure que se usa a sí misma no se guarda si no sale de la función',()=>{const g=check('function f():number{const fact=(n:number):number=>n<=1?1:n*fact(n-1);return fact(5);}');assert.deepEqual(g.captures.map((c:any)=>c.mode),['scoped']);});
+test('una closure const autorrecursiva que escapa usa modo self sin ciclo fuerte',()=>{const g=check('function make():(n:number)=>number{const fact=(n:number):number=>n<=1?1:n*fact(n-1);return fact;}');assert.deepEqual(g.captures.map((c:any)=>c.mode),['self']);});
 test('una variable de una closure no se lee antes de declararse',()=>error('function f():void{print(x);const x=1;const g=():void=>{print(x);};g();}',/E4001/));
 test('checker: operador no definido en clase nombra la clase y el operador (#490)',()=>{
  const files={'v.ts':'export class V { x: number; constructor(x: number) { this.x = x; } "+"(o: constRef<V>): V { return new V(this.x + o.x); } }'};
