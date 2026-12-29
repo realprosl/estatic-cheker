@@ -1080,6 +1080,29 @@ export class SafetyAnalyzer {
     for (const symbol of summary.writes) if (this.observable(summaryId,symbol,module,id) == root) return false;
     return true;
   }
+  // Un parámetro ref<T> de un T plano (sin propiedad ni préstamos dentro) también
+  // queda cubierto por el resumen si no hay efectos opacos, la raíz está inicializada,
+  // no hay préstamos activos sobre esa raíz y no hay aliasing con otro argumento.
+  mutablePlainArgument(summaryId: number, module: number, id: number, at: number, input: string, state: constRef<SafetyState>): boolean {
+    if (memoryMode(input) != "ref") return false;
+    const inner: string = memoryInner(input); if (memoryMode(inner) != "" || this.transferType(inner) || this.carrier(inner,[])) return false;
+    const summary = this.effects.summaries[summaryId];
+    if (summary.unknown || at >= summary.parameters.length || summary.parameters[at] < 0 || summary.retains.includes(summary.parameters[at])) return false;
+    if (this.result.symbolTypes[summary.parameters[at]] != input) return false;
+    const argument: number = this.effects.actualInput(module,id,at); if (argument < 0) return false;
+    const root: number = this.root(module,argument); if (root < 0) return false;
+    if (this.slot(state,root) != 1) return false;
+    for (const lease of this.leases) if (lease.end > lease.begin && lease.root == root) return false;
+    // Evitar ocultar aliasing entre dos argumentos sobre la misma raíz (E4206).
+    let argIdx: number = -1;
+    for (const edge of this.node(module,id).edges) if (edge.role == EdgeRole.Args) {
+      argIdx = argIdx + 1;
+      if (argIdx != at && this.root(module,edge.node) == root) return false;
+    }
+    const obj: number = this.childOf(module,id,EdgeRole.Object);
+    if (obj >= 0 && this.root(module,obj) == root) return false;
+    return true;
+  }
   valueSummary(summaryId: number, module: number, id: number, state: constRef<SafetyState>): boolean {
     const summary = this.effects.summaries[summaryId]; const call: rc<AstNode> = this.node(module,id);
     // Opaque calls still run unknown() through summary(); replaying a value-only
@@ -1095,6 +1118,7 @@ export class SafetyAnalyzer {
       parameterAt = parameterAt+1;
       const value: string = input.startsWith("...") ? input.slice(3,input.length) : input;
       if (this.readonlyArgument(summaryId,module,id,parameterAt,value)) continue;
+      if (this.mutablePlainArgument(summaryId,module,id,parameterAt,value,state)) continue;
       if (borrowedType(value) || this.transferType(value) || this.carrier(value,[])) return this.summaryReason(summaryId,"parameter "+value);
     }
     const returns: string = this.result.files[module].types[id]; if (this.transferType(returns) || this.carrier(returns,[])) return this.summaryReason(summaryId,"result "+returns);
@@ -1109,6 +1133,15 @@ export class SafetyAnalyzer {
       const value: string = this.result.symbolTypes[root];
       // Un constRef que se vuelve a pasar como constRef: leerlo es leer el original.
       if (memoryMode(this.result.symbolTypes[symbol]) == "constRef" && this.borrowedSymbol(root) && this.borrowMode(root) == "constRef" && !this.transferType(memoryInner(value)) && !this.carrier(memoryInner(value),[])) { const at: number = summary.parameters.indexOf(symbol); if (at >= 0) continue; }
+      // Un ref<T> plano que se reenvía como ref<T> o constRef<T> sin efectos opacos ni préstamos activos sobre esa raíz.
+      if ((memoryMode(this.result.symbolTypes[symbol]) == "ref" || memoryMode(this.result.symbolTypes[symbol]) == "constRef") && this.borrowedSymbol(root) && this.borrowMode(root) == "ref" && !summary.unknown && !this.transferType(memoryInner(value)) && !this.carrier(memoryInner(value),[])) {
+        const at: number = summary.parameters.indexOf(symbol);
+        if (at >= 0) {
+          let activeLease: boolean = false;
+          for (const lease of this.leases) if (lease.end > lease.begin && lease.root == root) { activeLease = true; break; }
+          if (!activeLease) continue;
+        }
+      }
       // A method's receiver already denotes the caller's authorized handle.
       // summaryPosition preserves that expression, and summary() checks every
       // projected access. Other borrowed roots still require precise replay.

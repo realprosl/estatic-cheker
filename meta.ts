@@ -607,19 +607,86 @@ export function collectEnumOrUnionValues(
   return out;
 }
 
-// Lee un string literal o intrínseco estatic:meta ("string") ya tipado; "!meta:nonconst" si no es constante.
-export function evalMetaStaticString(graph: constRef<ModuleGraph>, file: constRef<TypedFile>, module: number, id: number): string {
-  if (id < 0) return "!meta:nonconst";
+// Resuelve el nodo inicializador de una constante `const` del mismo módulo; -1 si no es constante.
+function constInitInSameModule(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, module: number, id: number): number {
+  if (id < 0 || module < 0 || module >= binding.files.length) return -1;
+  const targets = binding.files[module].valueTargets;
+  if (id >= targets.length) return -1;
+  let sid: number = targets[id];
+  while (sid >= 0 && sid < binding.symbols.length && binding.symbols[sid].target >= 0) sid = binding.symbols[sid].target;
+  if (sid < 0 || sid >= binding.symbols.length) return -1;
+  const sym: rc<BindingSymbol> = binding.symbols[sid];
+  if (sym.module != module || sym.node < 0 || sym.kind != "VariableDeclaration") return -1;
+  const decl: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[sym.node];
+  if (decl.get(AttributeKind.Mutable) == "true") return -1;
+  return bindingChild(decl, EdgeRole.Initializer);
+}
+
+// Lee un string literal, const string, concatenación constante o intrínseco estatic:meta ("string"); "!meta:nonconst" si no es constante.
+export function evalMetaStaticString(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, file: constRef<TypedFile>, module: number, id: number, depth: number = 0): string {
+  if (id < 0 || depth > 8) return "!meta:nonconst";
   const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
   if (n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "string") return n.get(AttributeKind.Value);
   const mIdx: number = getMetaNodeIndex(file, id);
   if (mIdx >= 0 && file.metaNodes[mIdx].kind == "string") return file.metaNodes[mIdx].text;
+  if (n.kind == NodeKind.IdentifierExpression) {
+    const init: number = constInitInSameModule(graph, binding, module, id);
+    if (init >= 0) return evalMetaStaticString(graph, binding, file, module, init, depth + 1);
+  }
+  if (n.kind == NodeKind.BinaryExpression && n.get(AttributeKind.Operator) == "+") {
+    const ls: string = evalMetaStaticString(graph, binding, file, module, bindingChild(n, EdgeRole.Left), depth + 1);
+    const rs: string = evalMetaStaticString(graph, binding, file, module, bindingChild(n, EdgeRole.Right), depth + 1);
+    if (ls != "!meta:nonconst" && rs != "!meta:nonconst") return ls + rs;
+  }
   return "!meta:nonconst";
 }
 
+// Evalúa un número constante en compilación (literales, const, aritmética +/-/* y .length de meta arrays/strings).
+// Devuelve NaN si no es constante (comprobado con `v == v`).
+function evalMetaStaticNumber(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, file: constRef<TypedFile>, module: number, id: number, depth: number = 0): number {
+  const nanVal: number = 0.0 / 0.0;
+  if (id < 0 || depth > 8) return nanVal;
+  const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
+  if (n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "number") {
+    return nativeNumericLiteral(n.get(AttributeKind.Raw) == "" ? n.get(AttributeKind.Value) : n.get(AttributeKind.Raw)).value;
+  }
+  if (n.kind == NodeKind.IdentifierExpression) {
+    const init: number = constInitInSameModule(graph, binding, module, id);
+    if (init >= 0) return evalMetaStaticNumber(graph, binding, file, module, init, depth + 1);
+  }
+  if (n.kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "-") {
+    const inner: number = evalMetaStaticNumber(graph, binding, file, module, bindingChild(n, EdgeRole.Operand), depth + 1);
+    return inner == inner ? -inner : nanVal;
+  }
+  if (n.kind == NodeKind.MemberExpression && n.get(AttributeKind.Member) == "length") {
+    const objId: number = bindingChild(n, EdgeRole.Object);
+    if (objId >= 0) {
+      const mIdx: number = getMetaNodeIndex(file, objId);
+      if (mIdx >= 0) {
+        const meta = file.metaNodes[mIdx];
+        if (meta.kind == "stringArray") return meta.items.length;
+        if (meta.kind == "fieldsOf") return meta.fieldInfos.length;
+        if (meta.kind == "methodsOf") return meta.methodInfos.length;
+        if (meta.kind == "string") return meta.text.length;
+      }
+      const sv: string = evalMetaStaticString(graph, binding, file, module, objId, depth + 1);
+      if (sv != "!meta:nonconst") return sv.length;
+    }
+  }
+  if (n.kind == NodeKind.BinaryExpression) {
+    const op: string = n.get(AttributeKind.Operator);
+    if (op == "+" || op == "-" || op == "*") {
+      const lv: number = evalMetaStaticNumber(graph, binding, file, module, bindingChild(n, EdgeRole.Left), depth + 1);
+      const rv: number = evalMetaStaticNumber(graph, binding, file, module, bindingChild(n, EdgeRole.Right), depth + 1);
+      if (lv == lv && rv == rv) return op == "+" ? lv + rv : op == "-" ? lv - rv : lv * rv;
+    }
+  }
+  return nanVal;
+}
+
 // Evalúa una expresión booleana constante en compilación (1 = true, 0 = false, -1 = no constante).
-export function evalMetaStaticBool(graph: constRef<ModuleGraph>, file: constRef<TypedFile>, module: number, id: number): number {
-  if (id < 0) return -1;
+export function evalMetaStaticBool(graph: constRef<ModuleGraph>, binding: constRef<BindingResult>, file: constRef<TypedFile>, module: number, id: number, depth: number = 0): number {
+  if (id < 0 || depth > 8) return -1;
   const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
   if (n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "boolean") {
     return n.get(AttributeKind.Value) == "true" ? 1 : 0;
@@ -630,8 +697,12 @@ export function evalMetaStaticBool(graph: constRef<ModuleGraph>, file: constRef<
     if (meta.kind == "bool") return meta.boolValue ? 1 : 0;
     if (meta.kind == "isSameType" && !meta.typeExpr.includes("@") && !meta.typeExprB.includes("@")) return meta.boolValue ? 1 : 0;
   }
+  if (n.kind == NodeKind.IdentifierExpression) {
+    const init: number = constInitInSameModule(graph, binding, module, id);
+    if (init >= 0) return evalMetaStaticBool(graph, binding, file, module, init, depth + 1);
+  }
   if (n.kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "!") {
-    const inner: number = evalMetaStaticBool(graph, file, module, bindingChild(n, EdgeRole.Operand));
+    const inner: number = evalMetaStaticBool(graph, binding, file, module, bindingChild(n, EdgeRole.Operand), depth + 1);
     return inner < 0 ? -1 : (inner == 1 ? 0 : 1);
   }
   if (n.kind == NodeKind.BinaryExpression) {
@@ -639,47 +710,43 @@ export function evalMetaStaticBool(graph: constRef<ModuleGraph>, file: constRef<
     const left: number = bindingChild(n, EdgeRole.Left);
     const right: number = bindingChild(n, EdgeRole.Right);
     if (op == "&&") {
-      const l: number = evalMetaStaticBool(graph, file, module, left);
-      const r: number = evalMetaStaticBool(graph, file, module, right);
+      const l: number = evalMetaStaticBool(graph, binding, file, module, left, depth + 1);
+      const r: number = evalMetaStaticBool(graph, binding, file, module, right, depth + 1);
       if (l == 0 || r == 0) return 0;
       if (l == 1 && r == 1) return 1;
       return -1;
     }
     if (op == "||") {
-      const l: number = evalMetaStaticBool(graph, file, module, left);
-      const r: number = evalMetaStaticBool(graph, file, module, right);
+      const l: number = evalMetaStaticBool(graph, binding, file, module, left, depth + 1);
+      const r: number = evalMetaStaticBool(graph, binding, file, module, right, depth + 1);
       if (l == 1 || r == 1) return 1;
       if (l == 0 && r == 0) return 0;
       return -1;
     }
     if (op == "==" || op == "===" || op == "!=" || op == "!==") {
-      const ls: string = evalMetaStaticString(graph, file, module, left);
-      const rs: string = evalMetaStaticString(graph, file, module, right);
+      const ls: string = evalMetaStaticString(graph, binding, file, module, left, depth + 1);
+      const rs: string = evalMetaStaticString(graph, binding, file, module, right, depth + 1);
       if (ls != "!meta:nonconst" && rs != "!meta:nonconst") {
         const eq: boolean = ls == rs;
         return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
       }
-      const lb: number = evalMetaStaticBool(graph, file, module, left);
-      const rb: number = evalMetaStaticBool(graph, file, module, right);
+      const lb: number = evalMetaStaticBool(graph, binding, file, module, left, depth + 1);
+      const rb: number = evalMetaStaticBool(graph, binding, file, module, right, depth + 1);
       if (lb >= 0 && rb >= 0) {
         const eq: boolean = lb == rb;
         return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
       }
-      const ln: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[left];
-      const rn: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[right];
-      if (ln.kind == NodeKind.LiteralExpression && rn.kind == NodeKind.LiteralExpression && ln.get(AttributeKind.LiteralType) == "number" && rn.get(AttributeKind.LiteralType) == "number") {
-        const lv: number = nativeNumericLiteral(ln.get(AttributeKind.Raw) == "" ? ln.get(AttributeKind.Value) : ln.get(AttributeKind.Raw)).value;
-        const rv: number = nativeNumericLiteral(rn.get(AttributeKind.Raw) == "" ? rn.get(AttributeKind.Value) : rn.get(AttributeKind.Raw)).value;
+      const lv: number = evalMetaStaticNumber(graph, binding, file, module, left, depth + 1);
+      const rv: number = evalMetaStaticNumber(graph, binding, file, module, right, depth + 1);
+      if (lv == lv && rv == rv) {
         const eq: boolean = lv == rv;
         return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
       }
     }
     if (op == ">" || op == ">=" || op == "<" || op == "<=") {
-      const ln: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[left];
-      const rn: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[right];
-      if (ln.kind == NodeKind.LiteralExpression && rn.kind == NodeKind.LiteralExpression && ln.get(AttributeKind.LiteralType) == "number" && rn.get(AttributeKind.LiteralType) == "number") {
-        const lv: number = nativeNumericLiteral(ln.get(AttributeKind.Raw) == "" ? ln.get(AttributeKind.Value) : ln.get(AttributeKind.Raw)).value;
-        const rv: number = nativeNumericLiteral(rn.get(AttributeKind.Raw) == "" ? rn.get(AttributeKind.Value) : rn.get(AttributeKind.Raw)).value;
+      const lv: number = evalMetaStaticNumber(graph, binding, file, module, left, depth + 1);
+      const rv: number = evalMetaStaticNumber(graph, binding, file, module, right, depth + 1);
+      if (lv == lv && rv == rv) {
         const ok: boolean = op == ">" ? lv > rv : op == ">=" ? lv >= rv : op == "<" ? lv < rv : lv <= rv;
         return ok ? 1 : 0;
       }

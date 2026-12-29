@@ -182,8 +182,9 @@ export function readonlyMethodReceiver(binding: constRef<BindingResult>, checked
 export class CheckResult {
   // Las constantes escritas `: any` que se quedan con el tipo de su valor (docs/any.md).
   spared: number[];
-  // Archivos incrustados con embedText() en estatic:meta (para invalidación incremental).
+  // Archivos incrustados con embedText() y variables leídas con buildEnv() (para invalidación incremental).
   embeddedFiles: string[];
+  envDeps: string[];
   moduleRecords: NativeModuleRecord[]; symbolIds: string[]; queries: NativeTypeQuery[]; decorators: NativeDecorator[]; files: rc<TypedFile>[]; keyed: boolean; symbolTypes: string[]; captures: NativeCapture[]; borrows: BorrowLease[]; effects: EffectSummary[]; diagnostics: SourceDiagnostic[]; success: boolean;
-  constructor() { this.spared = []; this.embeddedFiles = []; this.moduleRecords = []; this.symbolIds = []; this.queries = []; this.decorators = []; this.files = []; this.keyed = false; this.symbolTypes = []; this.captures = []; this.borrows = []; this.effects = []; this.diagnostics = []; this.success = false; }
+  constructor() { this.spared = []; this.embeddedFiles = []; this.envDeps = []; this.moduleRecords = []; this.symbolIds = []; this.queries = []; this.decorators = []; this.files = []; this.keyed = false; this.symbolTypes = []; this.captures = []; this.borrows = []; this.effects = []; this.diagnostics = []; this.success = false; }
 }

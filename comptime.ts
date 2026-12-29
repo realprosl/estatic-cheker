@@ -784,7 +784,12 @@ export class NativeComptime {
     if (n.kind == NodeKind.ExpressionStatement) { this.eval(module,bindingChild(n,EdgeRole.Expression),environment,mode); return; }
     if (n.kind == NodeKind.ReturnStatement) { this.returned = this.eval(module,bindingChild(n,EdgeRole.Value),environment,mode); this.signal = "return"; return; }
     if (n.kind == NodeKind.BreakStatement || n.kind == NodeKind.ContinueStatement) { this.signal = (n.kind == NodeKind.BreakStatement ? "break" : "continue"); return; }
-    if (n.kind == NodeKind.IfStatement) { const value: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); this.walk(module,bindingChild(n,this.truthy(value) ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); return; }
+    if (n.kind == NodeKind.IfStatement) {
+      const ct: string = this.checked.files[module].types[id];
+      if (ct == "!comptime-then") { this.walk(module,bindingChild(n,EdgeRole.ThenBranch),environment,mode); return; }
+      if (ct == "!comptime-else") { this.walk(module,bindingChild(n,EdgeRole.ElseBranch),environment,mode); return; }
+      const value: number = this.eval(module,bindingChild(n,EdgeRole.Condition),environment,mode); this.walk(module,bindingChild(n,this.truthy(value) ? EdgeRole.ThenBranch : EdgeRole.ElseBranch),environment,mode); return;
+    }
     if (n.kind == NodeKind.WhileStatement || n.kind == NodeKind.ForStatement) {
       const loop: number = this.environment(environment); const init: number = bindingChild(n,EdgeRole.Initializer);
       if (init >= 0) { if (this.node(module,init).kind == NodeKind.VariableDeclaration) this.reserve(loop,this.binding.files[module].declarations[init]); if (isExpressionNodeKind(this.node(module,init).kind)) this.eval(module,init,loop,mode); else this.walk(module,init,loop,mode); }

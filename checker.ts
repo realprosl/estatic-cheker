@@ -2390,7 +2390,7 @@ export class NativeChecker {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
       const yes: number = bindingChild(n,EdgeRole.ThenBranch); const no: number = bindingChild(n,EdgeRole.ElseBranch);
       if (n.get(AttributeKind.Form) == "comptime") {
-        const cv: number = evalMetaStaticBool(this.graph,this.result.files[module],module,condition);
+        const cv: number = evalMetaStaticBool(this.graph,this.binding,this.result.files[module],module,condition);
         if (cv == 1) { if (yes >= 0) this.inferReturns(module,yes,values,context); return; }
         if (cv == 0) { if (no >= 0) this.inferReturns(module,no,values,context); return; }
       }
@@ -4785,7 +4785,7 @@ export class NativeChecker {
     }
     const typeText: string = this.annotation(module,id,explicitTypes[0]);
     if (typeText == "!error") return "!error";
-    const fieldName: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+    const fieldName: string = evalMetaStaticString(this.graph,this.binding,this.result.files[module],module,args[0]);
     if (fieldName == "!meta:nonconst") {
       this.report(module,args[0],"META_FIELD_TARGET_INVALID: hasField<T>(nombre) requiere un literal string en compilación");
       return "!error";
@@ -4848,7 +4848,7 @@ export class NativeChecker {
         this.report(module,id,"META_EMBED_INVALID: embedText requiere una ruta literal string");
         return "!error";
       }
-      const relPath: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+      const relPath: string = evalMetaStaticString(this.graph,this.binding,this.result.files[module],module,args[0]);
       if (relPath == "!meta:nonconst" || relPath == "") {
         this.report(module,args[0],"META_EMBED_INVALID: embedText requiere una ruta literal string no vacía");
         return "!error";
@@ -4872,14 +4872,14 @@ export class NativeChecker {
       this.report(module,id,"META_BUILD_ENV_INVALID: buildEnv requiere (nombre, respaldo?)");
       return "!error";
     }
-    const varName: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+    const varName: string = evalMetaStaticString(this.graph,this.binding,this.result.files[module],module,args[0]);
     if (varName == "!meta:nonconst" || varName == "") {
       this.report(module,args[0],"META_BUILD_ENV_INVALID: el nombre de variable de buildEnv debe ser un literal string");
       return "!error";
     }
     let fallback: string = "";
     if (args.length == 2) {
-      const fb: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[1]);
+      const fb: string = evalMetaStaticString(this.graph,this.binding,this.result.files[module],module,args[1]);
       if (fb == "!meta:nonconst") {
         this.report(module,args[1],"META_BUILD_ENV_INVALID: el respaldo de buildEnv debe ser un literal string");
         return "!error";
@@ -6417,7 +6417,7 @@ return valueType;
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
       const yes: number = bindingChild(n,EdgeRole.ThenBranch); const no: number = bindingChild(n,EdgeRole.ElseBranch);
       if (n.get(AttributeKind.Form) == "comptime") {
-        const cv: number = evalMetaStaticBool(this.graph,this.result.files[module],module,condition);
+        const cv: number = evalMetaStaticBool(this.graph,this.binding,this.result.files[module],module,condition);
         if (cv == 1) {
           this.result.files[module].types[id] = "!comptime-then";
           if (yes >= 0) this.statement(module,yes,returns,loop);
@@ -6877,7 +6877,12 @@ return valueType;
           }
           tf.metaNodes[i] = meta;
         } else if (meta.kind == "buildEnv") {
-          meta.text = environmentDefined(meta.text) ? environment(meta.text) : meta.moduleName;
+          const envName: string = meta.text;
+          const defined: boolean = environmentDefined(envName);
+          const resolvedVal: string = defined ? environment(envName) : meta.moduleName;
+          const depEntry: string = envName + "=" + (defined ? "1:" + resolvedVal : "0:");
+          if (!this.result.envDeps.includes(depEntry)) this.result.envDeps.push(depEntry);
+          meta.text = resolvedVal;
           meta.kind = "string";
           tf.metaNodes[i] = meta;
         }
@@ -6890,10 +6895,10 @@ return valueType;
         if (meta.kind == "staticAssert") {
           let msgText: string = "aserción estática fallida";
           if (meta.objArg >= 0) {
-            const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+            const s: string = evalMetaStaticString(this.graph,this.binding,tf,m,meta.objArg);
             if (s != "!meta:nonconst") msgText = s;
           }
-          const evalRes: number = evalMetaStaticBool(this.graph,tf,m,meta.paramIndex);
+          const evalRes: number = evalMetaStaticBool(this.graph,this.binding,tf,m,meta.paramIndex);
           if (evalRes == 0) {
             this.report(meta.targetModule,meta.targetNode,"META_STATIC_ASSERT: " + msgText);
           } else if (evalRes < 0) {
@@ -6902,13 +6907,13 @@ return valueType;
           meta.kind = "noop";
           tf.metaNodes[i] = meta;
         } else if (meta.kind == "compileError") {
-          const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+          const s: string = evalMetaStaticString(this.graph,this.binding,tf,m,meta.objArg);
           const msgText: string = s != "!meta:nonconst" ? s : "error de compilación";
           this.report(meta.targetModule,meta.targetNode,"META_COMPILE_ERROR: " + msgText);
           meta.kind = "noop";
           tf.metaNodes[i] = meta;
         } else if (meta.kind == "compileWarning") {
-          const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+          const s: string = evalMetaStaticString(this.graph,this.binding,tf,m,meta.objArg);
           const msgText: string = s != "!meta:nonconst" ? s : "aviso de compilación";
           const file: string = this.graph.modules[meta.targetModule].file;
           const line: number = this.node(meta.targetModule,meta.targetNode).start.line;

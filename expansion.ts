@@ -263,8 +263,8 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
             const diag = diagnosticAt("checker","DERIVE_INVALID: @derive requiere nombres de traits (Debug, Eq, Clone, Json)",graph.modules[m].file,argNode);
             graph.diagnostics.push(diag); graph.success = false; continue;
           }
-          if (!["Debug","Eq","Clone","Json"].includes(traitName)) {
-            const diag = diagnosticAt("checker","DERIVE_UNKNOWN: @derive no reconoce '" + traitName + "' (soportados: Debug, Eq, Clone, Json)",graph.modules[m].file,argNode);
+          if (!["Debug","Eq","Clone","Json","Hash"].includes(traitName)) {
+            const diag = diagnosticAt("checker","DERIVE_UNKNOWN: @derive no reconoce '" + traitName + "' (soportados: Debug, Eq, Clone, Json, Hash)",graph.modules[m].file,argNode);
             graph.diagnostics.push(diag); graph.success = false; continue;
           }
           if (!traits.includes(traitName)) traits.push(traitName);
@@ -291,6 +291,45 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
       let fieldTypes: string[] = [];
       let existingMethods: string[] = [];
       let ctorParams: number = -1;
+
+      // Recolectar campos heredados si extiende una clase del mismo módulo (base -> derivada).
+      let baseChain: number[] = [];
+      let curExt: string = clsNode.get(AttributeKind.Extends);
+      let extGuard: number = 0;
+      while (curExt != "" && extGuard < 16) {
+        extGuard = extGuard + 1;
+        const lt: number = curExt.indexOf("<");
+        const baseName: string = lt >= 0 ? curExt.slice(0,lt).trim() : curExt.trim();
+        let foundBase: number = -1;
+        for (let bid: number = 0; bid < initialCount; bid = bid+1) {
+          const bn: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[bid];
+          if (bn.kind == NodeKind.ClassDeclaration && bn.get(AttributeKind.Name) == baseName) { foundBase = bid; break; }
+        }
+        if (foundBase < 0 || baseChain.includes(foundBase)) break;
+        baseChain.push(foundBase);
+        curExt = graph.modules[m].cached.result.ast.nodes[foundBase].get(AttributeKind.Extends);
+      }
+      for (let bi: number = baseChain.length - 1; bi >= 0; bi = bi - 1) {
+        const bNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[baseChain[bi]];
+        for (const edge of bNode.edges) {
+          const child: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[edge.node];
+          if (edge.role == EdgeRole.Fields) {
+            if (child.get(AttributeKind.IsStatic) == "true" || child.get(AttributeKind.Access) == "private") continue;
+            const fn: string = child.get(AttributeKind.Name);
+            if (fn == "" || fn.startsWith("__priv_") || fieldNames.includes(fn)) continue;
+            fieldNames.push(fn); fieldTypes.push(child.get(AttributeKind.Type));
+          } else if (edge.role == EdgeRole.Methods && child.get(AttributeKind.Name) == "constructor") {
+            for (const pe of child.edges) {
+              if (pe.role != EdgeRole.Params) continue;
+              const pNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[pe.node];
+              if (pNode.get(AttributeKind.ParameterProperty) == "true" && pNode.get(AttributeKind.Access) != "private") {
+                const pn: string = pNode.get(AttributeKind.Name);
+                if (pn != "" && !fieldNames.includes(pn)) { fieldNames.push(pn); fieldTypes.push(pNode.get(AttributeKind.Type)); }
+              }
+            }
+          }
+        }
+      }
 
       for (const edge of clsNode.edges) {
         const child: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[edge.node];
@@ -379,6 +418,25 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
           }
           methodsCode.push("  toJson(): string { return " + parts.join("") + " + \"}\"; }");
         }
+      }
+
+      if (traits.includes("Hash") && !existingMethods.includes("hash")) {
+        let hLines: string[] = ["let __h: number = 2166136261;"];
+        for (let i: number = 0; i < fieldNames.length; i = i+1) {
+          const fn: string = fieldNames[i];
+          const ft: string = fieldTypes[i].trim();
+          if (ft == "string") {
+            hLines.push("for (let __i: number = 0; __i < this." + fn + ".length; __i = __i + 1) { __h = ((__h ^ this." + fn + ".charCodeAt(__i)) * 16777619) >>> 0; }");
+          } else if (ft == "boolean") {
+            hLines.push("__h = ((__h ^ (this." + fn + " ? 1 : 0)) * 16777619) >>> 0;");
+          } else if (["number","i32","i64","u32","u64","f32","f64"].includes(ft)) {
+            hLines.push("__h = ((__h ^ (this." + fn + " | 0)) * 16777619) >>> 0;");
+          } else {
+            hLines.push("const __s" + numberToString(i) + ": string = String(this." + fn + "); for (let __i: number = 0; __i < __s" + numberToString(i) + ".length; __i = __i + 1) { __h = ((__h ^ __s" + numberToString(i) + ".charCodeAt(__i)) * 16777619) >>> 0; }");
+          }
+        }
+        hLines.push("return __h;");
+        methodsCode.push("  hash(): number { " + hLines.join(" ") + " }");
       }
 
       if (methodsCode.length == 0) continue;
