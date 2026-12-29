@@ -15,7 +15,7 @@ const metaIntrinsics: string[] = [
   "fieldNames", "fieldsOf", "methodsOf", "enumValues",
   "hasField", "isSameType", "forEachField",
   "staticAssert", "compileError", "compileWarning",
-  "embedText", "buildEnv"
+  "embedText", "embedBytes", "buildEnv"
 ];
 
 export function isMetaModuleFile(file: string): boolean {
@@ -665,6 +665,7 @@ function evalMetaStaticNumber(graph: constRef<ModuleGraph>, binding: constRef<Bi
       if (mIdx >= 0) {
         const meta = file.metaNodes[mIdx];
         if (meta.kind == "stringArray") return meta.items.length;
+        if (meta.kind == "byteArray") return meta.byteValues.length;
         if (meta.kind == "fieldsOf") return meta.fieldInfos.length;
         if (meta.kind == "methodsOf") return meta.methodInfos.length;
         if (meta.kind == "string") return meta.text.length;

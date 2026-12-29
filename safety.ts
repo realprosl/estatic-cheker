@@ -1270,6 +1270,8 @@ export class SafetyAnalyzer {
         else this.invokeTarget(module,id,target,choice,active,"creation");
       }
       else if (dispatched || active.includes(owner) || active.length >= 64 || this.valueSummary(summaryId,module,id,choice)) this.summary(summaryId,module,id,choice);
+      // A profundidad >= 2 sin préstamos léxicos activos ni efectos opacos/moves/callbacks, el contrato resume el efecto en O(1) sin perder precisión local.
+      else if (active.length >= 2 && this.leases.length == 0 && !summary.unknown && summary.moves.length == 0 && summary.invokes.length == 0) this.summary(summaryId,module,id,choice);
       // Experimento #344: ESTATIC_FLOW_CONTRACTS=1 resume las llamadas a otros módulos;
       // =2 resume todas (prueba de estrés de lo que el contrato aún no cubre).
       else if (this.crossContracts == 2 || (this.crossContracts == 1 && target.module != module)) this.summary(summaryId,module,id,choice);

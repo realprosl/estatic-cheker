@@ -340,6 +340,11 @@ export class NativeComptime {
     if (meta.kind == "bool") return this.put(constantBoolean(meta.boolValue),module,id);
     if (meta.kind == "isSameType") return this.put(constantBoolean(meta.boolValue),module,id);
     if (meta.kind == "noop") return 0;
+    if (meta.kind == "byteArray") {
+      let arr = new ConstantValue("array","number[]");
+      for (const b of meta.byteValues) arr.entries.push(this.put(constantNumber(b),module,id));
+      return this.put(arr,module,id);
+    }
     if (meta.kind == "fieldsOf") {
       const fiSid: number = metaClassSymbol(this.graph,this.binding,"FieldInfo");
       const fiType: string = fiSid >= 0 ? "#" + numberToString(fiSid) : "FieldInfo";

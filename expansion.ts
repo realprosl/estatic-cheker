@@ -209,16 +209,37 @@ function hasAnyDerive(graph: constRef<ModuleGraph>): boolean {
   return false;
 }
 
-function deriveJsonExpr(fieldName: string, fieldType: string): string {
-  const plain: string = fieldType.trim();
-  const key: string = "\\\"" + fieldName + "\\\":";
+function stripOptionalType(fieldType: string): string {
+  const parts: string[] = fieldType.split("|");
+  let kept: string[] = [];
+  for (const part of parts) {
+    const t: string = part.trim();
+    if (t != "" && t != "undefined") kept.push(t);
+  }
+  return kept.join(" | ");
+}
+
+function isOptionalFieldType(fieldType: string, optionalAttr: boolean): boolean {
+  if (optionalAttr) return true;
+  const parts: string[] = fieldType.split("|");
+  for (const part of parts) if (part.trim() == "undefined") return true;
+  return false;
+}
+
+function deriveJsonValExpr(varExpr: string, baseType: string, jsonClasses: constRef<string[]>): string {
+  const plain: string = baseType.trim();
   if (plain == "string") {
-    return "\"" + key + "\\\"\" + this." + fieldName + ".split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
+    return "\"\\\"\" + " + varExpr + ".split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
   }
-  if (["number","boolean","i32","i64","u32","u64","f32","f64"].includes(plain)) {
-    return "\"" + key + "\" + String(this." + fieldName + ")";
+  if (plain == "number" || plain == "boolean" || plain == "i32" || plain == "i64" || plain == "u32" || plain == "u64" || plain == "f32" || plain == "f64") {
+    return "String(" + varExpr + ")";
   }
-  return "\"" + key + "\\\"\" + String(this." + fieldName + ").split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
+  const lt: number = plain.indexOf("<");
+  const head: string = lt >= 0 ? plain.slice(0,lt).trim() : plain;
+  if (jsonClasses.includes(head)) {
+    return varExpr + ".toJson()";
+  }
+  return "\"\\\"\" + String(" + varExpr + ").split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
 }
 
 function reorderDerivedModule(graph: ref<ModuleGraph>, module: number, id: number, cursor: number, depth: number): number {
@@ -230,7 +251,7 @@ function reorderDerivedModule(graph: ref<ModuleGraph>, module: number, id: numbe
   graph.modules[module].cached.result.ast.nodes[id].analysisEnd = cursor; return cursor+1;
 }
 
-// Expande @derive(Debug, Eq, Clone, Json) en clases generando métodos Estatic antes del binder/checker.
+// Expande @derive(Debug, Eq, Clone, Json, Hash) en clases generando métodos Estatic antes del binder/checker.
 function expandClassDerives(input: ModuleGraph): ModuleGraph {
   if (!input.success || !hasAnyDerive(input)) return input;
   let graph: ModuleGraph = input;
@@ -239,6 +260,37 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
   for (let m: number = 0; m < graph.modules.length; m = m+1) {
     let moduleModified: boolean = false;
     const initialCount: number = graph.modules[m].cached.result.ast.nodes.length;
+    // Pre-escaneo de clases del módulo que disponen de toJson() / equals() (por @derive o método explícito).
+    let jsonClasses: string[] = [];
+    let eqClasses: string[] = [];
+    for (let cid: number = 0; cid < initialCount; cid = cid+1) {
+      const cn: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[cid];
+      if (cn.kind != NodeKind.ClassDeclaration) continue;
+      const cname: string = cn.get(AttributeKind.Name);
+      if (cname == "") continue;
+      let hasJson: boolean = false;
+      let hasEq: boolean = false;
+      for (const edge of cn.edges) {
+        if (edge.role == EdgeRole.Decorators) {
+          const dec: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[edge.node];
+          if (dec.get(AttributeKind.Name) != "derive") continue;
+          for (const ae of dec.edges) {
+            if (ae.role != EdgeRole.Args) continue;
+            const argNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[ae.node];
+            const tn: string = argNode.kind == NodeKind.IdentifierExpression ? argNode.get(AttributeKind.Name) : (argNode.kind == NodeKind.LiteralExpression ? argNode.get(AttributeKind.Value) : "");
+            if (tn == "Json") hasJson = true;
+            if (tn == "Eq") hasEq = true;
+          }
+        } else if (edge.role == EdgeRole.Methods) {
+          const mn: string = graph.modules[m].cached.result.ast.nodes[edge.node].get(AttributeKind.Name);
+          if (mn == "toJson") hasJson = true;
+          if (mn == "equals") hasEq = true;
+        }
+      }
+      if (hasJson && !jsonClasses.includes(cname)) jsonClasses.push(cname);
+      if (hasEq && !eqClasses.includes(cname)) eqClasses.push(cname);
+    }
+
     for (let clsId: number = 0; clsId < initialCount; clsId = clsId+1) {
       const clsNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[clsId];
       if (clsNode.kind != NodeKind.ClassDeclaration) continue;
@@ -263,7 +315,7 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
             const diag = diagnosticAt("checker","DERIVE_INVALID: @derive requiere nombres de traits (Debug, Eq, Clone, Json)",graph.modules[m].file,argNode);
             graph.diagnostics.push(diag); graph.success = false; continue;
           }
-          if (!["Debug","Eq","Clone","Json","Hash"].includes(traitName)) {
+          if (traitName != "Debug" && traitName != "Eq" && traitName != "Clone" && traitName != "Json" && traitName != "Hash") {
             const diag = diagnosticAt("checker","DERIVE_UNKNOWN: @derive no reconoce '" + traitName + "' (soportados: Debug, Eq, Clone, Json, Hash)",graph.modules[m].file,argNode);
             graph.diagnostics.push(diag); graph.success = false; continue;
           }
@@ -289,6 +341,7 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
       let tparams: string[] = [];
       let fieldNames: string[] = [];
       let fieldTypes: string[] = [];
+      let fieldOptionals: boolean[] = [];
       let existingMethods: string[] = [];
       let ctorParams: number = -1;
 
@@ -317,14 +370,20 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
             if (child.get(AttributeKind.IsStatic) == "true" || child.get(AttributeKind.Access) == "private") continue;
             const fn: string = child.get(AttributeKind.Name);
             if (fn == "" || fn.startsWith("__priv_") || fieldNames.includes(fn)) continue;
-            fieldNames.push(fn); fieldTypes.push(child.get(AttributeKind.Type));
+            const ft: string = child.get(AttributeKind.Type);
+            fieldNames.push(fn); fieldTypes.push(ft);
+            fieldOptionals.push(isOptionalFieldType(ft, child.get(AttributeKind.Optional) == "true"));
           } else if (edge.role == EdgeRole.Methods && child.get(AttributeKind.Name) == "constructor") {
             for (const pe of child.edges) {
               if (pe.role != EdgeRole.Params) continue;
               const pNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[pe.node];
               if (pNode.get(AttributeKind.ParameterProperty) == "true" && pNode.get(AttributeKind.Access) != "private") {
                 const pn: string = pNode.get(AttributeKind.Name);
-                if (pn != "" && !fieldNames.includes(pn)) { fieldNames.push(pn); fieldTypes.push(pNode.get(AttributeKind.Type)); }
+                if (pn != "" && !fieldNames.includes(pn)) {
+                  const pt: string = pNode.get(AttributeKind.Type);
+                  fieldNames.push(pn); fieldTypes.push(pt);
+                  fieldOptionals.push(isOptionalFieldType(pt, pNode.get(AttributeKind.Optional) == "true"));
+                }
               }
             }
           }
@@ -340,8 +399,10 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
           if (child.get(AttributeKind.IsStatic) == "true") continue;
           const fn: string = child.get(AttributeKind.Name);
           if (fn == "" || fn.startsWith("__priv_") || fieldNames.includes(fn)) continue;
+          const ft: string = child.get(AttributeKind.Type);
           fieldNames.push(fn);
-          fieldTypes.push(child.get(AttributeKind.Type));
+          fieldTypes.push(ft);
+          fieldOptionals.push(isOptionalFieldType(ft, child.get(AttributeKind.Optional) == "true"));
         } else if (edge.role == EdgeRole.Methods) {
           const mn: string = child.get(AttributeKind.Name);
           if (mn == "constructor") {
@@ -353,8 +414,10 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
               if (pNode.get(AttributeKind.ParameterProperty) == "true") {
                 const pn: string = pNode.get(AttributeKind.Name);
                 if (pn != "" && !fieldNames.includes(pn)) {
+                  const pt: string = pNode.get(AttributeKind.Type);
                   fieldNames.push(pn);
-                  fieldTypes.push(pNode.get(AttributeKind.Type));
+                  fieldTypes.push(pt);
+                  fieldOptionals.push(isOptionalFieldType(pt, pNode.get(AttributeKind.Optional) == "true"));
                 }
               }
             }
@@ -385,9 +448,24 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
         if (fieldNames.length == 0) {
           methodsCode.push("  equals(other: " + clsType + "): boolean { return true; }");
         } else {
-          let checks: string[] = [];
-          for (const fn of fieldNames) checks.push("this." + fn + " == other." + fn);
-          methodsCode.push("  equals(other: " + clsType + "): boolean { return " + checks.join(" && ") + "; }");
+          let eqStmts: string[] = [];
+          for (let i: number = 0; i < fieldNames.length; i = i+1) {
+            const fn: string = fieldNames[i];
+            const base: string = stripOptionalType(fieldTypes[i]);
+            const lt: number = base.indexOf("<");
+            const head: string = lt >= 0 ? base.slice(0,lt).trim() : base;
+            if (eqClasses.includes(head)) {
+              if (fieldOptionals[i]) {
+                eqStmts.push("if (this." + fn + " === undefined) { if (other." + fn + " !== undefined) return false; } else if (other." + fn + " === undefined || !this." + fn + ".equals(other." + fn + ")) return false;");
+              } else {
+                eqStmts.push("if (!this." + fn + ".equals(other." + fn + ")) return false;");
+              }
+            } else {
+              eqStmts.push("if (this." + fn + " != other." + fn + ") return false;");
+            }
+          }
+          eqStmts.push("return true;");
+          methodsCode.push("  equals(other: " + clsType + "): boolean { " + eqStmts.join(" ") + " }");
         }
       }
 
@@ -411,12 +489,19 @@ function expandClassDerives(input: ModuleGraph): ModuleGraph {
         if (fieldNames.length == 0) {
           methodsCode.push("  toJson(): string { return \"{}\"; }");
         } else {
-          let parts: string[] = [];
+          let jStmts: string[] = ["let __j: string = \"{\";"];
           for (let i: number = 0; i < fieldNames.length; i = i+1) {
-            const prefix: string = i == 0 ? "\"{\" + " : " + \",\" + ";
-            parts.push(prefix + deriveJsonExpr(fieldNames[i], fieldTypes[i]));
+            const fn: string = fieldNames[i];
+            const keyPrefix: string = (i == 0 ? "" : ",") + "\\\"" + fn + "\\\":";
+            const base: string = stripOptionalType(fieldTypes[i]);
+            if (fieldOptionals[i]) {
+              jStmts.push("if (this." + fn + " === undefined) { __j = __j + \"" + keyPrefix + "null\"; } else { __j = __j + \"" + keyPrefix + "\" + " + deriveJsonValExpr("this." + fn, base, jsonClasses) + "; }");
+            } else {
+              jStmts.push("__j = __j + \"" + keyPrefix + "\" + " + deriveJsonValExpr("this." + fn, base, jsonClasses) + ";");
+            }
           }
-          methodsCode.push("  toJson(): string { return " + parts.join("") + " + \"}\"; }");
+          jStmts.push("return __j + \"}\";");
+          methodsCode.push("  toJson(): string { " + jStmts.join(" ") + " }");
         }
       }
 

@@ -4698,7 +4698,7 @@ export class NativeChecker {
       return "void";
     }
 
-    if (name == "hasField" || name == "staticAssert" || name == "compileError" || name == "compileWarning" || name == "embedText" || name == "buildEnv") {
+    if (name == "hasField" || name == "staticAssert" || name == "compileError" || name == "compileWarning" || name == "embedText" || name == "embedBytes" || name == "buildEnv") {
       for (const argId of args) this.expression(module,argId,"");
     }
     if (name == "fieldsOf" || name == "methodsOf" || name == "enumValues" || name == "hasField" || name == "isSameType") {
@@ -4707,7 +4707,7 @@ export class NativeChecker {
     if (name == "staticAssert" || name == "compileError" || name == "compileWarning") {
       return this.checkMetaAssertOrDiag(module,id,name,args);
     }
-    if (name == "embedText" || name == "buildEnv") {
+    if (name == "embedText" || name == "embedBytes" || name == "buildEnv") {
       return this.checkMetaResource(module,id,name,args);
     }
     return "!error";
@@ -4843,14 +4843,14 @@ export class NativeChecker {
     return "void";
   }
   checkMetaResource(module: number, id: number, name: string, args: number[]): string {
-    if (name == "embedText") {
+    if (name == "embedText" || name == "embedBytes") {
       if (args.length != 1) {
-        this.report(module,id,"META_EMBED_INVALID: embedText requiere una ruta literal string");
+        this.report(module,id,"META_EMBED_INVALID: " + name + " requiere una ruta literal string");
         return "!error";
       }
       const relPath: string = evalMetaStaticString(this.graph,this.binding,this.result.files[module],module,args[0]);
       if (relPath == "!meta:nonconst" || relPath == "") {
-        this.report(module,args[0],"META_EMBED_INVALID: embedText requiere una ruta literal string no vacía");
+        this.report(module,args[0],"META_EMBED_INVALID: " + name + " requiere una ruta literal string no vacía");
         return "!error";
       }
       const modFile: string = this.graph.modules[module].file;
@@ -4860,13 +4860,13 @@ export class NativeChecker {
         const dir: string = slash >= 0 ? modFile.slice(0,slash) : ".";
         resolved = dir + "/" + relPath;
       }
-      let meta = new MetaNode("embedText");
+      let meta = new MetaNode(name);
       meta.text = resolved;
       meta.moduleName = relPath;
       meta.targetModule = module;
       meta.targetNode = args[0];
       setMetaNode(this.result.files[module],id,meta);
-      return "string";
+      return name == "embedBytes" ? (this.sharing ? "rc<number[]>" : "number[]") : "string";
     }
     if (args.length < 1 || args.length > 2) {
       this.report(module,id,"META_BUILD_ENV_INVALID: buildEnv requiere (nombre, respaldo?)");
@@ -6874,6 +6874,20 @@ return valueType;
             if (!this.result.embeddedFiles.includes(meta.text)) this.result.embeddedFiles.push(meta.text);
             meta.text = readText(meta.text);
             meta.kind = "string";
+          }
+          tf.metaNodes[i] = meta;
+        } else if (meta.kind == "embedBytes") {
+          if (!exists(meta.text)) {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
+            meta.kind = "byteArray";
+            meta.byteValues = [];
+          } else {
+            if (!this.result.embeddedFiles.includes(meta.text)) this.result.embeddedFiles.push(meta.text);
+            const raw: string = readText(meta.text);
+            let bytes: number[] = [];
+            for (let k: number = 0; k < raw.length; k = k + 1) bytes.push(raw.charCodeAt(k));
+            meta.byteValues = bytes;
+            meta.kind = "byteArray";
           }
           tf.metaNodes[i] = meta;
         } else if (meta.kind == "buildEnv") {

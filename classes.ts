@@ -4,7 +4,10 @@ import { BindingResult } from "../binder/index";
 import { CheckResult } from "./model";
 import { canonicalSymbol, genericArguments, genericBase, replaceType } from "./types";
 
-function bare(text: string): string { return ["rc","constRc","ref","constRef","readonly"].includes(genericBase(text)) ? bare(genericArguments(text)[0]) : text; }
+function bare(text: string): string {
+  const b: string = genericBase(text);
+  return (b == "rc" || b == "constRc" || b == "ref" || b == "constRef" || b == "readonly") ? bare(genericArguments(text)[0]) : text;
+}
 // Las clases que extienden a otra (--inheritance, #535). El checker deja en el tipo del nodo de cada
 // clase hija el de su padre, con los parámetros de tipo de la hija: Base<@T>.
 export class ClassTree {

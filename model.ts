@@ -24,7 +24,7 @@ export class MetaMethodEntry {
 }
 
 export class MetaNode {
-  kind: string; text: string; numberValue: number; boolValue: boolean; items: string[];
+  kind: string; text: string; numberValue: number; boolValue: boolean; items: string[]; byteValues: number[];
   // Para funcInfo / fieldNames / fieldsOf / methodsOf / typeName<T> / isSameType / argText / forEachField:
   targetModule: number; targetNode: number; typeExpr: string; typeExprB: string; returnType: string; isAsync: boolean; moduleName: string; line: number;
   params: MetaParamEntry[];
@@ -33,7 +33,7 @@ export class MetaNode {
   paramIndex: number;
   objSym: number; objArg: number; stepNodes: number[];
   constructor(kind: string) {
-    this.kind = kind; this.text = ""; this.numberValue = 0; this.boolValue = false; this.items = [];
+    this.kind = kind; this.text = ""; this.numberValue = 0; this.boolValue = false; this.items = []; this.byteValues = [];
     this.targetModule = -1; this.targetNode = -1; this.typeExpr = ""; this.typeExprB = ""; this.returnType = ""; this.isAsync = false; this.moduleName = ""; this.line = 0;
     this.params = []; this.fieldInfos = []; this.methodInfos = []; this.paramIndex = -1; this.objSym = -1; this.objArg = -1; this.stepNodes = [];
   }
