@@ -47,16 +47,20 @@ export function argumentType(text: string, spread: boolean): string {
 const numericNames: string[] = ["number","i8","u8","i16","u16","i32","u32","i64","u64","f32","f64"];
 export function numericType(text: string): boolean { return text.length <= 6 && numericNames.includes(text); }
 // #241: los typed arrays y su tipo de elemento en el dialecto.
+const typedArrayNames: string[] = ["Int8Array","Uint8Array","Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array"];
+const typedArrayElements: string[] = ["i8","u8","i16","u16","i32","u32","f32","f64"];
+const dataViewNames: string[] = ["Int8","Uint8","Int16","Uint16","Int32","Uint32","Float32","Float64"];
 export function typedArrayElement(text: string): string {
-  const names: string[] = ["Int8Array","Uint8Array","Int16Array","Uint16Array","Int32Array","Uint32Array","Float32Array","Float64Array"];
-  const elements: string[] = ["i8","u8","i16","u16","i32","u32","f32","f64"];
-  for (let at: number = 0; at < names.length; at = at + 1) if (names[at] == text) return elements[at];
+  if (text.length < 9 || !text.endsWith("Array")) return "";
+  for (let at: number = 0; at < typedArrayNames.length; at = at + 1) if (typedArrayNames[at] == text) return typedArrayElements[at];
   return "";
 }
 // ArrayBuffer, DataView o un typed array.
 export function bytesType(text: string): boolean { return text == "ArrayBuffer" || text == "DataView" || typedArrayElement(text) != ""; }
 export function dataViewAccessor(method: string): string {
-  for (const name of ["Int8","Uint8","Int16","Uint16","Int32","Uint32","Float32","Float64"]) if (method == "get" + name || method == "set" + name) return name;
+  if (method.length < 7 || (!method.startsWith("get") && !method.startsWith("set"))) return "";
+  const suffix: string = method.slice(3, method.length);
+  for (let at: number = 0; at < dataViewNames.length; at = at + 1) if (dataViewNames[at] == suffix) return suffix;
   return "";
 }
 // Métodos que escriben en los bytes (requieren un receptor mutable).
@@ -143,19 +147,22 @@ export function typeCompatible(actual: string, expected: string): boolean {
 }
 export function replaceType(text: string, from: string, to: string): string {
   // Only replace complete canonical identity tokens, never @1 inside @10.
+  if (from == "" || text.indexOf(from, 0) < 0) return text;
   let result: string = ""; let at: number = 0;
   while (at < text.length) {
-    if (text.slice(at, at + from.length) == from) {
-      const next: number = text.charCodeAt(at + from.length);
-      if (!(next >= 48 && next <= 57)) {
-        const before: string = at > 0 ? text.charAt(at-1) : ""; const after: string = text.charAt(at+from.length);
-        let replacement: string = to;
-        if (after == "[") replacement = aggregateElement(to);
-        else if (functionClose(to) >= 0 && (before == "|" || before == "&" || after == "|" || after == "&")) replacement = "(" + to + ")";
-        result = result + replacement; at = at + from.length; continue;
-      }
+    const found: number = text.indexOf(from, at);
+    if (found < 0) return result + text.slice(at, text.length);
+    if (found > at) result = result + text.slice(at, found);
+    const afterIdx: number = found + from.length;
+    const next: number = afterIdx < text.length ? text.charCodeAt(afterIdx) : 0;
+    if (!(next >= 48 && next <= 57)) {
+      const beforeCode: number = found > 0 ? text.charCodeAt(found - 1) : 0;
+      let replacement: string = to;
+      if (next == 91) replacement = aggregateElement(to);
+      else if (functionClose(to) >= 0 && (beforeCode == 124 || beforeCode == 38 || next == 124 || next == 38)) replacement = "(" + to + ")";
+      result = result + replacement; at = afterIdx; continue;
     }
-    result = result + text.charAt(at); at = at + 1;
+    result = result + from; at = afterIdx;
   } return result;
 }
 
@@ -175,21 +182,22 @@ export function memoryMode(text: string): string {
 }
 export function memoryInner(text: string): string { const mode: string = memoryMode(text); return mode == "" ? text : text.slice(mode.length+1,text.length-1); }
 export function memoryValue(text: string): string { let result: string = text; while (memoryMode(result) != "") result = memoryInner(result); return result; }
-export function ownedType(text: string): boolean { return memoryMode(text) == "ptr" || memoryMode(text) == "constPtr"; }
-export function borrowedType(text: string): boolean { return memoryMode(text) == "ref" || memoryMode(text) == "constRef"; }
-export function readonlyType(text: string): boolean { return ["readonly","constRef","constPtr","constRc"].includes(memoryMode(text)); }
+export function ownedType(text: string): boolean { const m: string = memoryMode(text); return m == "ptr" || m == "constPtr"; }
+export function borrowedType(text: string): boolean { const m: string = memoryMode(text); return m == "ref" || m == "constRef"; }
+export function readonlyType(text: string): boolean { const m: string = memoryMode(text); return m == "readonly" || m == "constRef" || m == "constPtr" || m == "constRc"; }
 // #243: rc<T> / constRc<T>: propiedad compartida con conteo de referencias (copiable).
-export function sharedType(text: string): boolean { return memoryMode(text) == "rc" || memoryMode(text) == "constRc"; }
+export function sharedType(text: string): boolean { const m: string = memoryMode(text); return m == "rc" || m == "constRc"; }
 
 export function aggregateElement(element: string): string {
   return functionClose(element) >= 0 || splitTypes(element,"|").length > 1 || splitTypes(element,"&").length > 1 ? "(" + element + ")" : element;
 }
 export function ungroupElement(element: string): string {
-  if (element.startsWith("(") && element.endsWith(")")) {
+  if (element.length >= 2 && element.charCodeAt(0) == 40 && element.charCodeAt(element.length - 1) == 41) {
     let depth: number = 0;
     for (let at: number = 0; at < element.length; at = at+1) {
-      if (element.charAt(at) == "(") depth = depth+1;
-      if (element.charAt(at) == ")") { depth = depth-1; if (depth == 0) return at == element.length-1 ? element.slice(1,element.length-1) : element; }
+      const c: number = element.charCodeAt(at);
+      if (c == 40) depth = depth+1;
+      else if (c == 41) { depth = depth-1; if (depth == 0) return at == element.length-1 ? element.slice(1,element.length-1) : element; }
     }
   }
   return element;
@@ -203,11 +211,12 @@ export function tupleRest(text: string): string {
   return last.startsWith("...") && last.endsWith("[]") ? semanticElement(last.slice(3, last.length)) : "";
 }
 export function semanticTuple(text: string): boolean {
-  if (!text.startsWith("[")) return false;
+  if (text.length < 2 || text.charCodeAt(0) != 91) return false;
   let depth: number = 0;
   for (let at: number = 0; at < text.length; at = at + 1) {
-    if (text.charAt(at) == "[") depth = depth + 1;
-    if (text.charAt(at) == "]") { depth = depth - 1; if (depth == 0) return at == text.length - 1; }
+    const c: number = text.charCodeAt(at);
+    if (c == 91) depth = depth + 1;
+    else if (c == 93) { depth = depth - 1; if (depth == 0) return at == text.length - 1; }
   } return false;
 }
 export function semanticElement(text: string): string {
@@ -232,11 +241,13 @@ export function semanticFixedArray(element: string, size: number): string {
   return aggregateElement(element) + "[" + numberToString(size) + "]";
 }
 
+const memoryModePrefixes: string[] = ["ptr<","constPtr<","ref<","constRef<","readonly<","rc<","constRc<"];
 export function containsMemory(text: string): boolean {
-  for (const name of ["ptr","constPtr","ref","constRef","readonly","rc","constRc"]) if (text.indexOf(name + "<",0) >= 0) return true;
+  if (text.length < 4 || text.indexOf("<",0) < 0) return false;
+  for (let at: number = 0; at < memoryModePrefixes.length; at = at + 1) if (text.indexOf(memoryModePrefixes[at],0) >= 0) return true;
   return false;
 }
-export function localBinding(kind: string): boolean { return ["VariableDeclaration","UsingDeclaration","ArrayBinding","ObjectBinding"].includes(kind); }
+export function localBinding(kind: string): boolean { return kind == "VariableDeclaration" || kind == "UsingDeclaration" || kind == "ArrayBinding" || kind == "ObjectBinding"; }
 export function genericBase(text: string): string {
   if (functionClose(text) >= 0) return "";
   const open: number = text.indexOf("<",0); if (open <= 0 || !text.endsWith(">")) return "";
