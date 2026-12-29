@@ -2285,7 +2285,17 @@ export class NativeChecker {
     while (at >= 0) {
       const n: rc<AstNode> = this.node(module,at);
       if (n.kind == NodeKind.Parameter) { this.report(module,id,"await no es válido en un default de parámetro"); return; }
-      if (isCallableNodeKind(n.kind)) { if (!this.asynchronous(module,at)) this.report(module,id,"await sólo es válido dentro de async o en el nivel superior"); return; }
+      if (isCallableNodeKind(n.kind)) {
+        if (!this.asynchronous(module,at)) {
+          const file: string = this.graph.modules[module].file;
+          const fnRel: string = relatedArg(file, n.start.offset, n.end.endOffset, "esta función no está marcada como 'async'");
+          const fnSug: string = (n.kind == NodeKind.FunctionDeclaration || n.kind == NodeKind.ArrowFunctionExpression || n.kind == NodeKind.ClassMethod)
+            ? suggestionArg(file, n.start.offset, n.start.offset, "async ", "añade 'async' a esta función")
+            : "";
+          this.report(module,id,"await sólo es válido dentro de async o en el nivel superior" + fnRel + fnSug);
+        }
+        return;
+      }
       at = this.binding.files[module].parents[at];
     }
   }
@@ -3114,7 +3124,7 @@ export class NativeChecker {
     }
     return false;
   }
-  unknownMember(valueType: string, name: string): string {
+  unknownMember(valueType: string, name: string, module: number = -1, id: number = -1): string {
     const display: string = this.displayType(valueType);
     const message: string = "E3002: El tipo '" + display + "' no declara el miembro '" + name + "'";
     const args: string = catalogArg("tipo", display) + catalogArg("miembro", name);
@@ -3122,7 +3132,16 @@ export class NativeChecker {
     if (display == "ProcessWritable") return message + "\nayuda: un stream de escritura (process.stdout, child.stdin) tiene .write(texto) y .end()" + args + catalogVariant("escritura");
     const names: string[] = this.memberNames(valueType);
     const suggestion: string = closestName(name, names);
-    if (suggestion != "") return message + "\nayuda: ¿querías decir '" + suggestion + "'?" + args + catalogArg("sugerencia", suggestion) + catalogVariant("sugerencia");
+    if (suggestion != "") {
+      let fix: string = "";
+      if (module >= 0 && id >= 0) {
+        const n: rc<AstNode> = this.node(module, id);
+        if (n.kind == NodeKind.MemberExpression && n.end.endOffset >= n.start.offset + name.length) {
+          fix = suggestionArg(this.graph.modules[module].file, n.end.endOffset - name.length, n.end.endOffset, suggestion, "cambia '" + name + "' por '" + suggestion + "'");
+        }
+      }
+      return message + "\nayuda: ¿querías decir '" + suggestion + "'?" + args + catalogArg("sugerencia", suggestion) + catalogVariant("sugerencia") + fix;
+    }
     if (names.length > 0 && names.length <= 10) return message + "\nnota: miembros de '" + display + "': " + names.join(", ") + args + catalogArg("miembros", names.join(", ")) + catalogVariant("lista");
     return message + args;
   }
@@ -3595,7 +3614,7 @@ export class NativeChecker {
     const catalog: string = valueType+"."+name;
     if (nativeBuiltinSignatures(catalog).length > 0) return "!builtin:"+catalog;
     const sid: number = this.memberSymbol(valueType,name);
-    if (sid < 0) { this.report(module,id,this.unknownMember(valueType,name)); return "!error"; }
+    if (sid < 0) { this.report(module,id,this.unknownMember(valueType,name,module,id)); return "!error"; }
     if (!query) this.result.files[module].members[id] = sid;
     const s: rc<BindingSymbol> = this.binding.symbols[sid]; const n: rc<AstNode> = this.node(s.module,(s.node) < 0 ? this.graph.modules[s.module].cached.result.ast.root : s.node);
     if (((n.get(AttributeKind.IsStatic) == "true") || s.kind == "EnumMember") != valueType.startsWith("class:")) this.report(module,id,"Receptor estático/de instancia incorrecto para '" + name + "'");
@@ -3796,7 +3815,20 @@ export class NativeChecker {
       // #212: como en TypeScript, const y readonly solo impiden reasignar; el
       // contenido (campos, push, set...) se modifica a través de ellos (through).
       // La inmutabilidad en profundidad se pide con el tipo: readonly<T>, constRef<T>.
-      if ((variable && declaration.get(AttributeKind.Mutable) != "true" && !through) || (declaration.get(AttributeKind.Readonly) == "true" && !initialization && !through) || (!variable && s.kind != "ClassField" && s.kind != "InterfaceField" && s.kind != "Parameter")) this.report(module,id,variable && declaration.get(AttributeKind.Mutable) != "true" ? "E3003: No se puede modificar '" + s.name + "': es inmutable porque se declaró con 'const'\nayuda: declárala con 'let' si tiene que cambiar" + catalogArg("nombre", s.name) : "E3003: No se puede modificar '" + s.name + "': es inmutable (readonly)" + catalogArg("nombre", s.name) + catalogVariant("readonly"));
+      if ((variable && declaration.get(AttributeKind.Mutable) != "true" && !through) || (declaration.get(AttributeKind.Readonly) == "true" && !initialization && !through) || (!variable && s.kind != "ClassField" && s.kind != "InterfaceField" && s.kind != "Parameter")) {
+        if (variable && declaration.get(AttributeKind.Mutable) != "true") {
+          const declFile: string = this.graph.modules[s.module].file;
+          const off: number = declaration.start.offset;
+          const rel: string = relatedArg(declFile, off, declaration.end.endOffset, "'" + s.name + "' se declaró como 'const' aquí");
+          let fix: string = "";
+          if (declaration.start.lexeme == "const" && declaration.start.endOffset > off) {
+            fix = suggestionArg(declFile, off, declaration.start.endOffset, "let", "cambia 'const' por 'let' en la declaración de '" + s.name + "'");
+          }
+          this.report(module,id,"E3003: No se puede modificar '" + s.name + "': es inmutable porque se declaró con 'const'\nayuda: declárala con 'let' si tiene que cambiar" + catalogArg("nombre", s.name) + rel + fix);
+        } else {
+          this.report(module,id,"E3003: No se puede modificar '" + s.name + "': es inmutable (readonly)" + catalogArg("nombre", s.name) + catalogVariant("readonly"));
+        }
+      }
       for (const r of this.nodeReferences(module,id)) if (this.binding.references[r].symbol >= 0 && this.binding.symbols[this.binding.references[r].symbol].kind == "import") this.report(module,id,"E3006: No se puede reasignar un import\nayuda: copia el valor a una variable local con 'let' si necesitas cambiarlo");
     }
   }
@@ -5986,6 +6018,10 @@ export class NativeChecker {
             }
           }
           const fieldList: string = validFields.length > 0 ? validFields.join(", ") : "(ninguno)";
+          let fieldFix: string = "";
+          if (sug != "" && prop.start.lexeme == name && prop.start.endOffset > prop.start.offset) {
+            fieldFix = suggestionArg(this.graph.modules[module].file, prop.start.offset, prop.start.endOffset, sug, "cambia '" + name + "' por '" + sug + "'");
+          }
           this.report(
             module,
             edge.node,
@@ -5995,6 +6031,7 @@ export class NativeChecker {
               + catalogArg("campos", fieldList)
               + (sug != "" ? catalogArg("sugerencia", sug) + catalogVariant("sugerencia") : "")
               + rel
+              + fieldFix
           );
           this.expression(module,value,"");
         }

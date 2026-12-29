@@ -1,4 +1,4 @@
-import { catalogArg, diagnosticAt, relatedArg, SourceDiagnostic, quoteSource } from "../diag/index";
+import { catalogArg, diagnosticAt, primaryLabelArg, relatedArg, suggestionArg, SourceDiagnostic, quoteSource } from "../diag/index";
 import { jsonObjectGet, jsonArrayGet, jsonArrayLength, jsonAsString, jsonAsNumber, jsonIsArray, jsonIsString, jsonIsNumber } from "estatic:json";
 import {analysisJobs,profileBegin,profileEnd} from "../analysis/index";
 import { forkWorker, finishWorker, waitWorker, temporaryDirectory, poll, pause, terminate, readText, writeText, remove, hostError, progressDetail, environment, contentHash, syntaxIdentity, publishRecord, readSnapshot } from "../platform/index";
@@ -74,7 +74,7 @@ export class SafetyAnalyzer {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; effects: EffectAnalyzer; arguments: SafetyArgument[];
   offsets: number[]; nodes: number; edges: SafetyEdge[]; seeds: number[]; escapes: EscapeSite[]; owners: number[]; trace: boolean; resourceTypes: Map<string,boolean>; resourceIndex: ResourceFields; valueTypes: Map<string,boolean>; carrierTypes: Map<string,boolean>; plainTypes: Map<string,boolean>; defaultReads: Map<number,boolean>; valueDefaults: Map<number,boolean>;
   substitutions: string[]; substitutionTypes: string[]; memoryPath: string[]; borrowSources: number[]; leases: BorrowLease[]; tries: SafetyState[]; breaks: SafetyState[]; continues: SafetyState[]; returns: SafetyState[]; sites: SafetyCallSite[];
-  visits: number; traceContracts: boolean; crossContracts: number; rootModule: number; deferFlow: boolean; flowFailed: boolean; bodyDeps: Map<number,boolean>; collectFlow:boolean; findings:FlowFinding[]; moveLines: number[];
+  visits: number; traceContracts: boolean; crossContracts: number; rootModule: number; deferFlow: boolean; flowFailed: boolean; bodyDeps: Map<number,boolean>; collectFlow:boolean; findings:FlowFinding[]; moveLines: number[]; moveModules: number[]; moveNodes: number[];
   // Índices para no recorrer todos los símbolos en cada llamada analizada:
   // símbolos de cada función (por vértice, en orden de sid) y nodos que son
   // ClassField. Se construyen en el primer uso.
@@ -91,7 +91,7 @@ export class SafetyAnalyzer {
   visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
-    this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.tries = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) this.moveLines.push(-1);
+    this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.tries = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; this.moveModules = []; this.moveNodes = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) { this.moveLines.push(-1); this.moveModules.push(-1); this.moveNodes.push(-1); }
     for (const m of graph.modules) { this.offsets.push(this.nodes); this.nodes = this.nodes + m.cached.result.ast.nodes.length; }
     for (const s of binding.symbols) this.borrowSources.push(-1);
     this.owners = []; for (const scope of binding.scopes) this.owners.push(-2); this.trace = false; this.resourceTypes = new Map<string,boolean>(); this.resourceIndex = new ResourceFields(); this.valueTypes = new Map<string,boolean>(); this.carrierTypes = new Map<string,boolean>(); this.plainTypes = new Map<string,boolean>();
@@ -454,7 +454,16 @@ export class SafetyAnalyzer {
       if ((this.bytesView(left.symbol) || left.mode == "constRef") && (this.bytesView(right.symbol) || right.mode == "constRef") && (this.bytesView(left.symbol) || this.bytesView(right.symbol))) continue;
       if (left.module == right.module && left.owner == right.owner && left.root == right.root && (left.begin) < right.end && (right.begin) < left.end && (left.mode == "ref" || right.mode == "ref")) {
         // A reborrow through an existing handle is intentionally unsupported.
-        this.report(left.module,this.binding.symbols[left.symbol].node,"E4206: préstamos mutables/compartidos con duraciones solapadas");
+        const rSym: rc<BindingSymbol> = this.binding.symbols[right.symbol];
+        const lSym: rc<BindingSymbol> = this.binding.symbols[left.symbol];
+        const rNode: rc<AstNode> = this.node(right.module, rSym.node);
+        const rFile: string = this.graph.modules[right.module].file;
+        let timeline: string = relatedArg(rFile, rNode.start.offset, rNode.end.endOffset, "1. primer préstamo '" + rSym.name + "' (" + right.mode + ") empieza aquí");
+        timeline = timeline + primaryLabelArg("2. segundo préstamo '" + lSym.name + "' (" + left.mode + ") entra en conflicto aquí");
+        if (right.end > rNode.end.endOffset) {
+          timeline = timeline + relatedArg(rFile, right.end - 1, right.end, "3. el primer préstamo '" + rSym.name + "' sigue activo hasta aquí");
+        }
+        this.report(left.module,lSym.node,"E4206: préstamos mutables/compartidos con duraciones solapadas\nayuda: termina de usar '" + rSym.name + "' antes de crear '" + lSym.name + "', o usa constRef<T> si solo necesitas leer" + timeline);
       }
     }
   }
@@ -914,14 +923,20 @@ export class SafetyAnalyzer {
     }
     if (live) {
       let rel: string = "";
+      let bName: string = "";
       if (lease.symbol >= 0 && lease.symbol < this.binding.symbols.length) {
         const borrowSym: rc<BindingSymbol> = this.binding.symbols[lease.symbol];
+        bName = borrowSym.name;
         if (borrowSym.module >= 0 && borrowSym.node >= 0) {
           const borrowNode: rc<AstNode> = this.node(borrowSym.module, borrowSym.node);
-          rel = relatedArg(this.graph.modules[borrowSym.module].file, borrowNode.start.offset, borrowNode.end.endOffset, "el préstamo activo '" + borrowSym.name + "' empieza aquí");
+          rel = relatedArg(this.graph.modules[borrowSym.module].file, borrowNode.start.offset, borrowNode.end.endOffset, "1. el préstamo activo '" + borrowSym.name + "' empieza aquí");
         }
       } else if (lease.module >= 0 && lease.begin >= 0) {
-        rel = relatedArg(this.graph.modules[lease.module].file, lease.begin, lease.end > lease.begin ? lease.end : lease.begin + 1, "el préstamo activo empieza aquí");
+        rel = relatedArg(this.graph.modules[lease.module].file, lease.begin, lease.end > lease.begin ? lease.end : lease.begin + 1, "1. el préstamo activo empieza aquí");
+      }
+      rel = rel + primaryLabelArg("2. acceso en conflicto mientras el préstamo está activo");
+      if (lease.module == module && lease.end > position) {
+        rel = rel + relatedArg(this.graph.modules[lease.module].file, lease.end - 1, lease.end, "3. el préstamo" + (bName != "" ? " '" + bName + "'" : "") + " vuelve a usarse aquí");
       }
       this.report(module,id,"E4207: acceso a la fuente durante un préstamo activo" + rel);
     }
@@ -944,8 +959,13 @@ export class SafetyAnalyzer {
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
       const site: string = this.moveLines[sid] >= 0 ? " en la línea " + numberToString(this.moveLines[sid]) : "";
-      const help: string = "\nayuda: si necesitas los dos valores, copia antes de mover, o reasigna '" + s.name + "' antes de usarla";
-      this.report(module,id,this.slot(state,sid) == 2 ? "E4102: '" + s.name + "' ya no se puede usar: se transfirió con move()" + site + help : "E4103: '" + s.name + "' puede haberse transferido con move() en algún camino" + (site == "" ? "" : " (" + "línea " + numberToString(this.moveLines[sid]) + ")") + help);
+      const help: string = "\nayuda: si necesitas los dos valores, copia antes de mover, usa constRef<T>/ref<T> o reasigna '" + s.name + "' antes de usarla";
+      let rel: string = primaryLabelArg("2. uso de '" + s.name + "' después de moverlo");
+      if (this.moveModules[sid] >= 0 && this.moveNodes[sid] >= 0) {
+        const mn: rc<AstNode> = this.node(this.moveModules[sid], this.moveNodes[sid]);
+        rel = relatedArg(this.graph.modules[this.moveModules[sid]].file, mn.start.offset, mn.end.endOffset, "1. '" + s.name + "' se transfirió con move() aquí") + rel;
+      }
+      this.report(module,id,(this.slot(state,sid) == 2 ? "E4102: '" + s.name + "' ya no se puede usar: se transfirió con move()" + site + help : "E4103: '" + s.name + "' puede haberse transferido con move() en algún camino" + (site == "" ? "" : " (" + "línea " + numberToString(this.moveLines[sid]) + ")") + help) + rel);
     }
     if (this.borrowSources[sid] < 0) this.access(module,id,sid,"read");
   }
@@ -953,7 +973,7 @@ export class SafetyAnalyzer {
     const n: rc<AstNode> = this.node(module,id); const params: string[] = functionParams(this.result.files[module].signatures[id]);
     const display: boolean = ["print","printError","write","writeError"].includes(this.helper(module,id)) || (n.kind == NodeKind.MemberCallExpression && this.result.files[module].types[bindingChild(n,EdgeRole.Object)] == "Console");
     const comparison: boolean = n.kind == NodeKind.MemberCallExpression && n.get(AttributeKind.Method) == "includes" && memoryValue(this.result.files[module].types[bindingChild(n,EdgeRole.Object)]).endsWith("[]");
-    let roots: number[] = []; let modes: string[] = []; let at: number = 0;
+    let roots: number[] = []; let modes: string[] = []; let argNodes: number[] = []; let at: number = 0;
     // #346: un método que modifica su receptor lo recibe como ref<T>; ningún
     // argumento puede prestar (o mover) a la vez una parte de ese mismo origen.
     const receiverRoot: number = n.kind == NodeKind.MemberCallExpression && this.mutating(module,id) ? this.root(module,bindingChild(n,EdgeRole.Object)) : -1;
@@ -978,13 +998,26 @@ export class SafetyAnalyzer {
         const s: rc<BindingSymbol> = this.binding.symbols[root];
         if (s.module >= 0 && localBinding(s.kind)) {
           const declaration: number = s.kind == "ArrayBinding" || s.kind == "ObjectBinding" ? this.binding.files[s.module].parents[s.node] : s.node;
-          if (this.attributeOf(s.module,declaration,AttributeKind.Mutable) != "true") this.report(module,arg,"E4208: préstamo mutable de una constante");
+          if (this.attributeOf(s.module,declaration,AttributeKind.Mutable) != "true") {
+            const dNode: rc<AstNode> = this.node(s.module, declaration);
+            const dFile: string = this.graph.modules[s.module].file;
+            const off: number = dNode.start.offset;
+            let extra: string = relatedArg(dFile, off, dNode.end.endOffset, "'" + s.name + "' se declaró como 'const' aquí");
+            if (dNode.start.lexeme == "const" && dNode.start.endOffset > off) {
+              extra = extra + suggestionArg(dFile, off, dNode.start.endOffset, "let", "cambia 'const' por 'let' en la declaración de '" + s.name + "'");
+            }
+            this.report(module,arg,"E4208: préstamo mutable de una constante" + extra);
+          }
         }
         if (readonlyType(actual)) this.report(module,arg,"E4300: préstamo mutable de readonly");
       }
-      for (let i: number = 0; i < roots.length; i = i + 1) if (root >= 0 && root == roots[i] && (mode == "ref" || modes[i] == "ref" || (mode == "move" && borrowedType(modes[i] + "<x>")) || (modes[i] == "move" && borrowedType(mode + "<x>")))) this.report(module,arg,"E4206: argumentos con préstamos/ownership incompatibles sobre la misma fuente");
+      for (let i: number = 0; i < roots.length; i = i + 1) if (root >= 0 && root == roots[i] && (mode == "ref" || modes[i] == "ref" || (mode == "move" && borrowedType(modes[i] + "<x>")) || (modes[i] == "move" && borrowedType(mode + "<x>")))) {
+        const prevNode: rc<AstNode> = this.node(module, argNodes[i]);
+        const rel: string = relatedArg(this.graph.modules[module].file, prevNode.start.offset, prevNode.end.endOffset, "1. primer préstamo (" + modes[i] + ") de esta variable aquí") + primaryLabelArg("2. conflicto con '" + mode + "' en la misma llamada");
+        this.report(module,arg,"E4206: argumentos con préstamos/ownership incompatibles sobre la misma fuente" + rel);
+      }
       if (receiverRoot >= 0 && root == receiverRoot && (borrowedType(expected) || mode == "move")) this.report(module,arg,"E4206: argumentos con préstamos/ownership incompatibles sobre la misma fuente: el método modifica el receptor y el argumento presta una parte de él; cópialo antes a una variable local");
-      roots.push(root); modes.push(mode); at = at + 1;
+      roots.push(root); modes.push(mode); argNodes.push(arg); at = at + 1;
     }
   }
   targets(module: number, id: number): number[] {
@@ -1489,7 +1522,7 @@ export class SafetyAnalyzer {
       if (this.effects.promiseChain(module,id)) { this.consumeTask(module,object,state); return; }
       if (this.helper(module,id) == "move") {
         const arg: number = bindingChild(n,EdgeRole.Args); const sid: number = this.root(module,arg); this.access(module,id,sid,"move");
-        if (this.kindOf(module,arg) == NodeKind.IdentifierExpression) { if (sid >= 0) { this.putSlot(state,sid,2); this.moveLines[sid] = this.node(module,id).start.line; } }
+        if (this.kindOf(module,arg) == NodeKind.IdentifierExpression) { if (sid >= 0) { this.putSlot(state,sid,2); this.moveLines[sid] = this.node(module,id).start.line; this.moveModules[sid] = module; this.moveNodes[sid] = id; } }
         else { const projectionKey: string = this.projectionKey(module,arg); if (projectionKey == "") this.report(module,arg,"E4104: move requiere una procedencia de campo demostrada"); else setSafetyPath(state,projectionKey,2); }
       } else if (this.helper(module,id) != "ref" && this.helper(module,id) != "constRef") {
         this.callBorrows(module,id);
