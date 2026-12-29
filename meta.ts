@@ -688,3 +688,20 @@ export function evalMetaStaticBool(graph: constRef<ModuleGraph>, file: constRef<
   return -1;
 }
 
+// True si la condición contiene un intrínseco estatic:meta dependiente de parámetros genéricos (@) que se decidirá al monomorfizar.
+export function containsGenericMeta(graph: constRef<ModuleGraph>, file: constRef<TypedFile>, module: number, id: number): boolean {
+  if (id < 0) return false;
+  const mIdx: number = getMetaNodeIndex(file, id);
+  if (mIdx >= 0) {
+    const meta = file.metaNodes[mIdx];
+    if (meta.kind == "isSameType" && (meta.typeExpr.includes("@") || meta.typeExprB.includes("@"))) return true;
+  }
+  const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
+  if (n.kind == NodeKind.UnaryExpression) return containsGenericMeta(graph, file, module, bindingChild(n, EdgeRole.Operand));
+  if (n.kind == NodeKind.BinaryExpression) {
+    return containsGenericMeta(graph, file, module, bindingChild(n, EdgeRole.Left)) || containsGenericMeta(graph, file, module, bindingChild(n, EdgeRole.Right));
+  }
+  return false;
+}
+
+

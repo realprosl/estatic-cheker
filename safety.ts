@@ -1558,6 +1558,9 @@ export class SafetyAnalyzer {
     if (n.kind == NodeKind.ThrowStatement) { this.expression(module,bindingChild(n,EdgeRole.Value),state,active); this.mayThrow(state); state.exit = "return"; return; }
     if (n.kind == NodeKind.TryStatement) { this.tryStatement(module,id,state,active); return; }
     if (n.kind == NodeKind.IfStatement) {
+      const comptimeBranch: string = this.result.files[module].types[id];
+      if (comptimeBranch == "!comptime-then") { this.walk(module,bindingChild(n,EdgeRole.ThenBranch),state,active); return; }
+      if (comptimeBranch == "!comptime-else") { this.walk(module,bindingChild(n,EdgeRole.ElseBranch),state,active); return; }
       const condition: number = bindingChild(n,EdgeRole.Condition); this.expression(module,condition,state,active); const known: string = this.constant(module,condition);
       let yes: SafetyState = state; let no: SafetyState = state;
       if (known != "false") this.walk(module,bindingChild(n,EdgeRole.ThenBranch),yes,active);

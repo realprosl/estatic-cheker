@@ -8,7 +8,7 @@ import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArray
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery, MetaNode, MetaParamEntry, MetaFieldEntry, MetaMethodEntry, getMetaNodeIndex, setMetaNode } from "./model";
 export { TypedFile, CheckResult } from "./model";
-import { metaIntrinsicName, metaClassSymbol, formatMetaType, formatMetaModuleName, enclosingCallableInfo, collectVisibleFields, collectVisibleMethods, collectEnumOrUnionValues, evalMetaStaticString, evalMetaStaticBool } from "./meta";
+import { metaIntrinsicName, metaClassSymbol, formatMetaType, formatMetaModuleName, enclosingCallableInfo, collectVisibleFields, collectVisibleMethods, collectEnumOrUnionValues, evalMetaStaticString, evalMetaStaticBool, containsGenericMeta } from "./meta";
 import { attachModuleRecords } from "./module-records";
 import { evaluateNativeComptime } from "./comptime";
 import { rewriteOperatorCall, awaitReturned } from "./operators";
@@ -1135,7 +1135,12 @@ export class NativeChecker {
     // for (;;) sin break solo termina con un return.
     if (n.kind == NodeKind.ForStatement) return bindingChild(n,EdgeRole.Condition) < 0 && !this.containsBreak(module,bindingChild(n,EdgeRole.Body));
     if (n.kind == NodeKind.BlockStatement) { for (const edge of n.edges) if (edge.role == EdgeRole.Statements && this.alwaysReturns(module,edge.node)) return true; }
-    if (n.kind == NodeKind.IfStatement) return this.alwaysReturns(module,bindingChild(n,EdgeRole.ThenBranch)) && this.alwaysReturns(module,bindingChild(n,EdgeRole.ElseBranch));
+    if (n.kind == NodeKind.IfStatement) {
+      const ct: string = this.result.files[module].types[id];
+      if (ct == "!comptime-then") return this.alwaysReturns(module,bindingChild(n,EdgeRole.ThenBranch));
+      if (ct == "!comptime-else") return this.alwaysReturns(module,bindingChild(n,EdgeRole.ElseBranch));
+      return this.alwaysReturns(module,bindingChild(n,EdgeRole.ThenBranch)) && this.alwaysReturns(module,bindingChild(n,EdgeRole.ElseBranch));
+    }
     if (n.kind == NodeKind.ThrowStatement) return true;
     if (n.kind == NodeKind.TryStatement) {
       if (this.alwaysReturns(module,bindingChild(n,EdgeRole.Finalizer))) return true; const handler: number = bindingChild(n,EdgeRole.Handler);
@@ -1320,7 +1325,12 @@ export class NativeChecker {
     if (id < 0) return false; const n: rc<AstNode> = this.node(module,id);
     if (n.kind == NodeKind.BreakStatement || n.kind == NodeKind.ContinueStatement) return true;
     if (n.kind == NodeKind.BlockStatement) { for (const edge of n.edges) if (edge.role == EdgeRole.Statements && this.leaves(module,edge.node)) return true; }
-    if (n.kind == NodeKind.IfStatement) return this.leaves(module,bindingChild(n,EdgeRole.ThenBranch)) && this.leaves(module,bindingChild(n,EdgeRole.ElseBranch));
+    if (n.kind == NodeKind.IfStatement) {
+      const ct: string = this.result.files[module].types[id];
+      if (ct == "!comptime-then") return this.leaves(module,bindingChild(n,EdgeRole.ThenBranch));
+      if (ct == "!comptime-else") return this.leaves(module,bindingChild(n,EdgeRole.ElseBranch));
+      return this.leaves(module,bindingChild(n,EdgeRole.ThenBranch)) && this.leaves(module,bindingChild(n,EdgeRole.ElseBranch));
+    }
     return this.alwaysReturns(module,id);
   }
   // Un parámetro escrito como ref<T>.
@@ -2378,10 +2388,16 @@ export class NativeChecker {
     }
     if (n.kind == NodeKind.IfStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
+      const yes: number = bindingChild(n,EdgeRole.ThenBranch); const no: number = bindingChild(n,EdgeRole.ElseBranch);
+      if (n.get(AttributeKind.Form) == "comptime") {
+        const cv: number = evalMetaStaticBool(this.graph,this.result.files[module],module,condition);
+        if (cv == 1) { if (yes >= 0) this.inferReturns(module,yes,values,context); return; }
+        if (cv == 0) { if (no >= 0) this.inferReturns(module,no,values,context); return; }
+      }
       const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
-      this.narrowCondition(module,condition,true); const yes: number = bindingChild(n,EdgeRole.ThenBranch); if (yes >= 0) this.inferReturns(module,yes,values,context);
+      this.narrowCondition(module,condition,true); if (yes >= 0) this.inferReturns(module,yes,values,context);
       this.narrowedSymbols = symbols; this.narrowedTypes = types; this.narrowCondition(module,condition,false);
-      const no: number = bindingChild(n,EdgeRole.ElseBranch); if (no >= 0) this.inferReturns(module,no,values,context);
+      if (no >= 0) this.inferReturns(module,no,values,context);
       this.narrowedSymbols = symbols; this.narrowedTypes = types;
       this.afterIf(module,condition,yes,no);
       return;
@@ -6399,8 +6415,24 @@ return valueType;
     }
     if (kind == NodeKind.IfStatement) {
       const condition: number = bindingChild(n,EdgeRole.Condition); this.truth(module,condition);
-      const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
       const yes: number = bindingChild(n,EdgeRole.ThenBranch); const no: number = bindingChild(n,EdgeRole.ElseBranch);
+      if (n.get(AttributeKind.Form) == "comptime") {
+        const cv: number = evalMetaStaticBool(this.graph,this.result.files[module],module,condition);
+        if (cv == 1) {
+          this.result.files[module].types[id] = "!comptime-then";
+          if (yes >= 0) this.statement(module,yes,returns,loop);
+          return;
+        }
+        if (cv == 0) {
+          this.result.files[module].types[id] = "!comptime-else";
+          if (no >= 0) this.statement(module,no,returns,loop);
+          return;
+        }
+        if (!containsGenericMeta(this.graph,this.result.files[module],module,condition)) {
+          this.report(module,condition,"COMPTIME_IF_NONCONST: if comptime requiere una condición evaluable en tiempo de compilación");
+        }
+      }
+      const symbols: number[] = this.narrowedSymbols; const types: string[] = this.narrowedTypes;
       this.narrowCondition(module,condition,true); if (yes >= 0) this.statement(module,yes,returns,loop); const yesSymbols: number[] = this.narrowedSymbols; const yesTypes: string[] = this.narrowedTypes;
       this.narrowedSymbols = symbols; this.narrowedTypes = types; this.narrowCondition(module,condition,false); if (no >= 0) this.statement(module,no,returns,loop); const noSymbols: number[] = this.narrowedSymbols; const noTypes: string[] = this.narrowedTypes;
       this.narrowedSymbols = symbols; this.narrowedTypes = types;
@@ -6492,7 +6524,7 @@ return valueType;
   }
   decorator(module: number, id: number): void {
     const n: rc<AstNode> = this.node(module,id); const name: string = n.get(AttributeKind.Name); const target: number = this.binding.files[module].parents[id]; const owner: rc<AstNode> = this.node(module,target);
-    if (!["cpp_native","cpp_name","cpp_type","cpp_drogon","cppgen","etsgen","comptime","deprecated","sealed","include","link","dlexport"].includes(name)) { this.report(module,id,"Decorador desconocido o sin contrato nativo: @" + name); return; }
+    if (!["cpp_native","cpp_name","cpp_type","cpp_drogon","cppgen","etsgen","comptime","deprecated","sealed","include","link","dlexport","derive"].includes(name)) { this.report(module,id,"Decorador desconocido o sin contrato nativo: @" + name); return; }
     let item: NativeDecorator = new NativeDecorator(module,id,target,name); let valid: boolean = true;
     for (const edge of n.edges) if (edge.role == EdgeRole.Args) {
       const argument: rc<AstNode> = this.node(module,edge.node); this.expression(module,edge.node,"");
@@ -6535,9 +6567,10 @@ return valueType;
       for (let k: number = 1; k < symbol.length; k = k + 1) { if (!allowedRest.includes(symbol.charAt(k))) validSymbol = false; }
       if (owner.kind != NodeKind.FunctionDeclaration || this.asynchronous(module,target) || item.arguments.length != 1 || !validSymbol) { this.report(module,id,"@dlexport requiere una función síncrona y un nombre de símbolo C literal válido"); valid = false; }
     } else if (name == "sealed") { if (owner.kind != NodeKind.ClassDeclaration || item.arguments.length != 0) { this.report(module,id,"@sealed requiere una clase y no admite argumentos"); valid = false; } }
+    else if (name == "derive") { if (owner.kind != NodeKind.ClassDeclaration || item.arguments.length == 0) { this.report(module,id,"@derive requiere una clase y al menos un trait (Debug, Eq, Clone, Json)"); valid = false; } }
     else if (name == "include" || name == "link") { if (owner.kind != NodeKind.ModuleHeaderDeclaration || item.arguments.length != 1) { this.report(module,id,"@" + name + " requiere un único string en la cabecera del módulo"); valid = false; } }
     else if (item.arguments.length > 1) { this.report(module,id,"@deprecated admite a lo sumo un mensaje"); valid = false; }
-    for (const previous of this.result.decorators) if (previous.module == module && previous.target == target && previous.name == item.name && name != "include" && name != "link") { this.report(module,id,"Decorador duplicado @" + name); valid = false; }
+    for (const previous of this.result.decorators) if (previous.module == module && previous.target == target && previous.name == item.name && name != "include" && name != "link" && name != "derive") { this.report(module,id,"Decorador duplicado @" + name); valid = false; }
     if (valid) this.result.decorators.push(item);
   }
   // ---- any y unknown (docs/any.md) ----

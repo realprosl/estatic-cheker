@@ -198,9 +198,239 @@ export class NativeExpansion {
     return this.graph;
   }
 }
+
+function hasAnyDerive(graph: constRef<ModuleGraph>): boolean {
+  for (let m: number = 0; m < graph.modules.length; m = m+1) {
+    const nodes = graph.modules[m].cached.result.ast.nodes;
+    for (let id: number = 0; id < nodes.length; id = id+1) {
+      if (nodes[id].kind == NodeKind.Decorator && nodes[id].get(AttributeKind.Name) == "derive") return true;
+    }
+  }
+  return false;
+}
+
+function deriveJsonExpr(fieldName: string, fieldType: string): string {
+  const plain: string = fieldType.trim();
+  const key: string = "\\\"" + fieldName + "\\\":";
+  if (plain == "string") {
+    return "\"" + key + "\\\"\" + this." + fieldName + ".split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
+  }
+  if (["number","boolean","i32","i64","u32","u64","f32","f64"].includes(plain)) {
+    return "\"" + key + "\" + String(this." + fieldName + ")";
+  }
+  return "\"" + key + "\\\"\" + String(this." + fieldName + ").split(\"\\\\\").join(\"\\\\\\\\\").split(\"\\\"\").join(\"\\\\\\\"\") + \"\\\"\"";
+}
+
+function reorderDerivedModule(graph: ref<ModuleGraph>, module: number, id: number, cursor: number, depth: number): number {
+  if (depth > 256) return cursor;
+  ownNode(graph,module,id);
+  graph.modules[module].cached.result.ast.nodes[id].analysisStart = cursor; cursor = cursor+1;
+  const edges = graph.modules[module].cached.result.ast.nodes[id].edges;
+  for (const edge of edges) cursor = reorderDerivedModule(graph,module,edge.node,cursor,depth+1);
+  graph.modules[module].cached.result.ast.nodes[id].analysisEnd = cursor; return cursor+1;
+}
+
+// Expande @derive(Debug, Eq, Clone, Json) en clases generando métodos Estatic antes del binder/checker.
+function expandClassDerives(input: ModuleGraph): ModuleGraph {
+  if (!input.success || !hasAnyDerive(input)) return input;
+  let graph: ModuleGraph = input;
+  claimGraph(graph);
+  const dump: boolean = environment("ESTATIC_DUMP_ETSGEN") == "1";
+  for (let m: number = 0; m < graph.modules.length; m = m+1) {
+    let moduleModified: boolean = false;
+    const initialCount: number = graph.modules[m].cached.result.ast.nodes.length;
+    for (let clsId: number = 0; clsId < initialCount; clsId = clsId+1) {
+      const clsNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[clsId];
+      if (clsNode.kind != NodeKind.ClassDeclaration) continue;
+      let traits: string[] = [];
+      let normalizeIds: number[] = [];
+      let normalizeVals: string[] = [];
+      for (const edge of clsNode.edges) {
+        if (edge.role != EdgeRole.Decorators) continue;
+        const dec: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[edge.node];
+        if (dec.get(AttributeKind.Name) != "derive") continue;
+        for (const ae of dec.edges) {
+          if (ae.role != EdgeRole.Args) continue;
+          const argNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[ae.node];
+          let traitName: string = "";
+          if (argNode.kind == NodeKind.IdentifierExpression) {
+            traitName = argNode.get(AttributeKind.Name);
+            normalizeIds.push(ae.node);
+            normalizeVals.push(traitName);
+          } else if (argNode.kind == NodeKind.LiteralExpression && argNode.get(AttributeKind.LiteralType) == "string") {
+            traitName = argNode.get(AttributeKind.Value);
+          } else {
+            const diag = diagnosticAt("checker","DERIVE_INVALID: @derive requiere nombres de traits (Debug, Eq, Clone, Json)",graph.modules[m].file,argNode);
+            graph.diagnostics.push(diag); graph.success = false; continue;
+          }
+          if (!["Debug","Eq","Clone","Json"].includes(traitName)) {
+            const diag = diagnosticAt("checker","DERIVE_UNKNOWN: @derive no reconoce '" + traitName + "' (soportados: Debug, Eq, Clone, Json)",graph.modules[m].file,argNode);
+            graph.diagnostics.push(diag); graph.success = false; continue;
+          }
+          if (!traits.includes(traitName)) traits.push(traitName);
+        }
+      }
+      // Normalizar IdentifierExpression -> LiteralExpression("string") en @derive(...) para que el binder no busque variables.
+      if (normalizeIds.length > 0) {
+        ownModule(graph,m);
+        for (let k: number = 0; k < normalizeIds.length; k = k+1) {
+          const aid: number = normalizeIds[k];
+          const orig: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[aid];
+          let lit: rc<AstNode> = new AstNode(NodeKind.LiteralExpression,orig.start,orig.end);
+          lit.attr(AttributeKind.LiteralType,"string");
+          lit.attr(AttributeKind.Value,normalizeVals[k]);
+          graph.modules[m].cached.result.ast.nodes[aid] = lit;
+        }
+        moduleModified = true;
+      }
+      if (traits.length == 0 || !graph.success) continue;
+
+      const clsName: string = clsNode.get(AttributeKind.Name);
+      let tparams: string[] = [];
+      let fieldNames: string[] = [];
+      let fieldTypes: string[] = [];
+      let existingMethods: string[] = [];
+      let ctorParams: number = -1;
+
+      for (const edge of clsNode.edges) {
+        const child: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[edge.node];
+        if (edge.role == EdgeRole.TypeParameters) {
+          const tp: string = child.get(AttributeKind.Name);
+          if (tp != "") tparams.push(tp);
+        } else if (edge.role == EdgeRole.Fields) {
+          if (child.get(AttributeKind.IsStatic) == "true") continue;
+          const fn: string = child.get(AttributeKind.Name);
+          if (fn == "" || fn.startsWith("__priv_") || fieldNames.includes(fn)) continue;
+          fieldNames.push(fn);
+          fieldTypes.push(child.get(AttributeKind.Type));
+        } else if (edge.role == EdgeRole.Methods) {
+          const mn: string = child.get(AttributeKind.Name);
+          if (mn == "constructor") {
+            let pc: number = 0;
+            for (const pe of child.edges) {
+              if (pe.role != EdgeRole.Params) continue;
+              pc = pc + 1;
+              const pNode: rc<AstNode> = graph.modules[m].cached.result.ast.nodes[pe.node];
+              if (pNode.get(AttributeKind.ParameterProperty) == "true") {
+                const pn: string = pNode.get(AttributeKind.Name);
+                if (pn != "" && !fieldNames.includes(pn)) {
+                  fieldNames.push(pn);
+                  fieldTypes.push(pNode.get(AttributeKind.Type));
+                }
+              }
+            }
+            ctorParams = pc;
+          } else if (mn != "") {
+            existingMethods.push(mn);
+          }
+        }
+      }
+
+      const clsType: string = tparams.length > 0 ? clsName + "<" + tparams.join(", ") + ">" : clsName;
+      let methodsCode: string[] = [];
+
+      if (traits.includes("Debug") && !existingMethods.includes("toString")) {
+        if (fieldNames.length == 0) {
+          methodsCode.push("  toString(): string { return \"" + clsName + " {}\"; }");
+        } else {
+          let parts: string[] = [];
+          for (let i: number = 0; i < fieldNames.length; i = i+1) {
+            const sep: string = i == 0 ? clsName + " { " : ", ";
+            parts.push("\"" + sep + fieldNames[i] + ": \" + String(this." + fieldNames[i] + ")");
+          }
+          methodsCode.push("  toString(): string { return " + parts.join(" + ") + " + \" }\"; }");
+        }
+      }
+
+      if (traits.includes("Eq") && !existingMethods.includes("equals")) {
+        if (fieldNames.length == 0) {
+          methodsCode.push("  equals(other: " + clsType + "): boolean { return true; }");
+        } else {
+          let checks: string[] = [];
+          for (const fn of fieldNames) checks.push("this." + fn + " == other." + fn);
+          methodsCode.push("  equals(other: " + clsType + "): boolean { return " + checks.join(" && ") + "; }");
+        }
+      }
+
+      if (traits.includes("Clone") && !existingMethods.includes("clone")) {
+        if (ctorParams == fieldNames.length && ctorParams > 0) {
+          let argsList: string[] = [];
+          for (const fn of fieldNames) argsList.push("this." + fn);
+          methodsCode.push("  clone(): " + clsType + " { return new " + clsType + "(" + argsList.join(", ") + "); }");
+        } else if (ctorParams <= 0) {
+          let lines: string[] = ["let __c: " + clsType + " = new " + clsType + "();"];
+          for (const fn of fieldNames) lines.push("__c." + fn + " = this." + fn + ";");
+          lines.push("return __c;");
+          methodsCode.push("  clone(): " + clsType + " { " + lines.join(" ") + " }");
+        } else {
+          const diag = diagnosticAt("checker","DERIVE_CLONE_CTOR: @derive(Clone) en '" + clsName + "' requiere constructor sin parámetros o con tantos parámetros como campos (" + numberToString(fieldNames.length) + ")",graph.modules[m].file,clsNode);
+          graph.diagnostics.push(diag); graph.success = false; continue;
+        }
+      }
+
+      if (traits.includes("Json") && !existingMethods.includes("toJson")) {
+        if (fieldNames.length == 0) {
+          methodsCode.push("  toJson(): string { return \"{}\"; }");
+        } else {
+          let parts: string[] = [];
+          for (let i: number = 0; i < fieldNames.length; i = i+1) {
+            const prefix: string = i == 0 ? "\"{\" + " : " + \",\" + ";
+            parts.push(prefix + deriveJsonExpr(fieldNames[i], fieldTypes[i]));
+          }
+          methodsCode.push("  toJson(): string { return " + parts.join("") + " + \"}\"; }");
+        }
+      }
+
+      if (methodsCode.length == 0) continue;
+      const bodyText: string = methodsCode.join("\n");
+      const wrapperText: string = "class " + clsType + " {\n" + bodyText + "\n}\n";
+      const sourceId: string = contentHash(graph.modules[m].file + ":derive:" + clsName + ":" + numberToString(clsId));
+      if (dump) {
+        printError("// @derive " + clsName + " (" + graph.modules[m].file + ":" + numberToString(clsNode.start.line) + ")\n" + bodyText + "\n// end @derive " + clsName);
+      }
+      const parsed = parseSource(wrapperText,"derive:" + clsName);
+      if (!parsed.success) {
+        for (const d of parsed.diagnostics) {
+          const diag = diagnosticAt("checker","DERIVE_PARSE: " + d.message,graph.modules[m].file,clsNode);
+          graph.diagnostics.push(diag);
+        }
+        graph.success = false; continue;
+      }
+      graph.generatedSources.push(new GeneratedSource(sourceId,m,clsId,m,clsId,"",wrapperText,clsNode.start,clsNode.end));
+      ownModule(graph,m);
+      const offset: number = graph.modules[m].cached.result.ast.nodes.length;
+      for (const original of parsed.ast.nodes) {
+        let n = copyNode(original);
+        n.generatedId = sourceId; n.generatedStart = original.start; n.generatedEnd = original.end;
+        n.attr(AttributeKind.GeneratedSource,sourceId);
+        n.attr(AttributeKind.GeneratedOffset,numberToString(original.start.offset));
+        n.attr(AttributeKind.GeneratedEndOffset,numberToString(original.end.endOffset));
+        n.attr(AttributeKind.GeneratedLine,numberToString(original.start.line));
+        n.attr(AttributeKind.GeneratedColumn,numberToString(original.start.column));
+        n.start = clsNode.start; n.end = clsNode.end;
+        for (let e: number = 0; e < n.edges.length; e = e+1) n.edges[e].node = n.edges[e].node + offset;
+        graph.modules[m].cached.result.ast.nodes.push(n);
+      }
+      const rootNode: rc<AstNode> = parsed.ast.nodes[parsed.ast.root];
+      const synthClsId: number = bindingChild(rootNode, EdgeRole.Statements);
+      if (synthClsId >= 0) {
+        const synthCls: rc<AstNode> = parsed.ast.nodes[synthClsId];
+        let updatedCls = copyNode(graph.modules[m].cached.result.ast.nodes[clsId]);
+        for (const me of synthCls.edges) {
+          if (me.role == EdgeRole.Methods) updatedCls.edges.push(new AstEdge(EdgeRole.Methods, me.node + offset));
+        }
+        graph.modules[m].cached.result.ast.nodes[clsId] = updatedCls;
+        moduleModified = true;
+      }
+    }
+    if (moduleModified) { const rootId: number = graph.modules[m].cached.result.ast.root; reorderDerivedModule(graph,m,rootId,0,0); }
+  }
+  return graph;
+}
+
 export function analyzeProject(graph: ModuleGraph, trace: boolean = false): FrontendProject {
   if (trace) progressDetail("frontend: expansion and binding");
-  const expansionProfile = profileBegin(); let expansion = new NativeExpansion(graph); const generated: ModuleGraph = expansion.run(); profileEnd("expansion",expansionProfile);
+  const expansionProfile = profileBegin(); let expansion = new NativeExpansion(graph); const generated: ModuleGraph = expandClassDerives(expansion.run()); profileEnd("expansion",expansionProfile);
   // Partial/Pick/Omit/Required y { a, ...resto }: sus campos, antes de enlazar.
   const derivedProfile = profileBegin(); const expanded: ModuleGraph = expandDerivedTypes(generated); profileEnd("derived-types",derivedProfile);
   const bindingProfile = profileBegin(); const binding: BindingResult = bindProject(expanded); profileEnd("binding",bindingProfile);
