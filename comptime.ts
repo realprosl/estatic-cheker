@@ -337,6 +337,47 @@ export class NativeComptime {
       }
       return 0;
     }
+    if (meta.kind == "bool") return this.put(constantBoolean(meta.boolValue),module,id);
+    if (meta.kind == "isSameType") return this.put(constantBoolean(meta.boolValue),module,id);
+    if (meta.kind == "noop") return 0;
+    if (meta.kind == "fieldsOf") {
+      const fiSid: number = metaClassSymbol(this.graph,this.binding,"FieldInfo");
+      const fiType: string = fiSid >= 0 ? "#" + numberToString(fiSid) : "FieldInfo";
+      let arr = new ConstantValue("array",fiType + "[]");
+      for (const f of meta.fieldInfos) {
+        let obj = new ConstantValue("object",fiType);
+        obj.keys = ["name","type","optional","isReadonly","visibility","hasDefault"];
+        obj.entries = [
+          this.put(constantString(f.name),module,id),
+          this.put(constantString(f.typeName),module,id),
+          this.put(constantBoolean(f.optional),module,id),
+          this.put(constantBoolean(f.isReadonly),module,id),
+          this.put(constantString(f.visibility),module,id),
+          this.put(constantBoolean(f.hasDefault),module,id)
+        ];
+        arr.entries.push(this.put(obj,module,id));
+      }
+      return this.put(arr,module,id);
+    }
+    if (meta.kind == "methodsOf") {
+      const miSid: number = metaClassSymbol(this.graph,this.binding,"MethodInfo");
+      const miType: string = miSid >= 0 ? "#" + numberToString(miSid) : "MethodInfo";
+      let arr = new ConstantValue("array",miType + "[]");
+      for (const m of meta.methodInfos) {
+        let obj = new ConstantValue("object",miType);
+        obj.keys = ["name","returnType","paramCount","isAsync","isStatic","visibility"];
+        obj.entries = [
+          this.put(constantString(m.name),module,id),
+          this.put(constantString(m.returnType),module,id),
+          this.put(constantNumber(m.paramCount),module,id),
+          this.put(constantBoolean(m.isAsync),module,id),
+          this.put(constantBoolean(m.isStatic),module,id),
+          this.put(constantString(m.visibility),module,id)
+        ];
+        arr.entries.push(this.put(obj,module,id));
+      }
+      return this.put(arr,module,id);
+    }
     return this.fail(module,id,"COMPTIME_UNSUPPORTED","intrínseco meta no soportado en comptime: " + meta.kind);
   }
   inner(module: number, id: number, environment: number, mode: string): number {

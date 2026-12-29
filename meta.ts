@@ -4,14 +4,18 @@
 import { AttributeKind, EdgeRole, NodeKind, AstNode, isCallableNodeKind } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild } from "../binder/index";
-import { CheckResult } from "./model";
+import { CheckResult, TypedFile, getMetaNodeIndex } from "./model";
+import { nativeNumericLiteral } from "./numeric";
 import { canonicalSymbol, literalKind, literalType, literalTypePrefix, literalValue, memoryInner, memoryMode, memoryValue, replaceType, splitTypes } from "./types";
 
 const metaIntrinsics: string[] = [
   "nameof", "typeName", "funcInfo", "paramNames",
   "currentFunction", "currentParams",
   "callerName", "callerLine", "argText",
-  "fieldNames", "forEachField"
+  "fieldNames", "fieldsOf", "methodsOf", "enumValues",
+  "hasField", "isSameType", "forEachField",
+  "staticAssert", "compileError", "compileWarning",
+  "embedText", "buildEnv"
 ];
 
 export function isMetaModuleFile(file: string): boolean {
@@ -225,7 +229,25 @@ export function enclosingCallableInfo(graph: constRef<ModuleGraph>, binding: con
   return new MetaEnclosing(resolvedName, nearestParams, nearestCallable);
 }
 
-// Texto fuente exacto del nodo `id` en `module` (soporta ficheros normales y expansiones @etsgen).
+// Convierte offset en unidades UTF-16 (lexer) a índice de bytes UTF-8 (std::string en nativo).
+function utf16ByteIndex(text: string, units: number): number {
+  let index: number = 0;
+  let count: number = 0;
+  while (index < text.length && count < units) {
+    const c: number = text.charCodeAt(index);
+    index = index + 1;
+    if (c >= 128 && c < 192) continue;
+    count = count + (c >= 240 ? 2 : 1);
+  }
+  while (index < text.length) {
+    const c: number = text.charCodeAt(index);
+    if (c < 128 || c >= 192) break;
+    index = index + 1;
+  }
+  return index;
+}
+
+// Texto fuente exacto del nodo `id` en `module` (soporta ficheros normales, Unicode y expansiones @etsgen).
 export function sourceSliceOf(graph: constRef<ModuleGraph>, module: number, id: number, fileText: string): string {
   if (module < 0 || module >= graph.modules.length || id < 0) return "";
   const nodes = graph.modules[module].cached.result.ast.nodes;
@@ -236,14 +258,20 @@ export function sourceSliceOf(graph: constRef<ModuleGraph>, module: number, id: 
       if (gs.id == n.generatedId) {
         const start: number = n.generatedStart.offset;
         const end: number = n.generatedEnd.endOffset;
-        if (start >= 0 && end >= start && end <= gs.source.length) return gs.source.slice(start, end);
+        if (start >= 0 && end >= start) {
+          const bStart: number = utf16ByteIndex(gs.source, start);
+          const bEnd: number = utf16ByteIndex(gs.source, end);
+          if (bEnd <= gs.source.length) return gs.source.slice(bStart, bEnd);
+        }
       }
     }
   }
   const start: number = n.start.offset;
   const end: number = n.end.endOffset;
-  if (fileText != "" && start >= 0 && end >= start && end <= fileText.length) {
-    return fileText.slice(start, end);
+  if (fileText != "" && start >= 0 && end >= start) {
+    const bStart: number = utf16ByteIndex(fileText, start);
+    const bEnd: number = utf16ByteIndex(fileText, end);
+    if (bEnd <= fileText.length) return fileText.slice(bStart, bEnd);
   }
   // Respaldo con tokens si el archivo no está disponible en disco.
   const tokens = graph.modules[module].cached.result.tokens;
@@ -263,8 +291,43 @@ export class MetaFieldInfo {
   name: string;
   symbol: number;
   fieldType: string;
-  constructor(name: string, symbol: number, fieldType: string) {
+  optional: boolean;
+  isReadonly: boolean;
+  visibility: string;
+  hasDefault: boolean;
+  constructor(
+    name: string,
+    symbol: number,
+    fieldType: string,
+    optional: boolean = false,
+    isReadonly: boolean = false,
+    visibility: string = "public",
+    hasDefault: boolean = false
+  ) {
     this.name = name; this.symbol = symbol; this.fieldType = fieldType;
+    this.optional = optional; this.isReadonly = isReadonly; this.visibility = visibility; this.hasDefault = hasDefault;
+  }
+}
+
+export class MetaMethodInfo {
+  name: string;
+  symbol: number;
+  returnType: string;
+  paramCount: number;
+  isAsync: boolean;
+  isStatic: boolean;
+  visibility: string;
+  constructor(
+    name: string,
+    symbol: number,
+    returnType: string,
+    paramCount: number,
+    isAsync: boolean,
+    isStatic: boolean,
+    visibility: string
+  ) {
+    this.name = name; this.symbol = symbol; this.returnType = returnType;
+    this.paramCount = paramCount; this.isAsync = isAsync; this.isStatic = isStatic; this.visibility = visibility;
   }
 }
 
@@ -302,19 +365,20 @@ function classDerives(
   return false;
 }
 
-// Comprueba si un campo `fieldSym` (ClassField / InterfaceField) es visible desde `(callModule, callNode)`.
-function isFieldVisibleFrom(
+// Comprueba si un miembro (`ClassField`/`InterfaceField`/`ClassMethod`/`InterfaceMethod`) es visible desde `(callModule, callNode)`.
+function isMemberVisibleFrom(
   graph: constRef<ModuleGraph>,
   binding: constRef<BindingResult>,
   checked: constRef<CheckResult>,
   callModule: number,
   callNode: number,
-  fieldSym: number
+  memberSym: number,
+  allowStatic: boolean
 ): boolean {
-  const s: rc<BindingSymbol> = binding.symbols[fieldSym];
+  const s: rc<BindingSymbol> = binding.symbols[memberSym];
   if (s.module < 0 || s.node < 0) return true;
   const n: rc<AstNode> = graph.modules[s.module].cached.result.ast.nodes[s.node];
-  if (n.get(AttributeKind.IsStatic) == "true") return false;
+  if (!allowStatic && n.get(AttributeKind.IsStatic) == "true") return false;
   const access: string = n.get(AttributeKind.Access);
   if (access != "private" && access != "protected") return true;
   const ownerNode: number = s.scope >= 0 ? binding.scopes[s.scope].node : -1;
@@ -364,6 +428,30 @@ function instantiateFieldType(
   return result;
 }
 
+function inheritanceChainOf(
+  graph: constRef<ModuleGraph>,
+  binding: constRef<BindingResult>,
+  checked: constRef<CheckResult>,
+  ownerSid: number
+): number[] {
+  const owner: rc<BindingSymbol> = binding.symbols[ownerSid];
+  let chain: number[] = [];
+  if (owner.kind == "ClassDeclaration") {
+    let cur: number = ownerSid;
+    let guard: number = 64;
+    while (cur >= 0 && guard > 0) {
+      chain.push(cur);
+      cur = parentClassOf(graph, binding, checked, cur);
+      guard = guard - 1;
+    }
+    let reversed: number[] = [];
+    for (let i: number = chain.length - 1; i >= 0; i = i - 1) reversed.push(chain[i]);
+    return reversed;
+  }
+  chain.push(ownerSid);
+  return chain;
+}
+
 // Campos de instancia visibles de una clase o interfaz (en orden: base -> derivada, sin duplicados).
 export function collectVisibleFields(
   graph: constRef<ModuleGraph>,
@@ -379,23 +467,7 @@ export function collectVisibleFields(
   const owner: rc<BindingSymbol> = binding.symbols[ownerSid];
   if (owner.kind != "ClassDeclaration" && owner.kind != "InterfaceDeclaration") return [];
 
-  // Cadena de herencia (de base a derivada) para clases.
-  let chain: number[] = [];
-  if (owner.kind == "ClassDeclaration") {
-    let cur: number = ownerSid;
-    let guard: number = 64;
-    while (cur >= 0 && guard > 0) {
-      chain.push(cur);
-      cur = parentClassOf(graph, binding, checked, cur);
-      guard = guard - 1;
-    }
-    let reversed: number[] = [];
-    for (let i: number = chain.length - 1; i >= 0; i = i - 1) reversed.push(chain[i]);
-    chain = reversed;
-  } else {
-    chain.push(ownerSid);
-  }
-
+  const chain: number[] = inheritanceChainOf(graph, binding, checked, ownerSid);
   let seen: string[] = [];
   let fields: MetaFieldInfo[] = [];
   for (const clsSid of chain) {
@@ -409,11 +481,17 @@ export function collectVisibleFields(
       const fSym: rc<BindingSymbol> = binding.symbols[fieldSid];
       if (fSym.name == "" || fSym.name.startsWith("__priv_") || fSym.name == "#resto") continue;
       if (seen.includes(fSym.name)) continue;
-      if (!isFieldVisibleFrom(graph, binding, checked, callModule, callNode, fieldSid)) continue;
+      if (!isMemberVisibleFrom(graph, binding, checked, callModule, callNode, fieldSid, false)) continue;
       seen.push(fSym.name);
+      const fNode: rc<AstNode> = graph.modules[cls.module].cached.result.ast.nodes[edge.node];
       const rawType: string = fieldSid < checked.symbolTypes.length ? checked.symbolTypes[fieldSid] : "";
       const instType: string = clsSid == ownerSid ? instantiateFieldType(graph, binding, ownerSid, plain, rawType) : rawType;
-      fields.push(new MetaFieldInfo(fSym.name, fieldSid, instType));
+      const access: string = fNode.get(AttributeKind.Access);
+      const vis: string = access != "" ? access : "public";
+      const opt: boolean = fNode.get(AttributeKind.Optional) == "true";
+      const ro: boolean = fNode.get(AttributeKind.Readonly) == "true" || fNode.get(AttributeKind.Mutable) == "false";
+      const hasDef: boolean = bindingChild(fNode, EdgeRole.DefaultValue) >= 0;
+      fields.push(new MetaFieldInfo(fSym.name, fieldSid, instType, opt, ro, vis, hasDef));
     }
     // También campos declarados como parameter properties en el constructor (constructor(public x: number)).
     if (cls.kind == "ClassDeclaration") {
@@ -427,21 +505,186 @@ export function collectVisibleFields(
           if (pNode.get(AttributeKind.ParameterProperty) != "true") continue;
           const pName: string = pNode.get(AttributeKind.Name);
           if (pName == "" || seen.includes(pName)) continue;
-          // Buscar el símbolo ClassField en el ámbito de la clase.
           let fieldSid: number = -1;
           for (let sid: number = 0; sid < binding.symbols.length; sid = sid + 1) {
             const cand: rc<BindingSymbol> = binding.symbols[sid];
             if (cand.kind == "ClassField" && cand.module == cls.module && cand.node == pEdge.node && cand.name == pName) { fieldSid = sid; break; }
           }
           if (fieldSid < 0) continue;
-          if (!isFieldVisibleFrom(graph, binding, checked, callModule, callNode, fieldSid)) continue;
+          if (!isMemberVisibleFrom(graph, binding, checked, callModule, callNode, fieldSid, false)) continue;
           seen.push(pName);
           const rawType: string = fieldSid < checked.symbolTypes.length ? checked.symbolTypes[fieldSid] : "";
           const instType: string = clsSid == ownerSid ? instantiateFieldType(graph, binding, ownerSid, plain, rawType) : rawType;
-          fields.push(new MetaFieldInfo(pName, fieldSid, instType));
+          const access: string = pNode.get(AttributeKind.Access);
+          const vis: string = access != "" ? access : "public";
+          const opt: boolean = pNode.get(AttributeKind.Optional) == "true";
+          const ro: boolean = pNode.get(AttributeKind.Readonly) == "true";
+          const hasDef: boolean = bindingChild(pNode, EdgeRole.DefaultValue) >= 0;
+          fields.push(new MetaFieldInfo(pName, fieldSid, instType, opt, ro, vis, hasDef));
         }
       }
     }
   }
   return fields;
 }
+
+// Métodos visibles de una clase o interfaz (excluye constructor, sin duplicados por nombre en herencia).
+export function collectVisibleMethods(
+  graph: constRef<ModuleGraph>,
+  binding: constRef<BindingResult>,
+  checked: constRef<CheckResult>,
+  callModule: number,
+  callNode: number,
+  typeText: string
+): MetaMethodInfo[] {
+  const plain: string = memoryValue(typeText);
+  const ownerSid: number = canonicalSymbol(plain);
+  if (ownerSid < 0 || ownerSid >= binding.symbols.length) return [];
+  const owner: rc<BindingSymbol> = binding.symbols[ownerSid];
+  if (owner.kind != "ClassDeclaration" && owner.kind != "InterfaceDeclaration") return [];
+
+  const chain: number[] = inheritanceChainOf(graph, binding, checked, ownerSid);
+  let seen: string[] = [];
+  let methods: MetaMethodInfo[] = [];
+  for (const clsSid of chain) {
+    const cls: rc<BindingSymbol> = binding.symbols[clsSid];
+    if (cls.module < 0 || cls.node < 0) continue;
+    const clsNode: rc<AstNode> = graph.modules[cls.module].cached.result.ast.nodes[cls.node];
+    for (const edge of clsNode.edges) {
+      if (edge.role != EdgeRole.Methods) continue;
+      const mNode: rc<AstNode> = graph.modules[cls.module].cached.result.ast.nodes[edge.node];
+      const mName: string = mNode.get(AttributeKind.Name);
+      if (mName == "" || mName == "constructor" || mName.startsWith("__")) continue;
+      const mSid: number = binding.files[cls.module].declarations[edge.node];
+      if (mSid < 0 || mSid >= binding.symbols.length) continue;
+      if (!isMemberVisibleFrom(graph, binding, checked, callModule, callNode, mSid, true)) continue;
+      if (seen.includes(mName)) continue;
+      seen.push(mName);
+      let paramCount: number = 0;
+      for (const pe of mNode.edges) if (pe.role == EdgeRole.Params) paramCount = paramCount + 1;
+      const sig: string = mSid < checked.symbolTypes.length ? checked.symbolTypes[mSid] : "";
+      const arrowIdx: number = sig.lastIndexOf("=>");
+      const rawRet: string = arrowIdx >= 0 ? sig.slice(arrowIdx + 2, sig.length).trim() : "void";
+      const instRet: string = clsSid == ownerSid ? instantiateFieldType(graph, binding, ownerSid, plain, rawRet) : rawRet;
+      const access: string = mNode.get(AttributeKind.Access);
+      const vis: string = access != "" ? access : "public";
+      const isAsync: boolean = mNode.get(AttributeKind.Async) == "true";
+      const isStatic: boolean = mNode.get(AttributeKind.IsStatic) == "true";
+      methods.push(new MetaMethodInfo(mName, mSid, formatMetaType(graph, binding, checked, instRet), paramCount, isAsync, isStatic, vis));
+    }
+  }
+  return methods;
+}
+
+// Nombres de los miembros de un enum o tags de una union discriminada en orden de declaración.
+export function collectEnumOrUnionValues(
+  graph: constRef<ModuleGraph>,
+  binding: constRef<BindingResult>,
+  typeText: string
+): string[] {
+  const plain: string = memoryValue(typeText);
+  const ownerSid: number = canonicalSymbol(plain);
+  if (ownerSid < 0 || ownerSid >= binding.symbols.length) return [];
+  const owner: rc<BindingSymbol> = binding.symbols[ownerSid];
+  if (owner.module < 0 || owner.node < 0) return [];
+  const decl: rc<AstNode> = graph.modules[owner.module].cached.result.ast.nodes[owner.node];
+  let out: string[] = [];
+  if (owner.kind == "EnumDeclaration") {
+    for (const edge of decl.edges) {
+      if (edge.role != EdgeRole.Members) continue;
+      const mNode: rc<AstNode> = graph.modules[owner.module].cached.result.ast.nodes[edge.node];
+      const name: string = mNode.get(AttributeKind.Name);
+      if (name != "") out.push(name);
+    }
+  } else if (owner.kind == "UnionDeclaration") {
+    for (const edge of decl.edges) {
+      if (edge.role != EdgeRole.Variants) continue;
+      const vNode: rc<AstNode> = graph.modules[owner.module].cached.result.ast.nodes[edge.node];
+      const name: string = vNode.get(AttributeKind.Name);
+      if (name != "") out.push(name);
+    }
+  }
+  return out;
+}
+
+// Lee un string literal o intrínseco estatic:meta ("string") ya tipado; "!meta:nonconst" si no es constante.
+export function evalMetaStaticString(graph: constRef<ModuleGraph>, file: constRef<TypedFile>, module: number, id: number): string {
+  if (id < 0) return "!meta:nonconst";
+  const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
+  if (n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "string") return n.get(AttributeKind.Value);
+  const mIdx: number = getMetaNodeIndex(file, id);
+  if (mIdx >= 0 && file.metaNodes[mIdx].kind == "string") return file.metaNodes[mIdx].text;
+  return "!meta:nonconst";
+}
+
+// Evalúa una expresión booleana constante en compilación (1 = true, 0 = false, -1 = no constante).
+export function evalMetaStaticBool(graph: constRef<ModuleGraph>, file: constRef<TypedFile>, module: number, id: number): number {
+  if (id < 0) return -1;
+  const n: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[id];
+  if (n.kind == NodeKind.LiteralExpression && n.get(AttributeKind.LiteralType) == "boolean") {
+    return n.get(AttributeKind.Value) == "true" ? 1 : 0;
+  }
+  const mIdx: number = getMetaNodeIndex(file, id);
+  if (mIdx >= 0) {
+    const meta = file.metaNodes[mIdx];
+    if (meta.kind == "bool") return meta.boolValue ? 1 : 0;
+    if (meta.kind == "isSameType" && !meta.typeExpr.includes("@") && !meta.typeExprB.includes("@")) return meta.boolValue ? 1 : 0;
+  }
+  if (n.kind == NodeKind.UnaryExpression && n.get(AttributeKind.Operator) == "!") {
+    const inner: number = evalMetaStaticBool(graph, file, module, bindingChild(n, EdgeRole.Operand));
+    return inner < 0 ? -1 : (inner == 1 ? 0 : 1);
+  }
+  if (n.kind == NodeKind.BinaryExpression) {
+    const op: string = n.get(AttributeKind.Operator);
+    const left: number = bindingChild(n, EdgeRole.Left);
+    const right: number = bindingChild(n, EdgeRole.Right);
+    if (op == "&&") {
+      const l: number = evalMetaStaticBool(graph, file, module, left);
+      const r: number = evalMetaStaticBool(graph, file, module, right);
+      if (l == 0 || r == 0) return 0;
+      if (l == 1 && r == 1) return 1;
+      return -1;
+    }
+    if (op == "||") {
+      const l: number = evalMetaStaticBool(graph, file, module, left);
+      const r: number = evalMetaStaticBool(graph, file, module, right);
+      if (l == 1 || r == 1) return 1;
+      if (l == 0 && r == 0) return 0;
+      return -1;
+    }
+    if (op == "==" || op == "===" || op == "!=" || op == "!==") {
+      const ls: string = evalMetaStaticString(graph, file, module, left);
+      const rs: string = evalMetaStaticString(graph, file, module, right);
+      if (ls != "!meta:nonconst" && rs != "!meta:nonconst") {
+        const eq: boolean = ls == rs;
+        return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
+      }
+      const lb: number = evalMetaStaticBool(graph, file, module, left);
+      const rb: number = evalMetaStaticBool(graph, file, module, right);
+      if (lb >= 0 && rb >= 0) {
+        const eq: boolean = lb == rb;
+        return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
+      }
+      const ln: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[left];
+      const rn: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[right];
+      if (ln.kind == NodeKind.LiteralExpression && rn.kind == NodeKind.LiteralExpression && ln.get(AttributeKind.LiteralType) == "number" && rn.get(AttributeKind.LiteralType) == "number") {
+        const lv: number = nativeNumericLiteral(ln.get(AttributeKind.Raw) == "" ? ln.get(AttributeKind.Value) : ln.get(AttributeKind.Raw)).value;
+        const rv: number = nativeNumericLiteral(rn.get(AttributeKind.Raw) == "" ? rn.get(AttributeKind.Value) : rn.get(AttributeKind.Raw)).value;
+        const eq: boolean = lv == rv;
+        return (op == "==" || op == "===") ? (eq ? 1 : 0) : (eq ? 0 : 1);
+      }
+    }
+    if (op == ">" || op == ">=" || op == "<" || op == "<=") {
+      const ln: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[left];
+      const rn: rc<AstNode> = graph.modules[module].cached.result.ast.nodes[right];
+      if (ln.kind == NodeKind.LiteralExpression && rn.kind == NodeKind.LiteralExpression && ln.get(AttributeKind.LiteralType) == "number" && rn.get(AttributeKind.LiteralType) == "number") {
+        const lv: number = nativeNumericLiteral(ln.get(AttributeKind.Raw) == "" ? ln.get(AttributeKind.Value) : ln.get(AttributeKind.Raw)).value;
+        const rv: number = nativeNumericLiteral(rn.get(AttributeKind.Raw) == "" ? rn.get(AttributeKind.Value) : rn.get(AttributeKind.Raw)).value;
+        const ok: boolean = op == ">" ? lv > rv : op == ">=" ? lv >= rv : op == "<" ? lv < rv : lv <= rv;
+        return ok ? 1 : 0;
+      }
+    }
+  }
+  return -1;
+}
+

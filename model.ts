@@ -9,17 +9,33 @@ export class MetaParamEntry {
   }
 }
 
+export class MetaFieldEntry {
+  name: string; typeName: string; optional: boolean; isReadonly: boolean; visibility: string; hasDefault: boolean;
+  constructor(name: string, typeName: string, optional: boolean, isReadonly: boolean, visibility: string, hasDefault: boolean) {
+    this.name = name; this.typeName = typeName; this.optional = optional; this.isReadonly = isReadonly; this.visibility = visibility; this.hasDefault = hasDefault;
+  }
+}
+
+export class MetaMethodEntry {
+  name: string; returnType: string; paramCount: number; isAsync: boolean; isStatic: boolean; visibility: string;
+  constructor(name: string, returnType: string, paramCount: number, isAsync: boolean, isStatic: boolean, visibility: string) {
+    this.name = name; this.returnType = returnType; this.paramCount = paramCount; this.isAsync = isAsync; this.isStatic = isStatic; this.visibility = visibility;
+  }
+}
+
 export class MetaNode {
-  kind: string; text: string; numberValue: number; items: string[];
-  // Para funcInfo / fieldNames / typeName<T> / argText / forEachField:
-  targetModule: number; targetNode: number; typeExpr: string; returnType: string; isAsync: boolean; moduleName: string; line: number;
+  kind: string; text: string; numberValue: number; boolValue: boolean; items: string[];
+  // Para funcInfo / fieldNames / fieldsOf / methodsOf / typeName<T> / isSameType / argText / forEachField:
+  targetModule: number; targetNode: number; typeExpr: string; typeExprB: string; returnType: string; isAsync: boolean; moduleName: string; line: number;
   params: MetaParamEntry[];
+  fieldInfos: MetaFieldEntry[];
+  methodInfos: MetaMethodEntry[];
   paramIndex: number;
   objSym: number; objArg: number; stepNodes: number[];
   constructor(kind: string) {
-    this.kind = kind; this.text = ""; this.numberValue = 0; this.items = [];
-    this.targetModule = -1; this.targetNode = -1; this.typeExpr = ""; this.returnType = ""; this.isAsync = false; this.moduleName = ""; this.line = 0;
-    this.params = []; this.paramIndex = -1; this.objSym = -1; this.objArg = -1; this.stepNodes = [];
+    this.kind = kind; this.text = ""; this.numberValue = 0; this.boolValue = false; this.items = [];
+    this.targetModule = -1; this.targetNode = -1; this.typeExpr = ""; this.typeExprB = ""; this.returnType = ""; this.isAsync = false; this.moduleName = ""; this.line = 0;
+    this.params = []; this.fieldInfos = []; this.methodInfos = []; this.paramIndex = -1; this.objSym = -1; this.objArg = -1; this.stepNodes = [];
   }
 }
 
@@ -166,6 +182,8 @@ export function readonlyMethodReceiver(binding: constRef<BindingResult>, checked
 export class CheckResult {
   // Las constantes escritas `: any` que se quedan con el tipo de su valor (docs/any.md).
   spared: number[];
+  // Archivos incrustados con embedText() en estatic:meta (para invalidación incremental).
+  embeddedFiles: string[];
   moduleRecords: NativeModuleRecord[]; symbolIds: string[]; queries: NativeTypeQuery[]; decorators: NativeDecorator[]; files: rc<TypedFile>[]; keyed: boolean; symbolTypes: string[]; captures: NativeCapture[]; borrows: BorrowLease[]; effects: EffectSummary[]; diagnostics: SourceDiagnostic[]; success: boolean;
-  constructor() { this.spared = []; this.moduleRecords = []; this.symbolIds = []; this.queries = []; this.decorators = []; this.files = []; this.keyed = false; this.symbolTypes = []; this.captures = []; this.borrows = []; this.effects = []; this.diagnostics = []; this.success = false; }
+  constructor() { this.spared = []; this.embeddedFiles = []; this.moduleRecords = []; this.symbolIds = []; this.queries = []; this.decorators = []; this.files = []; this.keyed = false; this.symbolTypes = []; this.captures = []; this.borrows = []; this.effects = []; this.diagnostics = []; this.success = false; }
 }

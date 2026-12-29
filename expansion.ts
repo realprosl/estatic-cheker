@@ -1,4 +1,4 @@
-import { progressDetail, contentHash } from "../platform/index";
+import { environment, progressDetail, contentHash } from "../platform/index";
 import { profileBegin, profileEnd } from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, AstNode, AstEdge, AstAttribute, copyNode } from "../parser/index";
 import { ModuleGraph, claimGraph, ownModule, ownNode, LoadedFile, GeneratedSource, CachedSource, FileRecord } from "../modules/index";
@@ -141,6 +141,9 @@ export class NativeExpansion {
     fragment.modules.push(new LoadedFile(parsed.file,new CachedSource(parsed,new FileRecord(parsed.file,contentHash(value.text),"",""),false)));
     const site = this.node(module,call);
     this.graph.generatedSources.push(new GeneratedSource(sourceId,module,call,symbol.module,selected,parent,value.text,site.start,site.end));
+    if (environment("ESTATIC_DUMP_ETSGEN") == "1") {
+      printError("// @etsgen " + this.graph.modules[module].file + ":" + numberToString(site.start.line) + " (" + sourceId + ")\n" + value.text + "\n// end @etsgen " + sourceId);
+    }
     if (!parsed.success) {
       for (const d of parsed.diagnostics) { let diagnostic = new SourceDiagnostic("checker","ETSGEN_GENERATED_PARSE: "+d.message,this.graph.modules[module].file,site.start); diagnostic.generatedId = sourceId; diagnostic.endToken = site.end; diagnostic.generatedToken = d.token; diagnostic.generatedEndToken = d.endToken; this.graph.diagnostics.push(diagnostic); }
       this.graph.success = false; return false;

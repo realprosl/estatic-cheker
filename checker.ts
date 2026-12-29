@@ -1,14 +1,14 @@
 import { catalogArg, catalogVariant, closestName, diagnosticAt, primaryLabelArg, relatedArg, suggestionArg, SourceDiagnostic } from "../diag/index";
-import {progressDetail} from "../platform/index";
+import { environment, environmentDefined, exists, progressDetail, readText } from "../platform/index";
 import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode, AstAttribute, AstEdge } from "../parser/index";
 import { nativeBuiltinSignatures, BindingScope, BoundReference, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph, claimGraph, ownModule, ownNode } from "../modules/index";
 import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
-import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery, MetaNode, MetaParamEntry, setMetaNode } from "./model";
+import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery, MetaNode, MetaParamEntry, MetaFieldEntry, MetaMethodEntry, getMetaNodeIndex, setMetaNode } from "./model";
 export { TypedFile, CheckResult } from "./model";
-import { metaIntrinsicName, metaClassSymbol, formatMetaType, formatMetaModuleName, enclosingCallableInfo, collectVisibleFields } from "./meta";
+import { metaIntrinsicName, metaClassSymbol, formatMetaType, formatMetaModuleName, enclosingCallableInfo, collectVisibleFields, collectVisibleMethods, collectEnumOrUnionValues, evalMetaStaticString, evalMetaStaticBool } from "./meta";
 import { attachModuleRecords } from "./module-records";
 import { evaluateNativeComptime } from "./comptime";
 import { rewriteOperatorCall, awaitReturned } from "./operators";
@@ -4682,7 +4682,199 @@ export class NativeChecker {
       return "void";
     }
 
+    if (name == "hasField" || name == "staticAssert" || name == "compileError" || name == "compileWarning" || name == "embedText" || name == "buildEnv") {
+      for (const argId of args) this.expression(module,argId,"");
+    }
+    if (name == "fieldsOf" || name == "methodsOf" || name == "enumValues" || name == "hasField" || name == "isSameType") {
+      return this.checkMetaIntrospection(module,id,name,args,explicitTypes);
+    }
+    if (name == "staticAssert" || name == "compileError" || name == "compileWarning") {
+      return this.checkMetaAssertOrDiag(module,id,name,args);
+    }
+    if (name == "embedText" || name == "buildEnv") {
+      return this.checkMetaResource(module,id,name,args);
+    }
     return "!error";
+  }
+  checkMetaIntrospection(module: number, id: number, name: string, args: number[], explicitTypes: string[]): string {
+    if (name == "fieldsOf") return this.checkMetaFieldsOf(module,id,args,explicitTypes);
+    if (name == "methodsOf") return this.checkMetaMethodsOf(module,id,args,explicitTypes);
+    if (name == "enumValues") return this.checkMetaEnumValues(module,id,args,explicitTypes);
+    if (name == "hasField") return this.checkMetaHasField(module,id,args,explicitTypes);
+    return this.checkMetaIsSameType(module,id,args,explicitTypes);
+  }
+  checkMetaFieldsOf(module: number, id: number, args: number[], explicitTypes: string[]): string {
+    if (explicitTypes.length != 1 || args.length != 0) {
+      this.report(module,id,"META_FIELD_TARGET_INVALID: fieldsOf<T>() requiere exactamente un argumento de tipo y sin argumentos de valor");
+      return "!error";
+    }
+    const typeText: string = this.annotation(module,id,explicitTypes[0]);
+    if (typeText == "!error") return "!error";
+    const ownerSid: number = this.nominalSymbol(memoryValue(typeText));
+    if (ownerSid < 0 || !["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[ownerSid].kind)) {
+      this.report(module,id,"META_FIELD_TARGET_INVALID: fieldsOf<T>() requiere una clase o interfaz, no '" + this.displayType(typeText) + "'");
+      return "!error";
+    }
+    const fields = collectVisibleFields(this.graph,this.binding,this.result,module,id,typeText);
+    let meta = new MetaNode("fieldsOf");
+    for (const f of fields) {
+      meta.fieldInfos.push(new MetaFieldEntry(f.name,formatMetaType(this.graph,this.binding,this.result,f.fieldType),f.optional,f.isReadonly,f.visibility,f.hasDefault));
+    }
+    setMetaNode(this.result.files[module],id,meta);
+    const clsType: string = this.metaClassType("FieldInfo");
+    return clsType != "" ? (this.sharing ? "rc<" + clsType + "[]>" : clsType + "[]") : "!error";
+  }
+  checkMetaMethodsOf(module: number, id: number, args: number[], explicitTypes: string[]): string {
+    if (explicitTypes.length != 1 || args.length != 0) {
+      this.report(module,id,"META_FIELD_TARGET_INVALID: methodsOf<T>() requiere exactamente un argumento de tipo y sin argumentos de valor");
+      return "!error";
+    }
+    const typeText: string = this.annotation(module,id,explicitTypes[0]);
+    if (typeText == "!error") return "!error";
+    const ownerSid: number = this.nominalSymbol(memoryValue(typeText));
+    if (ownerSid < 0 || !["ClassDeclaration","InterfaceDeclaration"].includes(this.binding.symbols[ownerSid].kind)) {
+      this.report(module,id,"META_FIELD_TARGET_INVALID: methodsOf<T>() requiere una clase o interfaz, no '" + this.displayType(typeText) + "'");
+      return "!error";
+    }
+    const methods = collectVisibleMethods(this.graph,this.binding,this.result,module,id,typeText);
+    let meta = new MetaNode("methodsOf");
+    for (const m of methods) {
+      meta.methodInfos.push(new MetaMethodEntry(m.name,m.returnType,m.paramCount,m.isAsync,m.isStatic,m.visibility));
+    }
+    setMetaNode(this.result.files[module],id,meta);
+    const clsType: string = this.metaClassType("MethodInfo");
+    return clsType != "" ? (this.sharing ? "rc<" + clsType + "[]>" : clsType + "[]") : "!error";
+  }
+  checkMetaEnumValues(module: number, id: number, args: number[], explicitTypes: string[]): string {
+    if (explicitTypes.length != 1 || args.length != 0) {
+      this.report(module,id,"META_ENUM_TARGET_INVALID: enumValues<E>() requiere exactamente un argumento de tipo y sin argumentos de valor");
+      return "!error";
+    }
+    const typeText: string = this.annotation(module,id,explicitTypes[0]);
+    if (typeText == "!error") return "!error";
+    const ownerSid: number = this.nominalSymbol(memoryValue(typeText));
+    if (ownerSid < 0 || !["EnumDeclaration","UnionDeclaration"].includes(this.binding.symbols[ownerSid].kind)) {
+      this.report(module,id,"META_ENUM_TARGET_INVALID: enumValues<E>() requiere un enum o una union discriminada, no '" + this.displayType(typeText) + "'");
+      return "!error";
+    }
+    let meta = new MetaNode("stringArray");
+    meta.items = collectEnumOrUnionValues(this.graph,this.binding,typeText);
+    setMetaNode(this.result.files[module],id,meta);
+    return this.metaStringArrayType();
+  }
+  checkMetaHasField(module: number, id: number, args: number[], explicitTypes: string[]): string {
+    if (explicitTypes.length != 1 || args.length != 1) {
+      this.report(module,id,"META_FIELD_TARGET_INVALID: hasField<T>(nombre) requiere un argumento de tipo y un nombre literal string");
+      return "!error";
+    }
+    const typeText: string = this.annotation(module,id,explicitTypes[0]);
+    if (typeText == "!error") return "!error";
+    const fieldName: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+    if (fieldName == "!meta:nonconst") {
+      this.report(module,args[0],"META_FIELD_TARGET_INVALID: hasField<T>(nombre) requiere un literal string en compilación");
+      return "!error";
+    }
+    let found: boolean = false;
+    const fields = collectVisibleFields(this.graph,this.binding,this.result,module,id,typeText);
+    for (const f of fields) if (f.name == fieldName) { found = true; break; }
+    let meta = new MetaNode("bool");
+    meta.boolValue = found;
+    setMetaNode(this.result.files[module],id,meta);
+    return "boolean";
+  }
+  checkMetaIsSameType(module: number, id: number, args: number[], explicitTypes: string[]): string {
+    if (explicitTypes.length != 2 || args.length != 0) {
+      this.report(module,id,"META_TYPE_REQUIRED: isSameType<A, B>() requiere exactamente 2 argumentos de tipo");
+      return "!error";
+    }
+    const typeA: string = this.annotation(module,id,explicitTypes[0]);
+    const typeB: string = this.annotation(module,id,explicitTypes[1]);
+    if (typeA == "!error" || typeB == "!error") return "!error";
+    const plainA: string = memoryValue(typeA);
+    const plainB: string = memoryValue(typeB);
+    let meta = new MetaNode("isSameType");
+    meta.typeExpr = plainA;
+    meta.typeExprB = plainB;
+    meta.boolValue = plainA == plainB;
+    setMetaNode(this.result.files[module],id,meta);
+    return "boolean";
+  }
+  checkMetaAssertOrDiag(module: number, id: number, name: string, args: number[]): string {
+    if (name == "staticAssert") {
+      if (args.length < 1 || args.length > 2) {
+        this.report(module,id,"META_STATIC_ASSERT: staticAssert requiere (condicion, mensaje?)");
+        return "!error";
+      }
+      if (this.result.files[module].types[args[0]] == "!error") return "!error";
+      let meta = new MetaNode("staticAssert");
+      meta.targetModule = module;
+      meta.targetNode = id;
+      meta.paramIndex = args[0];
+      meta.objArg = args.length == 2 ? args[1] : -1;
+      setMetaNode(this.result.files[module],id,meta);
+      return "void";
+    }
+    if (args.length != 1) {
+      const code: string = name == "compileError" ? "META_COMPILE_ERROR" : "META_COMPILE_WARNING";
+      this.report(module,id,code + ": " + name + " requiere un mensaje literal string");
+      return "!error";
+    }
+    let meta = new MetaNode(name);
+    meta.targetModule = module;
+    meta.targetNode = id;
+    meta.objArg = args[0];
+    setMetaNode(this.result.files[module],id,meta);
+    return "void";
+  }
+  checkMetaResource(module: number, id: number, name: string, args: number[]): string {
+    if (name == "embedText") {
+      if (args.length != 1) {
+        this.report(module,id,"META_EMBED_INVALID: embedText requiere una ruta literal string");
+        return "!error";
+      }
+      const relPath: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+      if (relPath == "!meta:nonconst" || relPath == "") {
+        this.report(module,args[0],"META_EMBED_INVALID: embedText requiere una ruta literal string no vacía");
+        return "!error";
+      }
+      const modFile: string = this.graph.modules[module].file;
+      let resolved: string = relPath;
+      if (!relPath.startsWith("/")) {
+        const slash: number = modFile.lastIndexOf("/");
+        const dir: string = slash >= 0 ? modFile.slice(0,slash) : ".";
+        resolved = dir + "/" + relPath;
+      }
+      let meta = new MetaNode("embedText");
+      meta.text = resolved;
+      meta.moduleName = relPath;
+      meta.targetModule = module;
+      meta.targetNode = args[0];
+      setMetaNode(this.result.files[module],id,meta);
+      return "string";
+    }
+    if (args.length < 1 || args.length > 2) {
+      this.report(module,id,"META_BUILD_ENV_INVALID: buildEnv requiere (nombre, respaldo?)");
+      return "!error";
+    }
+    const varName: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[0]);
+    if (varName == "!meta:nonconst" || varName == "") {
+      this.report(module,args[0],"META_BUILD_ENV_INVALID: el nombre de variable de buildEnv debe ser un literal string");
+      return "!error";
+    }
+    let fallback: string = "";
+    if (args.length == 2) {
+      const fb: string = evalMetaStaticString(this.graph,this.result.files[module],module,args[1]);
+      if (fb == "!meta:nonconst") {
+        this.report(module,args[1],"META_BUILD_ENV_INVALID: el respaldo de buildEnv debe ser un literal string");
+        return "!error";
+      }
+      fallback = fb;
+    }
+    let meta = new MetaNode("buildEnv");
+    meta.text = varName;
+    meta.moduleName = fallback;
+    setMetaNode(this.result.files[module],id,meta);
+    return "string";
   }
   call(module: number, id: number, callable: string, sid: number, receiver: string = "", expected: string = ""): string {
     if (callable.startsWith("!dyn.")) return this.dynamicCall(module,id,callable.slice(5,callable.length),receiver);
@@ -6626,12 +6818,73 @@ return valueType;
       if (symbol.module >= 0 && (symbol.namespaceModule) < 0) this.symbolType(sid,symbol.module,symbol.node);
     }
     if (this.result.diagnostics.length == 0) for (let at: number = 0; at < this.undeducedNodes.length; at = at + 1) this.reportUndeduced(this.undeducedModules[at],this.undeducedNodes[at],false);
+    this.resolveMetaPostPass();
     profileEnd("types-signatures",signaturesProfile); const safetyProfile = profileBegin();
     if (this.result.diagnostics.length == 0) { let checked: CheckResult = this.result; validateSafety(this.graph,this.binding,checked,this.trace); this.result = checked; }
     profileEnd("safety",safetyProfile); const comptimeProfile = profileBegin();
     if (this.result.diagnostics.length == 0) { if (this.trace) progressDetail("frontend: comptime"); const tree: ModuleGraph = this.graph; const names: BindingResult = this.binding; const known: CheckResult = this.result; const evaluated: CheckResult = evaluateNativeComptime(tree,names,known); this.result = evaluated; }
     profileEnd("comptime",comptimeProfile);
     this.result.success = this.result.diagnostics.length == 0; return this.result;
+  }
+  // Resuelve embedText/buildEnv (E/S de host) y luego staticAssert/compileError/compileWarning fuera del grafo de expression().
+  resolveMetaPostPass(): void {
+    for (let m: number = 0; m < this.result.files.length; m = m + 1) {
+      let tf: rc<TypedFile> = this.result.files[m];
+      for (let i: number = 0; i < tf.metaNodes.length; i = i + 1) {
+        let meta = tf.metaNodes[i];
+        if (meta.kind == "embedText") {
+          if (!exists(meta.text)) {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
+            meta.kind = "string";
+            meta.text = "";
+          } else {
+            if (!this.result.embeddedFiles.includes(meta.text)) this.result.embeddedFiles.push(meta.text);
+            meta.text = readText(meta.text);
+            meta.kind = "string";
+          }
+          tf.metaNodes[i] = meta;
+        } else if (meta.kind == "buildEnv") {
+          meta.text = environmentDefined(meta.text) ? environment(meta.text) : meta.moduleName;
+          meta.kind = "string";
+          tf.metaNodes[i] = meta;
+        }
+      }
+    }
+    for (let m: number = 0; m < this.result.files.length; m = m + 1) {
+      let tf: rc<TypedFile> = this.result.files[m];
+      for (let i: number = 0; i < tf.metaNodes.length; i = i + 1) {
+        let meta = tf.metaNodes[i];
+        if (meta.kind == "staticAssert") {
+          let msgText: string = "aserción estática fallida";
+          if (meta.objArg >= 0) {
+            const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+            if (s != "!meta:nonconst") msgText = s;
+          }
+          const evalRes: number = evalMetaStaticBool(this.graph,tf,m,meta.paramIndex);
+          if (evalRes == 0) {
+            this.report(meta.targetModule,meta.targetNode,"META_STATIC_ASSERT: " + msgText);
+          } else if (evalRes < 0) {
+            this.report(meta.targetModule,meta.paramIndex,"META_STATIC_ASSERT: la condición de staticAssert debe ser evaluable en tiempo de compilación");
+          }
+          meta.kind = "noop";
+          tf.metaNodes[i] = meta;
+        } else if (meta.kind == "compileError") {
+          const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+          const msgText: string = s != "!meta:nonconst" ? s : "error de compilación";
+          this.report(meta.targetModule,meta.targetNode,"META_COMPILE_ERROR: " + msgText);
+          meta.kind = "noop";
+          tf.metaNodes[i] = meta;
+        } else if (meta.kind == "compileWarning") {
+          const s: string = evalMetaStaticString(this.graph,tf,m,meta.objArg);
+          const msgText: string = s != "!meta:nonconst" ? s : "aviso de compilación";
+          const file: string = this.graph.modules[meta.targetModule].file;
+          const line: number = this.node(meta.targetModule,meta.targetNode).start.line;
+          printError("aviso[META_COMPILE_WARNING]: " + msgText + " (" + file + ":" + numberToString(line) + ")");
+          meta.kind = "noop";
+          tf.metaNodes[i] = meta;
+        }
+      }
+    }
   }
 }
 const dynamicArrayMethods: string[] = ["push","pop","shift","unshift","slice","splice","concat","join","reverse","sort","toSorted","toReversed","fill","indexOf","lastIndexOf","includes","find","findLast","findIndex","findLastIndex","filter","map","flatMap","flat","forEach","some","every","reduce","reduceRight","at","keys","values","entries","toString"];
