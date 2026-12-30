@@ -6983,7 +6983,11 @@ function regexpGroups(pattern: string): number {
   let count: number = 0; let inside: boolean = false;
   for (let at: number = 0; at < pattern.length; at = at + 1) {
     const c: string = pattern.charAt(at); if (c == "\\") { at = at + 1; continue; }
-    if (c == "[") inside = true; else if (c == "]") inside = false; else if (c == "(" && !inside && pattern.charAt(at + 1) != "?") count = count + 1;
+    if (c == "[") inside = true; else if (c == "]") inside = false;
+    else if (c == "(" && !inside) {
+      if (pattern.charAt(at + 1) != "?") count = count + 1;
+      else if (pattern.charAt(at + 2) == "<" && pattern.charAt(at + 3) != "=" && pattern.charAt(at + 3) != "!") count = count + 1;
+    }
   }
   return count;
 }
