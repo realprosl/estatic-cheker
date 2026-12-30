@@ -121,13 +121,14 @@ export class NativeExpansion {
     const symbol = this.binding.symbols[sid]; let checker = new NativeChecker(this.graph,this.binding);
     for (const s of this.binding.symbols) { checker.result.symbolTypes.push(""); checker.symbolStates.push(0); }
     for (const m of this.graph.modules) checker.result.files.push(new TypedFile(m.cached.result.ast.nodes.length));
+    for (const edge of this.node(symbol.module,this.graph.modules[symbol.module].cached.result.ast.root).edges) if (edge.role == EdgeRole.Statements && this.node(symbol.module,edge.node).kind == NodeKind.ClassDeclaration) checker.statement(symbol.module,edge.node,"",0);
     for (const declaration of symbol.declarations) checker.statement(symbol.module,declaration,"",0);
     checker.expression(module,call,"");
     for (let m: number = 0; m < checker.result.files.length; m = m+1) for (let id: number = 0; id < checker.result.files[m].types.length; id = id+1) if (checker.result.files[m].types[id] != "" && checker.result.files[m].types[id] != "!meta-unrolled" && this.node(m,id).kind == NodeKind.ArrowFunctionExpression) checker.statement(m,id,"",0);
     if (checker.result.diagnostics.length > 0) { for (const d of checker.result.diagnostics) this.graph.diagnostics.push(d); this.graph.success = false; return false; }
     const selected: number = checker.result.files[module].selected[call];
     if (selected < 0 || !this.decorated(symbol.module,selected,"etsgen")) { this.report(module,call,"ETSGEN_INVALID_GENERATOR","La sobrecarga elegida no declara @etsgen"); return false; }
-    let evaluator = new NativeComptime(this.graph,this.binding,checker.result); evaluator.evaluate(module,call,true);
+    let evaluator = new NativeComptime(this.graph,this.binding,checker.result); evaluator.instructionLimit = 100000; evaluator.evaluate(module,call,true);
     if (evaluator.failure != "") { this.report(module,call,evaluator.failureCode,evaluator.failure); return false; }
     const value = evaluator.values[evaluator.lastValue];
     if (value.kind != "string") { this.report(module,call,"ETSGEN_INVALID_GENERATOR","El generador debe devolver string"); return false; }

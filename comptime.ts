@@ -28,12 +28,12 @@ export class NativeComptime {
   graph: ModuleGraph; binding: BindingResult; checked: CheckResult;
   values: ConstantValue[]; cells: ConstantCell[]; environments: ConstantEnvironment[];
   callSiteModules: number[]; callSiteNodes: number[];
-  instructions: number; bytes: number; depth: number; rootModule: number; rootNode: number;
+  instructions: number; instructionLimit: number; bytes: number; depth: number; rootModule: number; rootNode: number;
   lastValue: number; failureCode: string; failure: string; failureModule: number; failureNode: number; signal: string; returned: number;
   constructor(graph: ModuleGraph, binding: BindingResult, checked: CheckResult) {
     this.graph = graph; this.binding = binding; this.checked = checked; this.values = []; this.cells = []; this.environments = [];
     this.callSiteModules = []; this.callSiteNodes = [];
-    this.instructions = 0; this.bytes = 0; this.depth = 0; this.rootModule = 0; this.rootNode = 0;
+    this.instructions = 0; this.instructionLimit = 10000; this.bytes = 0; this.depth = 0; this.rootModule = 0; this.rootNode = 0;
     this.lastValue = 0; this.failureCode = ""; this.failure = ""; this.failureModule = 0; this.failureNode = 0; this.signal = ""; this.returned = 0;
   }
   node(module: number, id: number): rc<AstNode> { return this.graph.modules[module].cached.result.ast.nodes[id]; }
@@ -53,7 +53,7 @@ export class NativeComptime {
   }
   step(module: number, id: number): boolean {
     if (this.failure != "") return false; this.instructions = this.instructions+1;
-    if (this.instructions > 10000) { this.fail(module,id,"COMPTIME_INSTRUCTION_LIMIT","presupuesto de instrucciones agotado"); return false; } return true;
+    if (this.instructions > this.instructionLimit) { this.fail(module,id,"COMPTIME_INSTRUCTION_LIMIT","presupuesto de instrucciones agotado"); return false; } return true;
   }
   utf8(text: string): number { return text.length; }
   charge(module: number, id: number, size: number): boolean {
@@ -675,7 +675,7 @@ export class NativeComptime {
   method(module: number, id: number, environment: number, mode: string): number {
     const n: rc<AstNode> = this.node(module,id); const object: number = bindingChild(n,EdgeRole.Object); const name: string = n.get(AttributeKind.Method);
     const member: number = this.checked.files[module].members[id]; if (member >= 0 && this.binding.symbols[member].kind == "UnionVariant") return this.variant(module,id,environment,mode,member);
-    let receiver: number = ["!Math","namespace"].includes(this.checked.files[module].types[object]) ? 0 : this.eval(module,object,environment,mode);
+    let receiver: number = ["!Math","!String","namespace"].includes(this.checked.files[module].types[object]) ? 0 : this.eval(module,object,environment,mode);
     if (n.get(AttributeKind.Optional) == "true") {
       const container = this.values[receiver];
       if (container.kind != "optional") return this.fail(module,id,"COMPTIME_INVALID_CONTAINER","receptor opcional inválido");
@@ -694,6 +694,15 @@ export class NativeComptime {
       let positions: number[] = []; let at: number = 0; for (const edge of n.edges) if (edge.role == EdgeRole.Args) { positions.push(argumentParameter(this.checked.files[module],edge.node,at)); at = at+1; }
       const receiverEnvironment: number = this.bindReceiver(targetModule,selected,environment,receiver);
       return this.invoke(this.functionValue(targetModule,selected,receiverEnvironment),args,positions,module,id,this.decorated(targetModule,selected,"comptime") ? "strict" : mode,this.checked.files[module].signatures[id],argumentCells);
+    }
+    if (this.checked.files[module].types[object] == "!String") {
+      if (name != "fromCharCode" && name != "fromCodePoint") return this.fail(module,id,"COMPTIME_UNSUPPORTED","método String " + name);
+      let text: string = "";
+      for (const arg of args) {
+        const input = constantFloat(this.values[arg],false); if (input.kind == "error") return this.put(input,module,id);
+        text = text + (name == "fromCharCode" ? String.fromCharCode(input.scalar) : String.fromCodePoint(input.scalar));
+      }
+      return this.put(constantString(text),module,id);
     }
     if (this.checked.files[module].types[object] == "!Math") {
       if (name == "random") return this.fail(module,id,mode == "input" ? "COMPTIME_VALUE_UNAVAILABLE" : "COMPTIME_FORBIDDEN_EFFECT","Aleatoriedad no determinista");
