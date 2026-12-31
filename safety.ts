@@ -430,7 +430,7 @@ export class SafetyAnalyzer {
             const nodes = this.graph.modules[m].cached.result.ast.nodes;
             for (let lid: number = 0; lid < nodes.length; lid = lid + 1) {
               const ln = nodes[lid];
-              if (ln.kind != NodeKind.ForStatement && ln.kind != NodeKind.ForInStatement && ln.kind != NodeKind.ForOfStatement && ln.kind != NodeKind.WhileStatement && ln.kind != NodeKind.DoWhileStatement) continue;
+              if (ln.kind != NodeKind.ForStatement && ln.kind != NodeKind.ForInStatement && ln.kind != NodeKind.ForOfStatement && ln.kind != NodeKind.WhileStatement) continue;
               const lStart: number = nodeBegin(ln);
               const lEnd: number = nodeEnd(ln);
               if (lStart >= lease.begin && lStart <= lease.end && lEnd > lease.end) {
