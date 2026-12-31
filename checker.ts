@@ -717,9 +717,6 @@ export class NativeChecker {
     if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && (this.interfaceType(memoryInner(expected)) || this.parentClass(memoryInner(actual)) != "") && this.compatible(memoryInner(actual),memoryInner(expected));
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
     if (literalType(actual) && primitiveType(expected)) return literalKind(actual) == expected;
-    // El primitivo ensancha a un literal solo si el tipo literal es el primitivo
-    // sin restringir: un `string` no es un `"Hola"`, eso lo comprueba el valor.
-    if (literalType(expected) && primitiveType(actual)) return literalKind(expected) == actual;
     if (borrowedType(actual) && !borrowedType(expected)) return this.compatible(memoryInner(actual),expected);
     if (genericBase(actual) == "keyof" && expected == "string") return true;
     if (genericBase(actual) == "variant" && this.compatible(genericArguments(actual)[0],expected)) return true;
@@ -777,19 +774,36 @@ export class NativeChecker {
       const s = this.binding.symbols[sid]; return this.attributeOf(s.module,s.node,AttributeKind.Underlying) == expected;
     } return false;
   }
-  // Con --ref-objects un Dog[] vale como Animal[] sin copiarlo: es el mismo array. Solo si las dos
-  // vistas guardan lo mismo: un number[] no puede ser a la vez un (number | string)[].
+  // Con --ref-objects un Dog[] solo vale como Animal[] si la vista destino es readonly;
+  // en contenedores mutables se exige invarianza para evitar insertar un Cat en un Dog[].
   sameObject(actual: string, expected: string): boolean {
-    if (actual == expected) return true; const a: string = memoryMode(actual) == "readonly" ? memoryInner(actual) : actual; const e: string = memoryMode(expected) == "readonly" ? memoryInner(expected) : expected;
-    if (a == e) return true; if (memoryMode(actual) == "readonly" && memoryMode(expected) != "readonly") return false;
+    if (actual == expected) return true;
+    const expectedRo: boolean = memoryMode(expected) == "readonly";
+    const a: string = memoryMode(actual) == "readonly" ? memoryInner(actual) : actual;
+    const e: string = expectedRo ? memoryInner(expected) : expected;
+    if (a == e) return true;
+    if (memoryMode(actual) == "readonly" && !expectedRo) return false;
     if (functionClose(a) >= 0 || functionClose(e) >= 0) {
       if (functionClose(a) < 0 || functionClose(e) < 0) return false; const from: string[] = functionParams(a); const to: string[] = functionParams(e); if (from.length != to.length) return false;
       for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(to[at],from[at])) return false; return this.sameObject(functionReturn(a),functionReturn(e));
     }
-    if (a.endsWith("[]") && e.endsWith("[]")) return this.sameObject(semanticElement(a),semanticElement(e));
+    if (a.endsWith("[]") && e.endsWith("[]")) {
+      if (!expectedRo) return semanticElement(a) == semanticElement(e);
+      return this.sameObject(semanticElement(a),semanticElement(e));
+    }
     let from: string[] = []; let to: string[] = [];
     if (semanticTuple(a) && semanticTuple(e)) { from = splitTypes(a.slice(1,a.length-1),","); to = splitTypes(e.slice(1,e.length-1),","); }
-    else if (["Map","Set","Optional","Promise"].includes(genericBase(a)) && genericBase(a) == genericBase(e)) { from = genericArguments(a); to = genericArguments(e); }
+    else if (["Map","Set","Optional","Promise"].includes(genericBase(a)) && genericBase(a) == genericBase(e)) {
+      const baseName: string = genericBase(a);
+      from = genericArguments(a); to = genericArguments(e);
+      if (from.length != to.length) return false;
+      if (baseName == "Map" || baseName == "Set") {
+        for (let at: number = 0; at < from.length; at = at + 1) {
+          if (from[at] != to[at]) return false;
+        }
+        return true;
+      }
+    }
     else return this.objectType(a) && this.objectType(e) && this.compatible(a,e);
     if (from.length != to.length) return false; for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(from[at],to[at])) return false; return true;
   }
@@ -818,6 +832,7 @@ export class NativeChecker {
     if (borrowedType(actual) && this.transferType(expected)) this.report(module,id,"E4101: una vista prestada no puede copiarse como owner");
     this.literalRange(module,id,expected);
     if (this.literalMismatch(module,id,actual,expected)) return;
+    if (this.literalMatchesNode(module,id,actual,expected)) return;
     if ((ownedType(expected) || sharedType(expected)) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
     // #246: new T() también llena un T*? / T^? (Optional<ptr<T>> / Optional<rc<T>>).
     if (genericBase(expected) == "Optional" && (ownedType(genericArguments(expected)[0]) || sharedType(genericArguments(expected)[0])) && actual == memoryInner(genericArguments(expected)[0]) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) { this.result.files[module].conversions[id] = expected; return; }
@@ -853,6 +868,16 @@ export class NativeChecker {
       }
     }
   }
+  literalMatchesNode(module: number, id: number, actual: string, expected: string): boolean {
+    if (id < 0 || !primitiveType(actual)) return false;
+    const kind: string = this.nodeLiteralKind(module,id);
+    if (kind == "" || kind != actual) return false;
+    const value: string = this.nodeLiteralValue(module,id);
+    for (const target of splitTypes(expected,"|")) {
+      if (literalType(target) && literalKind(target) == kind && literalValue(target) == value) return true;
+    }
+    return false;
+  }
   // Comprueba si el valor de la posicion coincide con un tipo literal. Un
   // literal de tipo solo acepta el valor exacto: `"Hola"` no satisface
   // `"Adios"`. Devuelve true cuando ya se emitio un diagnostico.
@@ -862,10 +887,9 @@ export class NativeChecker {
     for (const target of targets) if (literalType(target)) hasLiteral = true;
     if (!hasLiteral) return false;
     if (id < 0) return false;
-    const value: string = this.nodeLiteralValue(module,id);
-    if (value == "") return false;
     const kind: string = this.nodeLiteralKind(module,id);
     if (kind == "") return false;
+    const value: string = this.nodeLiteralValue(module,id);
     for (const target of targets) {
       if (!literalType(target)) continue;
       if (literalKind(target) != kind) continue;
@@ -1062,7 +1086,6 @@ export class NativeChecker {
   // Asignar a un campo solo puede cambiar rutas que pasen por un campo con ese nombre, aunque haya
   // más referencias al objeto. A una variable o un elemento, cualquiera.
   forgetAssigned(module: number, target: number): void {
-    if (this.sharing && target >= 0 && this.kindOf(module,target) == NodeKind.IndexExpression) return;
     if (target < 0 || this.kindOf(module,target) != NodeKind.MemberExpression) { this.forgetPaths(); return; }
     const member: string = "." + this.attributeOf(module,target,AttributeKind.Member) + "."; let symbols: number[] = []; let types: string[] = [];
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) {
@@ -2332,8 +2355,8 @@ export class NativeChecker {
     if (this.compatible(value,context)) return context;
     if ((ownedType(context) || sharedType(context)) && value == memoryInner(context) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return context;
     if (this.freshShared(module,id,value,context)) return context;
-    const literal: string = id >= 0 ? this.nodeLiteralValue(module,id) : "";
-    if (literal != "") for (const part of splitTypes(context,"|")) if (literalType(part) && literalKind(part) == this.nodeLiteralKind(module,id) && literalValue(part) == literal) return context;
+    const litKind: string = id >= 0 ? this.nodeLiteralKind(module,id) : "";
+    if (litKind != "") { const literal: string = this.nodeLiteralValue(module,id); for (const part of splitTypes(context,"|")) if (literalType(part) && literalKind(part) == litKind && literalValue(part) == literal) return context; }
     return value;
   }
   signature(module: number, id: number): string {
@@ -3237,9 +3260,9 @@ export class NativeChecker {
     if (old.get(AttributeKind.Generator) != member.get(AttributeKind.Generator)) { this.report(module,node,"E4506: " + from + " y el de '" + label + "' tienen que ser los dos generadores, o ninguno"); return; }
     let generic: boolean = false; for (const edge of member.edges) if (edge.role == EdgeRole.TypeParameters) generic = true; for (const edge of old.edges) if (edge.role == EdgeRole.TypeParameters) generic = true;
     if (isStatic) return; if (generic) { this.report(module,node,"E4506: no se puede redefinir un método con parámetros de tipo propios: " + from + "\nayuda: pon el parámetro de tipo en la clase"); return; }
-    // Como en TypeScript, los parámetros de un método valen si encajan en cualquiera de los dos sentidos.
+    // Los parámetros de un método redefinido son contravariantes: debe aceptar todo lo que acepta el padre.
     const a: string[] = functionParams(actual); const w: string[] = functionParams(wanted); let fits: boolean = functionReturn(wanted) == functionReturn(actual) || this.compatible(functionReturn(actual),functionReturn(wanted));
-    for (let at: number = 0; at < a.length; at = at + 1) { if (at >= w.length) { if (genericBase(a[at]) != "Optional") fits = false; } else if (a[at].startsWith("...") || w[at].startsWith("...")) { if (a[at] != w[at] || a.length != w.length) fits = false; } else if (!this.compatible(w[at],a[at]) && !this.compatible(a[at],w[at])) fits = false; }
+    for (let at: number = 0; at < a.length; at = at + 1) { if (at >= w.length) { if (genericBase(a[at]) != "Optional") fits = false; } else if (a[at].startsWith("...") || w[at].startsWith("...")) { if (a[at] != w[at] || a.length != w.length) fits = false; } else if (!this.compatible(w[at],a[at])) fits = false; }
     for (let at: number = a.length; at < w.length; at = at + 1) if (w[at].startsWith("...")) fits = false;
     if (!fits) this.report(module,node,"E4506: '" + name + "' es '" + this.displayType(actual) + "' en '" + label + "' y '" + this.displayType(wanted) + "' en '" + this.displayType(base) + "'\nayuda: quien tenga un '" + this.displayType(base) + "' llamará a '" + name + "' con ese tipo");
   }

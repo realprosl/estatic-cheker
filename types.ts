@@ -98,7 +98,7 @@ export function escapeLiteralValue(value: string): string {
   for (let at: number = 0; at < value.length; at = at + 1) {
     const c: string = value.charAt(at);
     if (c == "\\") result = result + "\\\\";
-    else if (c == "|") result = result + "\\|";
+    else if (c == "|") result = result + "\\p";
     else if (c == "=") result = result + "\\=";
     // Los signos con los que se leen los tipos ("<", ",", "[]"…) van como una letra: nadie los confunde con un tipo.
     else if ("<>()[],&#@".includes(c, 0)) result = result + "\\" + "lgocbdmaht".charAt("<>()[],&#@".indexOf(c, 0));
@@ -113,6 +113,7 @@ export function unescapeLiteralValue(value: string): string {
     if (c == "\\" && at + 1 < value.length) {
       const next: string = value.charAt(at + 1);
       if (next == "\\" || next == "|" || next == "=") { result = result + next; at = at + 1; continue; }
+      if (next == "p") { result = result + "|"; at = at + 1; continue; }
       const coded: number = "lgocbdmaht".indexOf(next, 0); if (coded >= 0) { result = result + "<>()[],&#@".charAt(coded); at = at + 1; continue; }
     }
     result = result + c;
@@ -127,13 +128,21 @@ export function canonicalSymbol(text: string): number {
   for (let at: number = 1; at < end; at = at+1) { const digit: number = text.charCodeAt(at)-48; if (digit < 0 || digit > 9) return -1; result = result*10+digit; if (result > 2147483647) return -1; }
   return result;
 }
+export function containsReadonlyMemory(text: string): boolean {
+  let cur: string = text;
+  while (memoryMode(cur) != "") {
+    if (readonlyType(cur)) return true;
+    cur = memoryInner(cur);
+  }
+  return false;
+}
 export function typeCompatible(actual: string, expected: string): boolean {
   if (actual == "!error" || expected == "!error") return true;
   if (actual == expected || (numericType(actual) && numericType(expected))) return true;
   const a: string = memoryMode(actual); const e: string = memoryMode(expected);
   if (e == "readonly") return typeCompatible(memoryInner(actual),memoryInner(expected));
   if (e == "ref" || e == "constRef") {
-    if (e == "ref" && readonlyType(actual)) return false;
+    if (e == "ref" && containsReadonlyMemory(actual)) return false;
     return actual == memoryInner(expected) || memoryValue(actual) == memoryInner(expected);
   }
   if (a == "ref" || a == "constRef") return typeCompatible(memoryInner(actual),expected);
@@ -164,6 +173,40 @@ export function replaceType(text: string, from: string, to: string): string {
     }
     result = result + from; at = afterIdx;
   } return result;
+}
+export function replaceTypesSimultaneous(text: string, fromTokens: string[], toTypes: string[]): string {
+  if (fromTokens.length == 0 || text.indexOf("@", 0) < 0) return text;
+  if (fromTokens.length == 1) return replaceType(text, fromTokens[0], toTypes[0]);
+  let result: string = ""; let at: number = 0;
+  while (at < text.length) {
+    const hash: number = text.indexOf("@", at);
+    if (hash < 0) return result + text.slice(at, text.length);
+    if (hash > at) result = result + text.slice(at, hash);
+    let end: number = hash + 1;
+    while (end < text.length) {
+      const c: number = text.charCodeAt(end);
+      if (c >= 48 && c <= 57) end = end + 1; else break;
+    }
+    const token: string = text.slice(hash, end);
+    let matchIdx: number = -1;
+    for (let k: number = 0; k < fromTokens.length; k = k + 1) {
+      if (fromTokens[k] == token) { matchIdx = k; break; }
+    }
+    if (matchIdx >= 0) {
+      const to: string = toTypes[matchIdx];
+      const beforeCode: number = hash > 0 ? text.charCodeAt(hash - 1) : 0;
+      const next: number = end < text.length ? text.charCodeAt(end) : 0;
+      let replacement: string = to;
+      if (next == 91) replacement = aggregateElement(to);
+      else if (functionClose(to) >= 0 && (beforeCode == 124 || beforeCode == 38 || next == 124 || next == 38)) replacement = "(" + to + ")";
+      result = result + replacement;
+      at = end;
+      continue;
+    }
+    result = result + token;
+    at = end;
+  }
+  return result;
 }
 
 const memoryModes: string[] = ["ptr","constPtr","ref","constRef","readonly","rc","constRc"];

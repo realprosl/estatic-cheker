@@ -425,6 +425,18 @@ export class SafetyAnalyzer {
             for (const r of this.binding.references) if (r.target == sid && r.module == m && this.owner(r.scope) == lease.owner) {
               const offset: number = nodeBegin(this.node(m,r.node)); if (offset > lease.end) lease.end = offset;
             }
+            // Si un uso ocurre dentro de un bucle que contiene el préstamo desde fuera,
+            // el préstamo permanece vivo hasta el final de ese bucle (evita mutación en el back-edge).
+            const nodes = this.graph.modules[m].cached.result.ast.nodes;
+            for (let lid: number = 0; lid < nodes.length; lid = lid + 1) {
+              const ln = nodes[lid];
+              if (ln.kind != NodeKind.ForStatement && ln.kind != NodeKind.ForInStatement && ln.kind != NodeKind.ForOfStatement && ln.kind != NodeKind.WhileStatement && ln.kind != NodeKind.DoWhileStatement) continue;
+              const lStart: number = nodeBegin(ln);
+              const lEnd: number = nodeEnd(ln);
+              if (lStart >= lease.begin && lStart <= lease.end && lEnd > lease.end) {
+                lease.end = lEnd;
+              }
+            }
             this.leases.push(lease);
           }
         }

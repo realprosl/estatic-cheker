@@ -97,9 +97,9 @@ export function constantNumeric(left: ConstantValue, right: ConstantValue, op: s
       else if (isUnsigned) bits = (op == "/" ? a/b : a%b);
       else { const x: i64 = i64(a); const y: i64 = i64(b); const quotient: i64 = op == "/" ? x/y : x%y; bits = u64(quotient); }
     } else if (op == "&") bits = a & b; else if (op == "|") bits = a | b; else if (op == "^") bits = a ^ b;
-    else if (op == "<<" || op == ">>") {
+    else if (op == "<<" || op == ">>" || op == ">>>") {
       const maxShift: u64 = name == "i64" || name == "u64" ? 64 : 32; if (b >= maxShift) return constantError("COMPTIME_INTEGER_SHIFT","desplazamiento fuera de rango");
-      if (op == "<<") bits = a << b; else if (isUnsigned) bits = a >> b; else { const signedValue: i64 = i64(a); bits = (signedValue >> (i64(b))) as u64; }
+      if (op == "<<") bits = a << b; else if (op == ">>>" || isUnsigned) bits = a >> b; else { const signedValue: i64 = i64(a); bits = (signedValue >> (i64(b))) as u64; }
     } else return constantError("COMPTIME_UNSUPPORTED","operador entero " + op);
     if (name == "i32" && ["+","-","*","/","%"].includes(op)) { const signedResult: i64 = i64(bits); const minimum: i64 = -2147483648; const maximum: i64 = 2147483647; if (signedResult < minimum || signedResult > maximum) return constantError("COMPTIME_INTEGER_OVERFLOW","Aritmética i32 fuera de rango"); }
     let result = new ConstantValue("integer",name); result.bits = bits; return constantCast(result,name);
@@ -110,10 +110,16 @@ export function constantNumeric(left: ConstantValue, right: ConstantValue, op: s
   if ((op == "/" || op == "%") && b == 0) return constantError("COMPTIME_FLOAT_DIVISION_ZERO","división por cero");
   let value: number = 0;
   if (op == "+") value = a+b; else if (op == "-") value = a-b; else if (op == "*") value = a*b; else if (op == "/") value = a/b; else if (op == "%") value = a%b; else if (op == "**") value = Math.pow(a,b);
-  else if (["&","|","^","<<",">>"].includes(op)) {
-    const l: i32 = constantWord(a); const r: i32 = constantWord(b); let result: i32 = 0; const shift: i32 = r & 31;
-    if (op == "&") result = l & r; else if (op == "|") result = l | r; else if (op == "^") result = l ^ r; else if (op == "<<") result = l << shift; else result = l >> shift;
-    value = constantSignedDouble(result);
+  else if (["&","|","^","<<",">>",">>>"].includes(op)) {
+    const l: i32 = constantWord(a); const r: i32 = constantWord(b); const shift: i32 = r & 31;
+    if (op == ">>>") {
+      const u: u32 = u32(l) >> u32(shift);
+      value = number(u);
+    } else {
+      let result: i32 = 0;
+      if (op == "&") result = l & r; else if (op == "|") result = l | r; else if (op == "^") result = l ^ r; else if (op == "<<") result = l << shift; else result = l >> shift;
+      value = constantSignedDouble(result);
+    }
   } else return constantError("COMPTIME_UNSUPPORTED","operador numérico " + op);
   return constantCast(constantNumber(value),name);
 }

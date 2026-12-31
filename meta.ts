@@ -713,16 +713,14 @@ export function evalMetaStaticBool(graph: constRef<ModuleGraph>, binding: constR
     if (op == "&&") {
       const l: number = evalMetaStaticBool(graph, binding, file, module, left, depth + 1);
       const r: number = evalMetaStaticBool(graph, binding, file, module, right, depth + 1);
-      if (l == 0 || r == 0) return 0;
-      if (l == 1 && r == 1) return 1;
-      return -1;
+      if (l < 0 || r < 0) return -1;
+      return (l == 1 && r == 1) ? 1 : 0;
     }
     if (op == "||") {
       const l: number = evalMetaStaticBool(graph, binding, file, module, left, depth + 1);
       const r: number = evalMetaStaticBool(graph, binding, file, module, right, depth + 1);
-      if (l == 1 || r == 1) return 1;
-      if (l == 0 && r == 0) return 0;
-      return -1;
+      if (l < 0 || r < 0) return -1;
+      return (l == 1 || r == 1) ? 1 : 0;
     }
     if (op == "==" || op == "===" || op == "!=" || op == "!==") {
       const ls: string = evalMetaStaticString(graph, binding, file, module, left, depth + 1);
