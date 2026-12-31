@@ -88,7 +88,7 @@ export class SafetyAnalyzer {
   // desde fixedLeases.
   // Variables que comparten su función y las closures que salen de ella: viven mientras viva alguna.
   sharedSymbols: Set<number>; valueCaptures: Set<number>; leaseOrigins: Map<number,number[]>; fixedLeases: number;
-  visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[];
+  visibilityIndexed: boolean; publicSymbols: boolean[]; publicVisited: Set<number>; typeRefStart: number[]; typeRefs: number[]; moduleReach: Map<number,boolean>;
   constructor(graph: ModuleGraph, binding: BindingResult, result: CheckResult) {
     this.graph = graph; this.binding = binding; this.result = result; this.effects = new EffectAnalyzer(graph,binding,result); this.arguments = []; this.offsets = []; this.nodes = 0;
     this.substitutions = []; this.substitutionTypes = []; this.edges = []; this.seeds = []; this.escapes = []; this.memoryPath = []; this.borrowSources = []; this.leases = []; this.tries = []; this.breaks = []; this.continues = []; this.returns = []; this.sites = []; this.arguments = []; this.moveLines = []; this.moveModules = []; this.moveNodes = []; for (let k: number = 0; k < binding.symbols.length; k = k + 1) { this.moveLines.push(-1); this.moveModules.push(-1); this.moveNodes.push(-1); }
@@ -100,7 +100,7 @@ export class SafetyAnalyzer {
     this.fieldScopes = []; this.indexed = false; this.ownedStart = []; this.ownedSymbols = []; this.classFieldNodes = []; this.fieldStart = []; this.fieldSymbols = [];
     this.readonlyReceivers = new Map<string,boolean>(); this.memoReceivers = false; this.classFieldSymbols = []; this.localSymbols = [];
     this.sharedSymbols = new Set<number>(); this.valueCaptures = new Set<number>(); this.leaseOrigins = new Map<number,number[]>(); this.fixedLeases = 0;
-    this.visibilityIndexed = false; this.publicSymbols = []; this.publicVisited = new Set<number>(); this.typeRefStart = []; this.typeRefs = [];
+    this.visibilityIndexed = false; this.publicSymbols = []; this.publicVisited = new Set<number>(); this.typeRefStart = []; this.typeRefs = []; this.moduleReach = new Map<number,boolean>();
   }
   index(): void {
     if (this.indexed) return; this.indexed = true;
@@ -955,7 +955,7 @@ export class SafetyAnalyzer {
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
     if (sid < 0 || (this.binding.symbols[sid].module) < 0) return;
     const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
-    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
+    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid) && !this.capturedByValue(this.owner(this.binding.files[module].nodeScopes[id]),sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
       const site: string = this.moveLines[sid] >= 0 ? " en la línea " + numberToString(this.moveLines[sid]) : "";
@@ -1134,6 +1134,8 @@ export class SafetyAnalyzer {
     }
     const obj: number = this.childOf(module,id,EdgeRole.Object);
     if (obj >= 0 && this.root(module,obj) == root) return false;
+    for (const sid of summary.reads) if (sid != summary.parameters[at] && this.observable(summaryId,sid,module,id) == root) return false;
+    for (const sid of summary.writes) if (sid != summary.parameters[at] && this.observable(summaryId,sid,module,id) == root) return false;
     return true;
   }
   valueSummary(summaryId: number, module: number, id: number, state: constRef<SafetyState>): boolean {
@@ -1214,8 +1216,32 @@ export class SafetyAnalyzer {
     }
     for (let global: number = 0; global < this.binding.symbols.length; global = global + 1) {
       const s = this.binding.symbols[global];
-      if (localBinding(s.kind) && this.owner(s.scope) < 0 && (this.transferType(this.result.symbolTypes[global]) || this.slot(state,global) == 2 || this.slot(state,global) == 3)) this.report(module,id,"E4104: efectos opacos sobre globals no demostrados");
+      if (localBinding(s.kind) && this.owner(s.scope) < 0 && this.moduleReaches(module, s.module) && (this.transferType(this.result.symbolTypes[global]) || this.slot(state,global) == 2 || this.slot(state,global) == 3)) this.report(module,id,"E4104: efectos opacos sobre globals no demostrados");
     }
+  }
+  moduleReaches(from: number, to: number): boolean {
+    if (from == to) return true;
+    if (from < 0 || to < 0 || from >= this.graph.modules.length || to >= this.graph.modules.length) return false;
+    const count: number = this.graph.modules.length;
+    const key: number = from * count + to;
+    const cached: Optional<boolean> = this.moduleReach.get(key);
+    if (cached.isPresent()) return cached.value();
+    let seen: Set<number> = new Set<number>();
+    seen.add(from);
+    let queue: number[] = [from];
+    for (let head: number = 0; head < queue.length; head = head + 1) {
+      const current: number = queue[head];
+      for (const dep of this.graph.modules[current].dependencies) {
+        for (let m: number = 0; m < count; m = m + 1) {
+          if (this.graph.modules[m].file == dep && !seen.has(m)) {
+            seen.add(m);
+            queue.push(m);
+          }
+        }
+      }
+    }
+    for (let m: number = 0; m < count; m = m + 1) this.moduleReach.set(from * count + m, seen.has(m));
+    return seen.has(to);
   }
   suspension(module: number, id: number): void {
     const offset: number = this.kindOf(module,id) == NodeKind.AwaitExpression ? nodeEnd(this.node(module,id)) : nodeBegin(this.node(module,id)); const owner: number = this.owner(this.binding.files[module].nodeScopes[id]);
@@ -1304,7 +1330,7 @@ export class SafetyAnalyzer {
       }
       else if (dispatched || active.includes(owner) || active.length >= 64 || this.valueSummary(summaryId,module,id,choice)) this.summary(summaryId,module,id,choice);
       // A profundidad >= 2 sin préstamos léxicos activos ni efectos opacos/moves/callbacks, el contrato resume el efecto en O(1) sin perder precisión local.
-      else if (active.length >= 2 && this.leases.length == 0 && !summary.unknown && summary.moves.length == 0 && summary.invokes.length == 0) this.summary(summaryId,module,id,choice);
+      else if (active.length >= 2 && this.leases.length == 0 && !summary.unknown && summary.moves.length == 0 && summary.invokes.length == 0 && !this.defaultsNeedFlow(summaryId)) this.summary(summaryId,module,id,choice);
       // Experimento #344: ESTATIC_FLOW_CONTRACTS=1 resume las llamadas a otros módulos;
       // =2 resume todas (prueba de estrés de lo que el contrato aún no cubre).
       else if (this.crossContracts == 2 || (this.crossContracts == 1 && target.module != module)) this.summary(summaryId,module,id,choice);

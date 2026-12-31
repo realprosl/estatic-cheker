@@ -3137,7 +3137,7 @@ export class NativeChecker {
       if (module >= 0 && id >= 0) {
         const n: rc<AstNode> = this.node(module, id);
         if (n.kind == NodeKind.MemberExpression && n.end.endOffset >= n.start.offset + name.length) {
-          fix = suggestionArg(this.graph.modules[module].file, n.end.endOffset - name.length, n.end.endOffset, suggestion, "cambia '" + name + "' por '" + suggestion + "'");
+          fix = suggestionArg(this.graph.modules[module].file, n.end.endOffset - name.length, n.end.endOffset, suggestion, "cambia '" + name + "' por '" + suggestion + "'", false);
         }
       }
       return message + "\nayuda: ¿querías decir '" + suggestion + "'?" + args + catalogArg("sugerencia", suggestion) + catalogVariant("sugerencia") + fix;
@@ -5318,6 +5318,26 @@ export class NativeChecker {
   }
   expression(module: number, id: number, expected: string): string {
     if (id < 0) return "void";
+    if (this.depth < 16 && this.result.files[module].states[id] == 0) {
+      let spine: number[] = [];
+      let cur: number = id;
+      while (cur >= 0 && this.result.files[module].states[cur] == 0 && spine.length < 4096) {
+        const k: NodeKind = this.kindOf(module, cur);
+        if (k == NodeKind.BinaryExpression) { spine.push(cur); cur = this.childOf(module, cur, EdgeRole.Left); }
+        else if (k == NodeKind.MemberCallExpression || k == NodeKind.MemberExpression) { spine.push(cur); cur = this.childOf(module, cur, EdgeRole.Object); }
+        else if (k == NodeKind.CallExpression && this.childOf(module, cur, EdgeRole.Expression) >= 0) { spine.push(cur); cur = this.childOf(module, cur, EdgeRole.Expression); }
+        else break;
+      }
+      if (spine.length > 32) {
+        const intHint: string = expected == "i64" || expected == "u64" ? expected : "";
+        for (let i: number = spine.length - 1; i >= 1; i = i - 1) {
+          const nid: number = spine[i];
+          if (this.result.files[module].states[nid] == 0) {
+            this.expression(module, nid, this.kindOf(module, nid) == NodeKind.BinaryExpression ? intHint : "");
+          }
+        }
+      }
+    }
     if ((this.depth) > 128) { this.report(module,id,"Límite de inferencia excedido"); return "!error"; }
     const lent: string = memoryMode(expected) == "constRef" ? memoryInner(expected) : ""; expected = this.literalContext(module,id,expected);
     if (this.result.files[module].states[id] == 2) {
@@ -6020,7 +6040,7 @@ export class NativeChecker {
           const fieldList: string = validFields.length > 0 ? validFields.join(", ") : "(ninguno)";
           let fieldFix: string = "";
           if (sug != "" && prop.start.lexeme == name && prop.start.endOffset > prop.start.offset) {
-            fieldFix = suggestionArg(this.graph.modules[module].file, prop.start.offset, prop.start.endOffset, sug, "cambia '" + name + "' por '" + sug + "'");
+            fieldFix = suggestionArg(this.graph.modules[module].file, prop.start.offset, prop.start.endOffset, sug, "cambia '" + name + "' por '" + sug + "'", false);
           }
           this.report(
             module,

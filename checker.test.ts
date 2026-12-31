@@ -116,7 +116,7 @@ const invalid:[string,string,RegExp][]=[
  ['range','const x:u8=256;',/rango/],
  ['signedRange','const x:u8=-1;',/rango/],
  ['callRange','function f(x:i8):void{} f(128);',/rango/],
- ['break','break;',/fuera/],
+ ['break','break;',/E3023|dentro de un bucle/],
 ];
 for(const[name,source,pattern]of invalid)test(`checker rejects ${name}`,()=>error(source,pattern));
 // #223: un literal sin tipo deduce su forma (antes pedía una interfaz).
