@@ -955,7 +955,9 @@ export class SafetyAnalyzer {
   read(module: number, id: number, sid: number, state: constRef<SafetyState>): void {
     if (sid < 0 || (this.binding.symbols[sid].module) < 0) return;
     const s: rc<BindingSymbol> = this.binding.symbols[sid]; if (!localBinding(s.kind) && !["Parameter","receiver"].includes(s.kind)) return;
-    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid) && !this.capturedByValue(this.owner(this.binding.files[module].nodeScopes[id]),sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
+    const scope: number = this.binding.files[module].nodeScopes[id];
+    const reader: number = this.owner(this.kindOf(module,id) == NodeKind.ArrowFunctionExpression && scope >= 0 ? this.binding.scopes[scope].parent : scope);
+    if (this.slot(state,sid) == 0 && !this.outlivedBy(module,id,sid) && !this.capturedByValue(reader,sid)) this.report(module,id,"E4001: uso antes de inicializar '" + s.name + "'");
     if (this.slot(state,sid) == 2 || this.slot(state,sid) == 3) {
       // #153: señalar dónde se movió (la última transferencia vista de ese símbolo).
       const site: string = this.moveLines[sid] >= 0 ? " en la línea " + numberToString(this.moveLines[sid]) : "";
