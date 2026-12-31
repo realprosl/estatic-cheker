@@ -1,5 +1,5 @@
 import { catalogArg, catalogVariant, closestName, diagnosticAt, primaryLabelArg, relatedArg, suggestionArg, SourceDiagnostic } from "../diag/index";
-import { environment, environmentDefined, exists, progressDetail, readText } from "../platform/index";
+import { canonicalFile, environment, environmentDefined, exists, fileMetadata, progressDetail, readText } from "../platform/index";
 import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode, AstAttribute, AstEdge } from "../parser/index";
 import { nativeBuiltinSignatures, BindingScope, BoundReference, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
@@ -4885,13 +4885,14 @@ export class NativeChecker {
         this.report(module,args[0],"META_EMBED_INVALID: " + name + " requiere una ruta literal string no vacía");
         return "!error";
       }
-      const modFile: string = this.graph.modules[module].file;
-      let resolved: string = relPath;
-      if (!relPath.startsWith("/")) {
-        const slash: number = modFile.lastIndexOf("/");
-        const dir: string = slash >= 0 ? modFile.slice(0,slash) : ".";
-        resolved = dir + "/" + relPath;
+      if (relPath.startsWith("/")) {
+        this.report(module,args[0],"META_EMBED_INVALID: " + name + " no admite rutas absolutas: '" + relPath + "'");
+        return "!error";
       }
+      const modFile: string = this.graph.modules[module].file;
+      const slash: number = modFile.lastIndexOf("/");
+      const dir: string = slash >= 0 ? modFile.slice(0,slash) : ".";
+      const resolved: string = dir + "/" + relPath;
       let meta = new MetaNode(name);
       meta.text = resolved;
       meta.moduleName = relPath;
@@ -6917,30 +6918,74 @@ return valueType;
     this.result.success = this.result.diagnostics.length == 0; return this.result;
   }
   // Resuelve embedText/buildEnv (E/S de host) y luego staticAssert/compileError/compileWarning fuera del grafo de expression().
+  embedFileAllowed(module: number, rawPath: string): string {
+    const canon: string = canonicalFile(rawPath);
+    if (canon == "") return "";
+    const metaInfo: string = fileMetadata(canon);
+    if (metaInfo == "") return "";
+    const bar: number = metaInfo.indexOf("|");
+    const sizeText: string = bar >= 0 ? metaInfo.slice(0, bar) : "";
+    if (sizeText == "") return "";
+    let sizeNum: number = 0;
+    for (let k: number = 0; k < sizeText.length; k = k + 1) {
+      const c: number = sizeText.charCodeAt(k);
+      if (c < 48 || c > 57) return "";
+      sizeNum = sizeNum * 10 + (c - 48);
+      if (sizeNum > 16777216) return "!too_large";
+    }
+    const modCanon: string = canonicalFile(this.graph.modules[module].file);
+    const modSlash: number = modCanon.lastIndexOf("/");
+    const modDir: string = modSlash >= 0 ? modCanon.slice(0, modSlash) : "";
+    const entryCanon: string = this.graph.modules.length > 0 ? canonicalFile(this.graph.modules[0].file) : "";
+    const entrySlash: number = entryCanon.lastIndexOf("/");
+    const entryDir: string = entrySlash >= 0 ? entryCanon.slice(0, entrySlash) : "";
+    if ((modDir != "" && canon.startsWith(modDir + "/")) || (entryDir != "" && canon.startsWith(entryDir + "/"))) {
+      return canon;
+    }
+    return "!outside";
+  }
   resolveMetaPostPass(): void {
     for (let m: number = 0; m < this.result.files.length; m = m + 1) {
       let tf: rc<TypedFile> = this.result.files[m];
       for (let i: number = 0; i < tf.metaNodes.length; i = i + 1) {
         let meta = tf.metaNodes[i];
         if (meta.kind == "embedText") {
-          if (!exists(meta.text)) {
-            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
+          const checked: string = this.embedFileAllowed(meta.targetModule, meta.text);
+          if (checked == "!outside") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_INVALID: la ruta a incrustar sale de la raíz del proyecto '" + meta.moduleName + "'");
+            meta.kind = "string";
+            meta.text = "";
+          } else if (checked == "!too_large") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_INVALID: el archivo a incrustar excede 16 MiB '" + meta.moduleName + "'");
+            meta.kind = "string";
+            meta.text = "";
+          } else if (checked == "") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo regular a incrustar '" + meta.moduleName + "'");
             meta.kind = "string";
             meta.text = "";
           } else {
-            if (!this.result.embeddedFiles.includes(meta.text)) this.result.embeddedFiles.push(meta.text);
-            meta.text = readText(meta.text);
+            if (!this.result.embeddedFiles.includes(checked)) this.result.embeddedFiles.push(checked);
+            meta.text = readText(checked);
             meta.kind = "string";
           }
           tf.metaNodes[i] = meta;
         } else if (meta.kind == "embedBytes") {
-          if (!exists(meta.text)) {
-            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
+          const checked: string = this.embedFileAllowed(meta.targetModule, meta.text);
+          if (checked == "!outside") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_INVALID: la ruta a incrustar sale de la raíz del proyecto '" + meta.moduleName + "'");
+            meta.kind = "byteArray";
+            meta.byteValues = [];
+          } else if (checked == "!too_large") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_INVALID: el archivo a incrustar excede 16 MiB '" + meta.moduleName + "'");
+            meta.kind = "byteArray";
+            meta.byteValues = [];
+          } else if (checked == "") {
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo regular a incrustar '" + meta.moduleName + "'");
             meta.kind = "byteArray";
             meta.byteValues = [];
           } else {
-            if (!this.result.embeddedFiles.includes(meta.text)) this.result.embeddedFiles.push(meta.text);
-            const raw: string = readText(meta.text);
+            if (!this.result.embeddedFiles.includes(checked)) this.result.embeddedFiles.push(checked);
+            const raw: string = readText(checked);
             let bytes: number[] = [];
             for (let k: number = 0; k < raw.length; k = k + 1) bytes.push(raw.charCodeAt(k));
             meta.byteValues = bytes;

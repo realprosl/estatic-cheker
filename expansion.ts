@@ -66,6 +66,16 @@ export class NativeExpansion {
   rename(text: string, names: string[], replacements: string[]): string {
     let output: string = ""; let at: number = 0;
     while (at < text.length) {
+      if (text.startsWith("$lit:", at)) {
+        const begin: number = at;
+        while (at < text.length) {
+          const ch: string = text.charAt(at);
+          if (ch == "|" || ch == "," || ch == ">" || ch == "]" || ch == ")" || ch == " ") break;
+          at = at + 1;
+        }
+        output = output + text.slice(begin, at);
+        continue;
+      }
       const code: number = text.charCodeAt(at);
       if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code == 95 || code == 36 || code >= 128) {
         const begin: number = at; at = at+1;
@@ -82,7 +92,12 @@ export class NativeExpansion {
       if ([NodeKind.ImportDeclaration,NodeKind.ExportNamedDeclaration,NodeKind.ExportAllDeclaration,NodeKind.ExportDefaultDeclaration,NodeKind.ModuleHeaderDeclaration,NodeKind.RawCppExpression].includes(n.kind) || n.get(AttributeKind.Exported) == "true") { this.report(module,call,"ETSGEN_GENERATED_HYGIENE","El fragmento no admite imports, exports, cabeceras ni C++ opaco"); return false; }
       for (const edge of n.edges) {
         const decorator = fragment.modules[0].cached.result.ast.nodes[edge.node];
-        if (edge.role == EdgeRole.Decorators && decorator.get(AttributeKind.Name) == "etsPublish") {
+        const decName: string = edge.role == EdgeRole.Decorators ? decorator.get(AttributeKind.Name) : "";
+        if (["cpp_native","cppgen","dlexport","include","link","cpp_name","cpp_type","cpp_header","cpp_link","cpp_include"].includes(decName)) {
+          this.report(module,call,"ETSGEN_GENERATED_HYGIENE","El fragmento generado no admite el decorador @" + decName);
+          return false;
+        }
+        if (edge.role == EdgeRole.Decorators && decName == "etsPublish") {
           let direct: boolean = false; for (const item of fragment.modules[0].cached.result.ast.nodes[root].edges) if (item.node == id) direct = true;
           if (!direct || ![NodeKind.VariableDeclaration,NodeKind.FunctionDeclaration,NodeKind.ClassDeclaration,NodeKind.InterfaceDeclaration].includes(n.kind) || n.get(AttributeKind.Pattern) != "" || decorator.edges.length != 0) { this.report(module,call,"ETSGEN_GENERATED_HYGIENE","@etsPublish requiere una declaración directa simple y no recibe argumentos"); return false; }
           published.push(id);
