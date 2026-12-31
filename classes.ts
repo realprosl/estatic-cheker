@@ -2,7 +2,7 @@ import { AttributeKind, EdgeRole, NodeKind } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult } from "../binder/index";
 import { CheckResult } from "./model";
-import { canonicalSymbol, genericArguments, genericBase, replaceType } from "./types";
+import { canonicalSymbol, genericArguments, genericBase, replaceTypesSimultaneous } from "./types";
 
 function bare(text: string): string {
   const b: string = genericBase(text);
@@ -45,9 +45,9 @@ export class ClassTree {
   // El padre de Caja<string>: Base<string>. "" si no tiene.
   base(text: string): string {
     if (!this.any) return ""; const value: string = bare(text); const sid: number = canonicalSymbol(value); if (sid < 0) return "";
-    const found: Optional<string> = this.parents.get(sid); if (!found.isPresent()) return ""; let result: string = found.value(); const s = this.binding.symbols[sid]; const actuals: string[] = genericArguments(value); let at: number = 0;
-    for (const edge of this.graph.modules[s.module].cached.result.ast.nodes[s.node].edges) if (edge.role == EdgeRole.TypeParameters && at < actuals.length) { result = replaceType(result,"@"+numberToString(this.binding.files[s.module].declarations[edge.node]),actuals[at]); at = at + 1; }
-    return result;
+    const found: Optional<string> = this.parents.get(sid); if (!found.isPresent()) return ""; const s = this.binding.symbols[sid]; const actuals: string[] = genericArguments(value); let from: string[] = [];
+    for (const edge of this.graph.modules[s.module].cached.result.ast.nodes[s.node].edges) if (edge.role == EdgeRole.TypeParameters) from.push("@"+numberToString(this.binding.files[s.module].declarations[edge.node]));
+    return replaceTypesSimultaneous(found.value(), from, actuals);
   }
   // La clase de la cadena de `text` que declara ese nodo (un método); `text` si no es ninguna.
   owner(text: string, module: number, node: number): string {

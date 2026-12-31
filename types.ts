@@ -175,8 +175,8 @@ export function replaceType(text: string, from: string, to: string): string {
   } return result;
 }
 export function replaceTypesSimultaneous(text: string, fromTokens: string[], toTypes: string[]): string {
-  if (fromTokens.length == 0 || text.indexOf("@", 0) < 0) return text;
-  if (fromTokens.length == 1) return replaceType(text, fromTokens[0], toTypes[0]);
+  if (fromTokens.length == 0 || toTypes.length == 0 || text.indexOf("@", 0) < 0) return text;
+  if (fromTokens.length == 1 || toTypes.length == 1) return replaceType(text, fromTokens[0], toTypes[0]);
   let result: string = ""; let at: number = 0;
   while (at < text.length) {
     const hash: number = text.indexOf("@", at);
@@ -189,7 +189,7 @@ export function replaceTypesSimultaneous(text: string, fromTokens: string[], toT
     }
     const token: string = text.slice(hash, end);
     let matchIdx: number = -1;
-    for (let k: number = 0; k < fromTokens.length; k = k + 1) {
+    for (let k: number = 0; k < fromTokens.length && k < toTypes.length; k = k + 1) {
       if (fromTokens[k] == token) { matchIdx = k; break; }
     }
     if (matchIdx >= 0) {

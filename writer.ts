@@ -2,7 +2,7 @@ import { isIdentifierStartCode, isIdentifierPartCode, utf8CodePoint, utf8Width }
 import { AttributeKind, EdgeRole, AstNode } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol } from "../binder/index";
-import { canonicalSymbol, functionClose, functionParams, functionReturn, genericArguments, genericBase, literalKind, literalType, literalValue, memoryInner, memoryMode, bytesType, primitiveType, replaceType, semanticElement, semanticTuple, splitTypes } from "./types";
+import { canonicalSymbol, functionClose, functionParams, functionReturn, genericArguments, genericBase, literalKind, literalType, literalValue, memoryInner, memoryMode, bytesType, primitiveType, replaceTypesSimultaneous, semanticElement, semanticTuple, splitTypes } from "./types";
 import { CheckResult } from "./model";
 
 function identifier(text: string): boolean {
@@ -93,8 +93,7 @@ export class TypeWriter {
     for (const edge of owner.edges) {
       if (edge.role == EdgeRole.TypeParameters) continue; if (edge.role != EdgeRole.Fields) return "";
       const field: rc<AstNode> = this.graph.modules[symbol.module].cached.result.ast.nodes[edge.node]; const name: string = field.get(AttributeKind.Name); if (!identifier(name)) return "";
-      let value: string = this.checked.symbolTypes[this.binding.files[symbol.module].declarations[edge.node]]; const optional: boolean = field.get(AttributeKind.Optional) == "true";
-      for (let at: number = 0; at < params.length && at < args.length; at = at + 1) value = replaceType(value,params[at],args[at]);
+      let value: string = replaceTypesSimultaneous(this.checked.symbolTypes[this.binding.files[symbol.module].declarations[edge.node]], params, args); const optional: boolean = field.get(AttributeKind.Optional) == "true";
       if (optional && genericBase(value) == "Optional") value = genericArguments(value)[0];
       const written: string = this.write(value,inside); if (written == "") return ""; fields.push(name + (optional ? "?: " : ": ") + written);
     }

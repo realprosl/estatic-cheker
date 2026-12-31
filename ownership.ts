@@ -2,7 +2,7 @@ import { AttributeKind, EdgeRole } from "../parser/index";
 import { ModuleGraph } from "../modules/index";
 import { BindingResult } from "../binder/index";
 import { CheckResult } from "./model";
-import { sharedType, memoryMode, memoryInner, ownedType, borrowedType, splitTypes, genericBase, genericArguments, functionClose, functionParams, semanticTuple, semanticElement, fixedArraySize, fixedArrayElement, replaceType, canonicalSymbol } from "./types";
+import { sharedType, memoryMode, memoryInner, ownedType, borrowedType, splitTypes, genericBase, genericArguments, functionClose, functionParams, semanticTuple, semanticElement, fixedArraySize, fixedArrayElement, replaceTypesSimultaneous, canonicalSymbol } from "./types";
 
 // A structural property of canonical types, independent of expression syntax.
 // Borrowed views do not own their referents. Callable signatures describe calls,
@@ -53,8 +53,7 @@ export function resourceType(graph: constRef<ModuleGraph>, binding: constRef<Bin
     for (const edge of declaration.edges) if (edge.role == EdgeRole.TypeParameters) tokens.push("@" + numberToString(binding.files[owner.module].declarations[edge.node]));
     for (const member of fieldsOf(fields,owner.module,owner.node)) {
       const field = binding.symbols[member];
-      let value: string = checked.symbolTypes[member];
-      for (let at: number = 0; at < tokens.length && at < arguments.length; at = at + 1) value = replaceType(value,tokens[at],arguments[at]);
+      const value: string = replaceTypesSimultaneous(checked.symbolTypes[member], tokens, arguments);
       if (field.kind == "UnionVariant") { for (const payload of functionParams(value)) if (resourceType(graph,binding,checked,fields,payload,next)) return true; }
       else if (resourceType(graph,binding,checked,fields,value,next)) return true;
     }

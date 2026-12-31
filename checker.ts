@@ -4,7 +4,7 @@ import {profileBegin,profileEnd} from "../analysis/index";
 import { AttributeKind, EdgeRole, NodeKind, isCallableNodeKind, isExpressionNodeKind, nodeKindName, operatorMethodNames, AstNode, AstAttribute, AstEdge } from "../parser/index";
 import { nativeBuiltinSignatures, BindingScope, BoundReference, BindingResult, BindingSymbol, bindingChild, callableBinding } from "../binder/index";
 import { ModuleGraph, claimGraph, ownModule, ownNode } from "../modules/index";
-import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
+import { dynamicType, looseType, localBinding, tupleRest, sharedType, typedArrayElement, bytesType, bytesMutates, dataViewAccessor, joinTypes, ungroupElement, splitTypes, functionClose, functionParams, functionReturn, restPosition, argumentType, numericType, primitiveType, typeCompatible, replaceType, replaceTypesSimultaneous, memoryMode, memoryInner, memoryValue, ownedType, borrowedType, readonlyType, semanticArray, semanticTuple, semanticElement, containsMemory, fixedArraySize, fixedArrayElement, semanticFixedArray, genericBase, genericArguments, canonicalSymbol, literalType, literalKind, literalValue, literalTypeText, literalTypePrefix } from "./types";
 
 import { TypedFile, CheckResult, NativeDecorator, NativeTypeQuery, MetaNode, MetaParamEntry, MetaFieldEntry, MetaMethodEntry, getMetaNodeIndex, setMetaNode } from "./model";
 export { TypedFile, CheckResult } from "./model";
@@ -20,7 +20,7 @@ import { nativeNumericLiteral, nativeUnaryPromotion, nativeBinaryPromotion, nati
 export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
   // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
-  sharing: boolean;
+  sharing: boolean; readonlyCovariant: boolean;
   // El checker ha añadido nodos al árbol (addNode): miembros y referencias que no están en los índices, y si
   // alguna clase tiene [Symbol.iterator].
   patched: boolean; extraMembers: Map<string,number[]>; extraReferences: Map<string,number[]>; iterates: boolean; converts: boolean; definite: Set<string>;
@@ -86,7 +86,7 @@ export class NativeChecker {
     this.throwers = new Throwers(new ModuleGraph(""),new BindingResult()); this.nulls = false; this.literalsReady = false; this.deferredModules = []; this.deferredNodes = []; this.arrowReturns = new Map<string,string>();
     this.deduced = new Map<string,string>(); this.deduceFailed = new Map<string,string>(); this.deducing = []; this.deducingTypes = []; this.deducingHit = []; this.deducingLowest = 1000000; this.deduceHits = 0;
     this.stepped = new Set<number>(); this.steppedReady = false; this.collectedYields = []; this.collectedElements = []; this.collectedTypes = []; this.collectedTaints = []; this.journalSymbols = []; this.journalKeys = []; this.journalModules = []; this.journalNodes = []; this.undeducedModules = []; this.undeducedNodes = [];
-    this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0;
+    this.graph = graph; claimGraph(this.graph); this.binding = binding; this.result = new CheckResult(); this.symbolStates = []; this.depth = 0; this.switches = 0; this.compatibilityDepth = 0; this.readonlyCovariant = false;
     this.patched = false; this.extraMembers = new Map<string,number[]>(); this.extraReferences = new Map<string,number[]>(); this.iterates = false; for (const symbol of binding.symbols) if (symbol.name == "__iterator") this.iterates = true; this.converts = false; for (const m of graph.modules) if (m.refObjects) for (const symbol of binding.symbols) if (symbol.kind == "ClassMethod" && (symbol.name == "valueOf" || symbol.name == "toString")) this.converts = true;
     this.definite = new Set<string>(); for (const symbol of binding.symbols) if (symbol.kind == "ClassField" && symbol.module >= 0 && symbol.node >= 0 && graph.modules[symbol.module].cached.result.ast.nodes[symbol.node].get(AttributeKind.Form) == "definite") this.definite.add(symbol.name);
     this.sparing = false; this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
@@ -714,7 +714,14 @@ export class NativeChecker {
     if (this.sharing && memoryMode(actual) == "rc" && memoryInner(actual) == expected) return true;
     if (this.sharing && ((genericBase(expected) == "weak" && genericArguments(expected)[0] == actual) || this.sameObject(actual,expected))) return true;
     // Un rc<Dog> se comparte como rc<Animal> si Dog tiene lo que pide Animal: es el mismo objeto.
-    if (sharedType(expected) && sharedType(actual)) return (memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && (this.interfaceType(memoryInner(expected)) || this.parentClass(memoryInner(actual)) != "") && this.compatible(memoryInner(actual),memoryInner(expected));
+    if (sharedType(expected) && sharedType(actual)) {
+      if (!((memoryMode(actual) == "rc" || memoryMode(expected) == "constRc") && this.nominalSymbol(memoryInner(actual)) >= 0 && (this.interfaceType(memoryInner(expected)) || this.parentClass(memoryInner(actual)) != ""))) return false;
+      const prevRo: boolean = this.readonlyCovariant;
+      if (memoryMode(expected) == "constRc") this.readonlyCovariant = true;
+      const ok: boolean = this.compatible(memoryInner(actual),memoryInner(expected));
+      this.readonlyCovariant = prevRo;
+      return ok;
+    }
     // Un literal de tipo se ensancha a su primitivo: `"Hola"` es un string.
     if (literalType(actual) && primitiveType(expected)) return literalKind(actual) == expected;
     if (borrowedType(actual) && !borrowedType(expected)) return this.compatible(memoryInner(actual),expected);
@@ -757,15 +764,22 @@ export class NativeChecker {
           for (const parameter of field.edges) if (parameter.role == EdgeRole.TypeParameters) targetParameters.push(parameter.node);
           if (sourceParameters.length != targetParameters.length) return false;
           // Generic method parameters are alpha-equivalent, not symbol-identical.
+          let fromTokens: string[] = []; let toTokens: string[] = [];
           for (let at: number = 0; at < sourceParameters.length; at = at+1) {
             const from: string = "@"+numberToString(this.binding.files[source.module].declarations[sourceParameters[at]]);
             const to: string = "@"+numberToString(this.binding.files[owner.module].declarations[targetParameters[at]]);
             const sourceBound: string = this.attributeOf(source.module,sourceParameters[at],AttributeKind.Constraint);
             const targetBound: string = this.attributeOf(owner.module,targetParameters[at],AttributeKind.Constraint);
             if (sourceBound != targetBound) return false;
-            supplied = replaceType(supplied,from,to);
+            fromTokens.push(from); toTokens.push(to);
           }
+          if (fromTokens.length > 0) supplied = replaceTypesSimultaneous(supplied,fromTokens,toTokens);
           if (!this.compatible(supplied,wanted)) return false;
+          // Con --ref-objects un campo mutable en una interfaz exige invarianza (si no es vista readonly).
+          if (this.sharing && !this.readonlyCovariant && edge.role == EdgeRole.Fields && field.get(AttributeKind.Readonly) != "true") {
+            const expectedField: string = (field.get(AttributeKind.Optional) == "true" && genericBase(wanted) == "Optional" && genericBase(supplied) != "Optional") ? genericArguments(wanted)[0] : wanted;
+            if (!this.compatible(expectedField,supplied)) return false;
+          }
         }
       } return true;
     }
@@ -804,7 +818,14 @@ export class NativeChecker {
         return true;
       }
     }
-    else return this.objectType(a) && this.objectType(e) && this.compatible(a,e);
+    else {
+      if (!(this.objectType(a) && this.objectType(e))) return false;
+      const prevRo: boolean = this.readonlyCovariant;
+      if (expectedRo) this.readonlyCovariant = true;
+      const ok: boolean = this.compatible(a,e);
+      this.readonlyCovariant = prevRo;
+      return ok;
+    }
     if (from.length != to.length) return false; for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(from[at],to[at])) return false; return true;
   }
   // Una clase, una interfaz o una unión de ellas.
@@ -919,7 +940,21 @@ export class NativeChecker {
     if (n.kind != NodeKind.LiteralExpression) return "";
     const kind: string = n.get(AttributeKind.LiteralType);
     if (kind == "string" || kind == "boolean") return n.get(AttributeKind.Value);
-    if (kind == "number") { const raw: string = n.get(AttributeKind.Raw) == "" ? n.get(AttributeKind.Value) : n.get(AttributeKind.Raw); const exact: string = nativeIntegerText(raw); return exact == "" ? "" : exact; }
+    if (kind == "number") {
+      const raw: string = n.get(AttributeKind.Raw) == "" ? n.get(AttributeKind.Value) : n.get(AttributeKind.Raw);
+      const exact: string = nativeIntegerText(raw);
+      if (exact != "") return exact;
+      let clean: string = "";
+      for (let i: number = 0; i < raw.length; i = i + 1) if (raw.charAt(i) != "_") clean = clean + raw.charAt(i);
+      const dot: number = clean.indexOf(".", 0);
+      if (dot >= 0) {
+        let end: number = clean.length;
+        while (end > dot + 1 && clean.charAt(end - 1) == "0") end = end - 1;
+        if (end == dot + 1) end = dot;
+        clean = clean.slice(0, end);
+      }
+      return clean;
+    }
     return "";
   }
   literalRange(module: number, id: number, expected: string): void {
@@ -1746,9 +1781,8 @@ export class NativeChecker {
     const sid: number = this.nominalSymbol(value); const open: number = value.indexOf("<",0);
     if (sid < 0 || open < 0) return this.settleKeys(text);
     const s = this.binding.symbols[sid]; const params: number[] = this.genericParameters(sid); const args: string[] = splitTypes(value.slice(open+1,value.length-1),",");
-    let result: string = text;
-    for (let i: number = 0; i < params.length && i < args.length; i = i + 1) result = replaceType(result,"@" + numberToString(this.binding.files[s.module].declarations[params[i]]),args[i]);
-    return this.settleKeys(result);
+    let from: string[] = []; for (let i: number = 0; i < params.length; i = i + 1) from.push("@" + numberToString(this.binding.files[s.module].declarations[params[i]]));
+    return this.settleKeys(replaceTypesSimultaneous(text, from, args));
   }
   // T[K] y keyof T con T y K ya conocidos: el tipo que son. Mientras no, se quedan como $at<T,K> y keyof<T>.
   settleKeys(text: string): string {
@@ -1775,18 +1809,18 @@ export class NativeChecker {
   instantiateType(module: number, id: number, sid: number, inputs: string[]): string {
     const s = this.binding.symbols[sid]; const parameters: number[] = this.genericParameters(sid); let values: string[] = inputs;
     if (values.length > parameters.length) { this.report(module,id,"Demasiados argumentos de tipo"); return "!error"; }
+    let paramTokens: string[] = [];
+    for (let i: number = 0; i < parameters.length; i = i + 1) paramTokens.push("@" + numberToString(this.binding.files[s.module].declarations[parameters[i]]));
     for (let i: number = 0; i < parameters.length; i = i + 1) {
       const parameter: rc<AstNode> = this.node(s.module,parameters[i]);
       if (parameter.get(AttributeKind.Variadic) == "true") { this.report(module,id,"Los packs de tipos sólo se admiten en funciones"); return "!error"; }
       if (i >= values.length || values[i] == "") {
         if (parameter.get(AttributeKind.Default) == "") { this.report(module,id,"Falta un argumento de tipo para '" + parameter.get(AttributeKind.Name) + "'"); return "!error"; }
-        let value: string = this.annotation(s.module,parameters[i],parameter.get(AttributeKind.Default));
-        for (let p: number = 0; p < i; p = p + 1) value = replaceType(value,"@" + numberToString(this.binding.files[s.module].declarations[parameters[p]]),values[p]);
+        const value: string = replaceTypesSimultaneous(this.annotation(s.module,parameters[i],parameter.get(AttributeKind.Default)), paramTokens.slice(0, i), values.slice(0, i));
         if (i >= values.length) values.push(value); else values[i] = value;
       }
       if (parameter.get(AttributeKind.Constraint) != "") {
-        let constraint: string = this.annotation(s.module,parameters[i],parameter.get(AttributeKind.Constraint));
-        for (let p: number = 0; p <= i; p = p + 1) constraint = replaceType(constraint,"@" + numberToString(this.binding.files[s.module].declarations[parameters[p]]),values[p]);
+        const constraint: string = replaceTypesSimultaneous(this.annotation(s.module,parameters[i],parameter.get(AttributeKind.Constraint)), paramTokens.slice(0, i + 1), values.slice(0, i + 1));
         if (!this.compatible(values[i],constraint)) this.report(module,id,"El argumento no satisface la restricción genérica");
       }
     }
@@ -1796,15 +1830,12 @@ export class NativeChecker {
       if (raw.startsWith("$mapped<")) { this.report(module,id,"Este uso del mapped type '" + s.name + "' no se pudo expandir: el argumento tiene que ser un tipo con nombre"); return "!error"; }
       if (raw.indexOf("$cond<",0) >= 0 || raw.indexOf("$dcond<",0) >= 0 || raw.indexOf("$tpl<",0) >= 0 || raw.indexOf("Uppercase<",0) >= 0 || raw.indexOf("Lowercase<",0) >= 0 || raw.indexOf("Capitalize<",0) >= 0 || raw.indexOf("Uncapitalize<",0) >= 0 || raw.indexOf("...",0) >= 0) {
         const mark: number = this.conditionFrom.length;
-        for (let i: number = 0; i < parameters.length; i = i + 1) { this.conditionFrom.push("@" + numberToString(this.binding.files[s.module].declarations[parameters[i]])); this.conditionTo.push(values[i]); }
-        let evaluated: string = this.annotation(s.module,s.node,raw);
+        for (let i: number = 0; i < parameters.length; i = i + 1) { this.conditionFrom.push(paramTokens[i]); this.conditionTo.push(values[i]); }
+        const evaluated: string = this.annotation(s.module,s.node,raw);
         this.conditionFrom = this.conditionFrom.slice(0,mark); this.conditionTo = this.conditionTo.slice(0,mark);
-        for (let i: number = 0; i < parameters.length; i = i + 1) evaluated = replaceType(evaluated,"@" + numberToString(this.binding.files[s.module].declarations[parameters[i]]),values[i]);
-        return evaluated;
+        return replaceTypesSimultaneous(evaluated, paramTokens, values);
       }
-      let result: string = this.symbolType(sid,module,id);
-      for (let i: number = 0; i < parameters.length; i = i + 1) result = replaceType(result,"@" + numberToString(this.binding.files[s.module].declarations[parameters[i]]),values[i]);
-      return result;
+      return replaceTypesSimultaneous(this.symbolType(sid,module,id), paramTokens, values);
     }
     return this.nominal(sid) + (values.length == 0 ? "" : "<" + values.join(",") + ">");
   }
@@ -1843,7 +1874,7 @@ export class NativeChecker {
     for (const member of members) {
       let names: string[] = []; let values: string[] = [];
       let branch: string = this.matchPattern(module,id,args[1],member,names,values) ? args[2] : args[3];
-      for (let at: number = 0; at < names.length; at = at + 1) branch = replaceType(branch,names[at],values[at]);
+      branch = replaceTypesSimultaneous(branch, names, values);
       if (branch.trim() == "never") continue;
       if (branch.trim() == "undefined") { absent = true; continue; }
       const value: string = this.bound(this.annotation(module,id,branch)); if (value.startsWith("!")) return value;
@@ -2030,7 +2061,7 @@ export class NativeChecker {
     if (literalType(text)) {
       const kind: string = literalKind(text); const value: string = literalValue(text);
       if (kind != "string" && kind != "number" && kind != "boolean") { this.report(module,id,"Un literal de tipo debe ser de tipo string, number o boolean"); return "!error"; }
-      if (value == "") { this.report(module,id,"Un literal de tipo necesita un valor"); return "!error"; }
+      if (text.indexOf("=", 5) < 0 || (value == "" && kind != "string")) { this.report(module,id,"Un literal de tipo necesita un valor"); return "!error"; }
       return text;
     }
     if (primitiveType(text)) return text;
@@ -5213,20 +5244,19 @@ export class NativeChecker {
         const parameter: rc<AstNode> = this.node(ownerModule,genericNodes[g]);
         if (genericValues[g] == "" && parameter.get(AttributeKind.Default) == "JsonValue" && this.graph.modules[module].anyValues) genericValues[g] = "any";
         if (genericValues[g] == "" && parameter.get(AttributeKind.Default) != "") {
-          let value: string = this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Default));
-          for (let p: number = 0; p < g; p = p + 1) value = replaceType(value,genericNames[p],genericValues[p]);
-          genericValues[g] = value;
+          genericValues[g] = replaceTypesSimultaneous(this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Default)), genericNames.slice(0, g), genericValues.slice(0, g));
         }
         // JSON.parse(texto) sin un tipo que lo diga.
         if (genericValues[g] == "" && this.graph.modules[module].anyValues && signature.indexOf(genericNames[g],0) >= 0 && functionParams(signature).join(",").indexOf(genericNames[g],0) < 0) genericValues[g] = "any";
         if (genericValues[g] == "") matches = false;
         if (parameter.get(AttributeKind.Constraint) != "" && genericValues[g] != "") {
-          let constraint: string = this.instantiateMember(receiver,this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Constraint)));
-          for (let p: number = 0; p <= g; p = p + 1) constraint = replaceType(constraint,genericNames[p],genericValues[p]);
+          const constraint: string = replaceTypesSimultaneous(this.instantiateMember(receiver,this.annotation(ownerModule,genericNodes[g],parameter.get(AttributeKind.Constraint))), genericNames.slice(0, g + 1), genericValues.slice(0, g + 1));
           if (!this.compatible(genericValues[g],this.settleKeys(constraint))) matches = false;
         }
-        for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = replaceType(parameters[p],genericNames[g],genericValues[g]);
-        returns = replaceType(returns,genericNames[g],genericValues[g]);
+      }
+      if (genericNames.length > 0) {
+        for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = replaceTypesSimultaneous(parameters[p],genericNames,genericValues);
+        returns = replaceTypesSimultaneous(returns,genericNames,genericValues);
       }
       for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = this.settleKeys(parameters[p]); returns = this.settleKeys(returns);
       let required: number = 0; let count: number = 0;

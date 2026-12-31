@@ -6,7 +6,7 @@ import { ModuleGraph } from "../modules/index";
 import { BindingResult, BindingSymbol, bindingChild } from "../binder/index";
 import { CheckResult, TypedFile, getMetaNodeIndex } from "./model";
 import { nativeNumericLiteral } from "./numeric";
-import { canonicalSymbol, literalKind, literalType, literalTypePrefix, literalValue, memoryInner, memoryMode, memoryValue, replaceType, splitTypes } from "./types";
+import { canonicalSymbol, literalKind, literalType, literalTypePrefix, literalValue, memoryInner, memoryMode, memoryValue, replaceType, replaceTypesSimultaneous, splitTypes } from "./types";
 
 const metaIntrinsics: string[] = [
   "nameof", "typeName", "funcInfo", "paramNames",
@@ -414,18 +414,14 @@ function instantiateFieldType(
   const inner: string = typeText.slice(lt + 1, typeText.length - 1);
   const args: string[] = splitTypes(inner, ",");
   const owner: rc<BindingSymbol> = binding.symbols[ownerSid];
-  let result: string = fieldType;
-  let at: number = 0;
+  let from: string[] = [];
   for (const edge of graph.modules[owner.module].cached.result.ast.nodes[owner.node].edges) {
     if (edge.role == EdgeRole.TypeParameters) {
-      if (at < args.length) {
-        const paramSid: number = binding.files[owner.module].declarations[edge.node];
-        result = replaceType(result, "@" + numberToString(paramSid), args[at]);
-      }
-      at = at + 1;
+      const paramSid: number = binding.files[owner.module].declarations[edge.node];
+      from.push("@" + numberToString(paramSid));
     }
   }
-  return result;
+  return replaceTypesSimultaneous(fieldType, from, args);
 }
 
 function inheritanceChainOf(

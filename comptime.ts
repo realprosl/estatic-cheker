@@ -8,7 +8,7 @@ import { CheckResult, argumentParameter, getMetaNodeIndex } from "./model";
 import { enclosingCallableInfo, formatMetaType, metaClassSymbol, sourceSliceOf } from "./meta";
 import { ConstantValue, constantNumber, constantInteger, constantIntegerText, constantBoolean, constantString, constantCast, constantNumeric, constantFloat, constantWord, constantSignedDouble } from "./constant";
 import { nativeNumericLiteral, nativeIntegerText, nativeBinaryPromotion } from "./numeric";
-import { numericType, functionParams, functionReturn, genericBase, genericArguments, semanticElement, semanticTuple, splitTypes, fixedArrayElement, fixedArraySize, replaceType, containsMemory } from "./types";
+import { numericType, functionParams, functionReturn, genericBase, genericArguments, semanticElement, semanticTuple, splitTypes, fixedArrayElement, fixedArraySize, replaceTypesSimultaneous, containsMemory } from "./types";
 
 export class ConstantCell {
   value: number; state: number;
@@ -145,9 +145,9 @@ export class NativeComptime {
       for (let member: number = 0; member < this.binding.symbols.length; member = member+1) {
         const field = this.binding.symbols[member]; if (field.module != owner.module || (field.scope) < 0 || field.name != key || this.binding.scopes[field.scope].node != owner.node) continue;
         if (field.kind != "ClassField" && field.kind != "InterfaceField") continue;
-        let text: string = this.checked.symbolTypes[member]; const inputs: string[] = genericArguments(name); let at: number = 0;
-        for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.TypeParameters) { if (at < inputs.length) text = replaceType(text,"@"+numberToString(this.binding.files[owner.module].declarations[edge.node]),inputs[at]); at = at+1; }
-        return text;
+        const inputs: string[] = genericArguments(name); let from: string[] = [];
+        for (const edge of this.node(owner.module,owner.node).edges) if (edge.role == EdgeRole.TypeParameters) from.push("@"+numberToString(this.binding.files[owner.module].declarations[edge.node]));
+        return replaceTypesSimultaneous(this.checked.symbolTypes[member], from, inputs);
       }
     } return "";
   }
