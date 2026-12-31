@@ -113,8 +113,9 @@ export function constantNumeric(left: ConstantValue, right: ConstantValue, op: s
   else if (["&","|","^","<<",">>",">>>"].includes(op)) {
     const l: i32 = constantWord(a); const r: i32 = constantWord(b); const shift: i32 = r & 31;
     if (op == ">>>") {
-      const u: u32 = u32(l) >> u32(shift);
-      value = number(u);
+      const u: i32 = shift == 0 ? l : ((l >> shift) & ((1 << (32 - shift)) - 1));
+      value = constantSignedDouble(u);
+      if (value < 0) value = value + 4294967296;
     } else {
       let result: i32 = 0;
       if (op == "&") result = l & r; else if (op == "|") result = l | r; else if (op == "^") result = l ^ r; else if (op == "<<") result = l << shift; else result = l >> shift;
