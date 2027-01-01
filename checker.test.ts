@@ -7,7 +7,7 @@ import {dirname,join} from "node:path";
 import {spawnSync} from "node:child_process";
 import {buildLoader,root} from "../modules/build.ts";
 const directory=mkdtempSync(join(root,"build-checker-test-")); let binary:string;
-before(async()=>{binary=await buildLoader(join(directory,"binary"),"compiler/checker/demo.ts",true);});
+before(async()=>{binary=process.env.ESTATIC_CHECKER_BINARY??await buildLoader(join(directory,"binary"),"compiler/checker/demo.ts",true);});
 after(()=>rmSync(directory,{recursive:true,force:true}));
 function fixture(source:string,files:Record<string,string>={}){const dir=mkdtempSync(join(directory,"project-"));for(const[name,text]of Object.entries({"main.ets":source,...files})){mkdirSync(dirname(join(dir,name)),{recursive:true});writeFileSync(join(dir,name),text);}return{entry:join(dir,"main.ets"),cache:join(dir,"cache")};}
 function run(f:ReturnType<typeof fixture>,status=0){const p=spawnSync(binary,[f.entry,"--cache",f.cache],{encoding:"utf8",timeout:60000,maxBuffer:64*1024*1024});assert.ifError(p.error);assert.equal(p.status,status,p.stderr+p.stdout.slice(-3000));if(process.env.ESTATIC_TEST_COMPARE_JOBS==="1") {

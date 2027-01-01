@@ -19,8 +19,8 @@ import { nativeNumericLiteral, nativeUnaryPromotion, nativeBinaryPromotion, nati
 
 export class NativeChecker {
   graph: ModuleGraph; binding: BindingResult; result: CheckResult; symbolStates: number[]; depth: number; switches: number; compatibilityDepth: number;
-  // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten.
-  sharing: boolean; readonlyCovariant: boolean;
+  // Se comprueba un módulo con --ref-objects (#534): los objetos se comparten; con --node además se admite varianza estilo Node.
+  sharing: boolean; nodeVariance: boolean; readonlyCovariant: boolean;
   // El checker ha añadido nodos al árbol (addNode): miembros y referencias que no están en los índices, y si
   // alguna clase tiene [Symbol.iterator].
   patched: boolean; extraMembers: Map<string,number[]>; extraReferences: Map<string,number[]>; iterates: boolean; converts: boolean; definite: Set<string>;
@@ -91,7 +91,7 @@ export class NativeChecker {
     this.definite = new Set<string>(); for (const symbol of binding.symbols) if (symbol.kind == "ClassField" && symbol.module >= 0 && symbol.node >= 0 && graph.modules[symbol.module].cached.result.ast.nodes[symbol.node].get(AttributeKind.Form) == "definite") this.definite.add(symbol.name);
     this.sparing = false; this.dynamics = false; for (const item of graph.modules) if (item.anyValues || item.unknownValues) this.dynamics = true;
     this.accessors = new Set<string>(); for (const symbol of binding.symbols) if (symbol.name.startsWith("get ") || symbol.name.startsWith("set ")) this.accessors.add(symbol.name.slice(4,symbol.name.length));
-    this.sharing = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
+    this.sharing = false; this.nodeVariance = false; this.assumed = []; this.broken = []; this.loopReady = false; this.narrowedSymbols = []; this.narrowedTypes = []; this.trace = false; this.narrowedPaths = []; this.narrowableRoots = [];
     this.assigned = new Set<number>(); this.closureAssigned = new Set<number>(); this.closureUsed = new Set<number>(); this.assignmentsReady = false; this.referenceNames = new Set<string>(); this.bodySignatures = new Map<string,number>(); this.truthNodes = new Set<string>(); this.hierarchy = false; for (const item of graph.modules) if (item.inheritance) this.hierarchy = true; this.parentTypes = new Map<number,string>(); this.parameterContexts = new Map<string,string>(); this.arrowSymbols = new Map<string,number[]>(); this.arrowTypes = new Map<string,string[]>();
     this.mutationCache = new Map<string,number>(); this.shapeDepth = 0; this.literalShapeKeys = []; this.literalShapeTypes = []; this.jsonText = ""; this.jsonAt = 0; this.conditionFrom = []; this.conditionTo = []; this.yieldTypes = []; this.sentTypes = [];
     this.indexed = false; this.memberGroups = new Map<string,number>(); this.memberStart = []; this.memberList = [];
@@ -650,12 +650,14 @@ export class NativeChecker {
   unsupported(module: number, id: number, feature: string): string { this.report(module, id, "Comprobación nativa pendiente: " + feature); return "!error"; }
   // Entre sobrecargas, on("message", …) no encaja en la que pide "exit" (#445).
   otherLiteral(module: number, id: number, target: string): boolean {
-    if (!target.startsWith(literalTypePrefix())) return false; const n: rc<AstNode> = this.node(module,id);
-    if (n.kind != NodeKind.LiteralExpression || n.get(AttributeKind.LiteralType) != "string") return false;
-    for (const member of splitTypes(target,"|")) if (!literalType(member) || literalValue(member) == n.get(AttributeKind.Value)) return false;
+    let inner: string = memoryValue(target); if (genericBase(inner) == "Optional") inner = genericArguments(inner)[0];
+    if (!inner.startsWith(literalTypePrefix())) return false;
+    const kind: string = this.nodeLiteralKind(module,id); if (kind == "") return false;
+    const value: string = this.nodeLiteralValue(module,id);
+    for (const member of splitTypes(inner,"|")) if (!literalType(member) || (literalKind(member) == kind && literalValue(member) == value)) return false;
     return true;
   }
-  presentComparison(optional: string, value: string): boolean { return genericBase(optional) == "Optional" && genericBase(value) != "Optional" && value != "undefined" && (primitiveType(genericArguments(optional)[0]) || literalType(genericArguments(optional)[0])) && this.compatible(value,optional); }
+  presentComparison(module: number, optional: string, otherId: number, value: string): boolean { return genericBase(optional) == "Optional" && genericBase(value) != "Optional" && value != "undefined" && (primitiveType(genericArguments(optional)[0]) || literalType(genericArguments(optional)[0])) && (this.compatible(value,optional) || this.literalKindMatchesNode(module,otherId,value,optional)); }
   // El tipo que da una sobrecarga a un { … } como argumento, si solo encaja en el de una: en él
   // un Record o un campo opcional se construyen como si la función no tuviera sobrecargas.
   overloadLiteral(sid: number, receiver: string, module: number, id: number, position: number, call: constRef<AstNode>): string {
@@ -775,8 +777,8 @@ export class NativeChecker {
           }
           if (fromTokens.length > 0) supplied = replaceTypesSimultaneous(supplied,fromTokens,toTokens);
           if (!this.compatible(supplied,wanted)) return false;
-          // Con --ref-objects un campo mutable en una interfaz exige invarianza (si no es vista readonly).
-          if (this.sharing && !this.readonlyCovariant && edge.role == EdgeRole.Fields && field.get(AttributeKind.Readonly) != "true") {
+          // Por defecto (y con --ref-objects sin --node) un campo mutable en una interfaz exige invarianza (si no es vista readonly).
+          if (this.sharing && !this.nodeVariance && !this.readonlyCovariant && edge.role == EdgeRole.Fields && field.get(AttributeKind.Readonly) != "true") {
             const expectedField: string = (field.get(AttributeKind.Optional) == "true" && genericBase(wanted) == "Optional" && genericBase(supplied) != "Optional") ? genericArguments(wanted)[0] : wanted;
             if (!this.compatible(expectedField,supplied)) return false;
           }
@@ -788,8 +790,8 @@ export class NativeChecker {
       const s = this.binding.symbols[sid]; return this.attributeOf(s.module,s.node,AttributeKind.Underlying) == expected;
     } return false;
   }
-  // Con --ref-objects un Dog[] solo vale como Animal[] si la vista destino es readonly;
-  // en contenedores mutables se exige invarianza para evitar insertar un Cat en un Dog[].
+  // Por defecto (y con --ref-objects sin --node) un Dog[] solo vale como Animal[] si la vista destino es readonly;
+  // con --node se admite la covarianza estilo Node/TypeScript vigilada en tiempo de ejecución por ets::ir::Ref.
   sameObject(actual: string, expected: string): boolean {
     if (actual == expected) return true;
     const expectedRo: boolean = memoryMode(expected) == "readonly";
@@ -802,7 +804,7 @@ export class NativeChecker {
       for (let at: number = 0; at < from.length; at = at + 1) if (!this.sameObject(to[at],from[at])) return false; return this.sameObject(functionReturn(a),functionReturn(e));
     }
     if (a.endsWith("[]") && e.endsWith("[]")) {
-      if (!expectedRo) return semanticElement(a) == semanticElement(e);
+      if (!expectedRo && !this.nodeVariance) return semanticElement(a) == semanticElement(e);
       return this.sameObject(semanticElement(a),semanticElement(e));
     }
     let from: string[] = []; let to: string[] = [];
@@ -811,7 +813,7 @@ export class NativeChecker {
       const baseName: string = genericBase(a);
       from = genericArguments(a); to = genericArguments(e);
       if (from.length != to.length) return false;
-      if (baseName == "Map" || baseName == "Set") {
+      if ((baseName == "Map" || baseName == "Set") && !expectedRo && !this.nodeVariance) {
         for (let at: number = 0; at < from.length; at = at + 1) {
           if (from[at] != to[at]) return false;
         }
@@ -853,7 +855,10 @@ export class NativeChecker {
     if (borrowedType(actual) && this.transferType(expected)) this.report(module,id,"E4101: una vista prestada no puede copiarse como owner");
     this.literalRange(module,id,expected);
     if (this.literalMismatch(module,id,actual,expected)) return;
-    if (this.literalMatchesNode(module,id,actual,expected)) return;
+    if (this.literalMatchesNode(module,id,actual,expected)) {
+      if (id >= 0 && actual != expected && actual != "!error" && expected != "!error" && expected != "") this.result.files[module].conversions[id] = expected;
+      return;
+    }
     if ((ownedType(expected) || sharedType(expected)) && actual == memoryInner(expected) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return;
     // #246: new T() también llena un T*? / T^? (Optional<ptr<T>> / Optional<rc<T>>).
     if (genericBase(expected) == "Optional" && (ownedType(genericArguments(expected)[0]) || sharedType(genericArguments(expected)[0])) && actual == memoryInner(genericArguments(expected)[0]) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) { this.result.files[module].conversions[id] = expected; return; }
@@ -890,12 +895,31 @@ export class NativeChecker {
     }
   }
   literalMatchesNode(module: number, id: number, actual: string, expected: string): boolean {
-    if (id < 0 || !primitiveType(actual)) return false;
+    const plainActual: string = memoryValue(actual);
+    if (id < 0 || !primitiveType(plainActual)) return false;
     const kind: string = this.nodeLiteralKind(module,id);
-    if (kind == "" || kind != actual) return false;
+    if (kind == "" || kind != plainActual) return false;
     const value: string = this.nodeLiteralValue(module,id);
-    for (const target of splitTypes(expected,"|")) {
-      if (literalType(target) && literalKind(target) == kind && literalValue(target) == value) return true;
+    let inner: string = memoryValue(expected);
+    if (genericBase(inner) == "Optional") inner = genericArguments(inner)[0];
+    inner = memoryValue(inner);
+    for (const target of splitTypes(inner,"|")) {
+      const piece: string = memoryValue(target);
+      if (literalType(piece) && literalKind(piece) == kind && literalValue(piece) == value) return true;
+    }
+    return false;
+  }
+  literalKindMatchesNode(module: number, id: number, actual: string, expected: string): boolean {
+    const plainActual: string = memoryValue(actual);
+    if (id < 0 || !primitiveType(plainActual)) return false;
+    const kind: string = this.nodeLiteralKind(module,id);
+    if (kind == "" || kind != plainActual) return false;
+    let inner: string = memoryValue(expected);
+    if (genericBase(inner) == "Optional") inner = genericArguments(inner)[0];
+    inner = memoryValue(inner);
+    for (const target of splitTypes(inner,"|")) {
+      const piece: string = memoryValue(target);
+      if (literalType(piece) && literalKind(piece) == kind) return true;
     }
     return false;
   }
@@ -903,18 +927,23 @@ export class NativeChecker {
   // literal de tipo solo acepta el valor exacto: `"Hola"` no satisface
   // `"Adios"`. Devuelve true cuando ya se emitio un diagnostico.
   literalMismatch(module: number, id: number, actual: string, expected: string): boolean {
-    const targets: string[] = splitTypes(expected,"|");
+    let inner: string = memoryValue(expected);
+    if (genericBase(inner) == "Optional") inner = genericArguments(inner)[0];
+    inner = memoryValue(inner);
+    const targets: string[] = splitTypes(inner,"|");
     let hasLiteral: boolean = false;
-    for (const target of targets) if (literalType(target)) hasLiteral = true;
+    for (const target of targets) if (literalType(memoryValue(target))) hasLiteral = true;
     if (!hasLiteral) return false;
     if (id < 0) return false;
     const kind: string = this.nodeLiteralKind(module,id);
     if (kind == "") return false;
     const value: string = this.nodeLiteralValue(module,id);
     for (const target of targets) {
-      if (!literalType(target)) continue;
-      if (literalKind(target) != kind) continue;
-      if (literalValue(target) == value) return false;
+      const piece: string = memoryValue(target);
+      if (piece == kind || (kind == "number" && numericType(piece))) return false;
+      if (!literalType(piece)) continue;
+      if (literalKind(piece) != kind) continue;
+      if (literalValue(piece) == value) return false;
     }
     this.report(module,id,"El valor '" + value + "' no pertenece a '" + this.displayType(expected) + "'");
     return true;
@@ -1119,10 +1148,30 @@ export class NativeChecker {
     this.narrowedSymbols = symbols; this.narrowedTypes = types;
   }
   // Asignar a un campo solo puede cambiar rutas que pasen por un campo con ese nombre, aunque haya
-  // más referencias al objeto. A una variable o un elemento, cualquiera.
+  // más referencias al objeto. Asignar a un elemento numérico de array/tupla no cambia campos nombrados.
   forgetAssigned(module: number, target: number): void {
-    if (target < 0 || this.kindOf(module,target) != NodeKind.MemberExpression) { this.forgetPaths(); return; }
-    const member: string = "." + this.attributeOf(module,target,AttributeKind.Member) + "."; let symbols: number[] = []; let types: string[] = [];
+    if (target < 0) { this.forgetPaths(); return; }
+    const kind: NodeKind = this.kindOf(module,target);
+    let memberName: string = "";
+    if (kind == NodeKind.MemberExpression) {
+      memberName = this.attributeOf(module,target,AttributeKind.Member);
+    } else if (kind == NodeKind.IndexExpression) {
+      const tNode: rc<AstNode> = this.node(module,target);
+      const objId: number = bindingChild(tNode,EdgeRole.Object);
+      const idxId: number = bindingChild(tNode,EdgeRole.Index);
+      if (this.numberLiteral(module,idxId)) return;
+      if (this.nodeLiteralKind(module,idxId) == "string") {
+        memberName = this.nodeLiteralValue(module,idxId);
+      } else {
+        const objType: string = objId >= 0 ? memoryValue(this.result.files[module].types[objId]) : "";
+        const idxType: string = idxId >= 0 ? memoryValue(this.result.files[module].types[idxId]) : "";
+        if (objType != "" && (objType.endsWith("[]") || semanticTuple(objType) || fixedArraySize(objType) >= 0 || bytesType(objType)) && (idxType == "" || numericType(idxType))) return;
+        this.forgetPaths(); return;
+      }
+    } else {
+      this.forgetPaths(); return;
+    }
+    const member: string = "." + memberName + "."; let symbols: number[] = []; let types: string[] = [];
     for (let at: number = 0; at < this.narrowedSymbols.length; at = at + 1) {
       const sid: number = this.narrowedSymbols[at]; if (sid < -1 && (this.narrowedPaths[-sid - 2] + ".").indexOf(member,0) >= 0) continue;
       symbols.push(sid); types.push(this.narrowedTypes[at]);
@@ -1579,14 +1628,12 @@ export class NativeChecker {
   }
   // El tipo exacto de un literal: "a", 1, true o una tupla de ellos ("" si no lo es).
   exactLiteralType(module: number, id: number): string {
-    const n: rc<AstNode> = this.node(module,id);
-    if (n.kind == NodeKind.LiteralExpression) {
-      const kind: string = n.get(AttributeKind.LiteralType);
-      if (kind == "string") return literalTypeText("string",n.get(AttributeKind.Value));
-      if (kind == "boolean") return literalTypeText("boolean",n.get(AttributeKind.Value));
-      if (kind == "number" && nativeIntegerText(n.get(AttributeKind.Raw)) != "") return literalTypeText("number",n.get(AttributeKind.Raw));
-      return "";
+    const kind: string = this.nodeLiteralKind(module,id);
+    if (kind != "") {
+      const val: string = this.nodeLiteralValue(module,id);
+      return val == "" ? "" : literalTypeText(kind,val);
     }
+    const n: rc<AstNode> = this.node(module,id);
     if (n.kind == NodeKind.ArrayLiteralExpression) {
       let parts: string[] = [];
       for (const edge of n.edges) if (edge.role == EdgeRole.Elements) { const part: string = this.exactLiteralType(module,edge.node); if (part == "") return ""; parts.push(part); }
@@ -2386,8 +2433,7 @@ export class NativeChecker {
     if (this.compatible(value,context)) return context;
     if ((ownedType(context) || sharedType(context)) && value == memoryInner(context) && id >= 0 && this.kindOf(module,id) == NodeKind.NewExpression) return context;
     if (this.freshShared(module,id,value,context)) return context;
-    const litKind: string = id >= 0 ? this.nodeLiteralKind(module,id) : "";
-    if (litKind != "") { const literal: string = this.nodeLiteralValue(module,id); for (const part of splitTypes(context,"|")) if (literalType(part) && literalKind(part) == litKind && literalValue(part) == literal) return context; }
+    if (this.literalKindMatchesNode(module,id,value,context)) return context;
     return value;
   }
   signature(module: number, id: number): string {
@@ -2756,7 +2802,7 @@ export class NativeChecker {
       if (used.includes(position) || this.kindOf(module,args[a]) == NodeKind.SpreadElement) return ""; used.push(position);
       let target: string = instantiated[position];
       if (this.optionalParameter(ownerModule,candidate,position) && genericBase(target) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined") target = genericArguments(target)[0];
-      if (!this.compatible(actual[a],target)) return "";
+      if (!this.compatible(actual[a],target) && !this.literalMatchesNode(module,this.argumentValue(module,args[a]),actual[a],target)) return "";
     }
     return signature;
   }
@@ -3167,7 +3213,9 @@ export class NativeChecker {
     }
     for (let a: number = 0; a < args.length && a < parameters.length; a = a + 1) {
       const target: string = parameters[a]; const inner: string = genericBase(target) == "Optional" ? genericArguments(target)[0] : target;
-      if (this.compatible(actual[a],target) || this.compatible(actual[a],inner)) continue;
+      const argNode: number = this.argumentValue(module,args[a]);
+      if (this.compatible(actual[a],target) || this.compatible(actual[a],inner) || this.literalMatchesNode(module,argNode,actual[a],target)) continue;
+      if (this.literalMismatch(module,argNode,actual[a],target)) return true;
       let extra: string = "";
       if (a < paramNodes.length) {
         const pNode: rc<AstNode> = this.node(ownerModule, paramNodes[a]);
@@ -4227,11 +4275,17 @@ export class NativeChecker {
           value = pattern == token ? actual[a] : this.inferToken(memoryMode(pattern) == "" ? pattern : memoryInner(pattern),memoryMode(pattern) == "" ? actual[a] : memoryValue(actual[a]),token); if (pattern == token + "[]" && actual[a].endsWith("[]")) value = semanticElement(actual[a]);
         }
         if (value == "" && expected != "") value = this.inferToken(returns,expected,token);
-        if (literalType(value) && !this.keyParameter(token)) value = literalKind(value);
+        if (literalType(value) && !this.keyParameter(token) && !this.constTypeParameter(token)) value = literalKind(value);
         if (value != "") { for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = replaceType(parameters[p],token,value); returns = replaceType(returns,token,value); }
         else for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = replaceType(parameters[p],token,"!open");
       }
-      for (let a: number = 0; a < args.length; a = a + 1) { const p: number = this.argumentPosition(owner,declaration,module,args[a],a); if (actual[a] != "" && p >= 0 && p < parameters.length && !parameters[p].includes("!open") && !this.compatible(actual[a],argumentType(parameters[p],this.kindOf(module,args[a]) == NodeKind.SpreadElement))) fits = false; }
+      for (let a: number = 0; a < args.length; a = a + 1) {
+        const p: number = this.argumentPosition(owner,declaration,module,args[a],a);
+        if (actual[a] != "" && p >= 0 && p < parameters.length && !parameters[p].includes("!open")) {
+          const paramTarget: string = argumentType(parameters[p],this.kindOf(module,args[a]) == NodeKind.SpreadElement);
+          if (!this.compatible(actual[a],paramTarget) && !this.literalMatchesNode(module,this.argumentValue(module,args[a]),actual[a],paramTarget)) fits = false;
+        }
+      }
       for (let p: number = 0; p < parameters.length; p = p + 1) parameters[p] = this.settleKeys(parameters[p]);
       let target: string = argumentType(parameters[position],false); if (genericBase(target) == "Optional") target = genericArguments(target)[0]; if (borrowedType(target)) target = memoryInner(target);
       if (fits && functionClose(target) >= 0) return target;
@@ -5062,7 +5116,7 @@ export class NativeChecker {
       }
       if (context == "" && argument.kind == NodeKind.ObjectLiteralExpression && sid >= 0 && this.binding.symbols[sid].module >= 0 && callableBinding(this.binding.symbols[sid].kind) && this.binding.symbols[sid].declarations.length > 1) context = this.overloadLiteral(sid,receiver,module,edge.node,position,n);
       args.push(edge.node);
-      if (position >= 0 && position < contexts.length && this.keyParameter(contexts[position]) && this.exactLiteralType(module,edge.node) != "") { this.expression(module,edge.node,""); actual.push(this.exactLiteralType(module,edge.node)); continue; }
+      if (position >= 0 && position < contexts.length && (this.keyParameter(contexts[position]) || (this.constTypeParameter(contexts[position]) && this.nodeLiteralKind(module,edge.node) != "")) && this.exactLiteralType(module,edge.node) != "") { this.expression(module,edge.node,""); actual.push(this.exactLiteralType(module,edge.node)); continue; }
       // emit("cambio", { clave, valor }): con K ya conocida, el contexto es E["cambio"].
       if (context == "" && this.result.keyed && position >= 0 && position < contexts.length && contexts[position].startsWith("$at<")) {
         let known: string = contexts[position]; for (let at: number = 0; at < args.length && at < contexts.length; at = at + 1) if (this.keyParameter(contexts[at]) && literalType(actual[at])) known = replaceType(known,contexts[at],actual[at]);
@@ -5278,8 +5332,10 @@ export class NativeChecker {
         if ((spread && p != rest) || (p == rest && this.kindOf(module,args[a]) == NodeKind.NamedArgumentExpression)) matches = false;
         const parameter: string = argumentType(parameters[p],spread);
         const target: string = this.optionalParameter(ownerModule,candidate,p) && genericBase(parameter) == "Optional" && genericBase(actual[a]) != "Optional" && actual[a] != "undefined" ? genericArguments(parameter)[0] : parameter;
-        if (candidates.length > 1 && (this.otherLiteral(module,this.argumentValue(module,args[a]),target) || this.unknownField(module,this.argumentValue(module,args[a]),target))) matches = false;
-        if (!this.compatible(given[a],target) && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,this.argumentValue(module,args[a])) == NodeKind.NewExpression) && !this.freshShared(module,this.argumentValue(module,args[a]),actual[a],target) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,this.argumentValue(module,args[a])))) matches = false;
+        const argNode: number = this.argumentValue(module,args[a]);
+        if (candidates.length > 1 && (this.otherLiteral(module,argNode,target) || this.unknownField(module,argNode,target))) matches = false;
+        const literalArgOk: boolean = candidates.length > 1 ? this.literalMatchesNode(module,argNode,given[a],target) : this.literalKindMatchesNode(module,argNode,given[a],target);
+        if (!this.compatible(given[a],target) && !literalArgOk && !((ownedType(target) || sharedType(target)) && actual[a] == memoryInner(target) && this.kindOf(module,argNode) == NodeKind.NewExpression) && !this.freshShared(module,argNode,actual[a],target) && !(memoryMode(target) == "constRef" && actual[a] == "number" && numericType(memoryInner(target)) && this.numberLiteral(module,argNode))) matches = false;
       }
       if (matches) {
         let score: number = rest >= 0 ? -1 : 0; const patterns: string[] = functionParams(signature);
@@ -5400,7 +5456,7 @@ export class NativeChecker {
       return this.result.files[module].types[id];
     }
     if (this.result.files[module].states[id] == 1) { this.report(module,id,"Inferencia circular; añade una anotación de tipo"); return "!error"; }
-    this.result.files[module].states[id] = 1; this.depth = this.depth + 1; const outerSharing: boolean = this.sharing; this.sharing = this.graph.modules[module].refObjects;
+    this.result.files[module].states[id] = 1; this.depth = this.depth + 1; const outerSharing: boolean = this.sharing; const outerNodeVariance: boolean = this.nodeVariance; this.sharing = this.graph.modules[module].refObjects; this.nodeVariance = this.graph.modules[module].nodeMode;
     if (this.accessors.size > 0 && [NodeKind.MemberExpression,NodeKind.AssignmentExpression,NodeKind.CompoundAssignmentExpression,NodeKind.UpdateExpression].includes(this.kindOf(module,id))) this.accessor(module,id);
     if (this.definite.size > 0) this.definiteField(module,id); if (this.iterates) this.iteratedParts(module,id); if (this.converts) this.convertedParts(module,id); if (this.kindOf(module,id) == NodeKind.TemplateLiteralExpression) this.writtenUnions(module,id); if ([NodeKind.MemberCallExpression,NodeKind.MemberExpression].includes(this.kindOf(module,id))) this.objectHelper(module,id);
     let valueType: string = this.dispatchExpression(module,id,this.throwers.length() > 0 && genericBase(expected) == "Result" && this.settles(module,id) ? "" : expected);
@@ -5410,7 +5466,7 @@ export class NativeChecker {
     if (this.kindOf(module,id) == NodeKind.MemberExpression && ((this.dynamics && dynamicType(valueType)) || genericBase(memoryValue(valueType)) == "Optional" || splitTypes(memoryValue(valueType),"|").length > 1 || this.unionType(valueType))) { const narrowed: string = this.narrowedPath(module,id); if (narrowed != "") valueType = narrowed; }
     const last: NodeKind = this.kindOf(module,id);
     if (last == NodeKind.CallExpression || last == NodeKind.MemberCallExpression || last == NodeKind.NewExpression) this.forgetCalled(module,id);
-    this.sharing = outerSharing; this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2;
+    this.sharing = outerSharing; this.nodeVariance = outerNodeVariance; this.depth = this.depth - 1; this.result.files[module].types[id] = valueType; this.result.files[module].states[id] = 2;
     if (this.deducing.length > 0) { this.journalModules.push(module); this.journalNodes.push(id); } return valueType;
   }
   // Frontera entre modos (#533): lo que puede lanzar llega como Result<T, Error> al código sin excepciones.
@@ -5678,7 +5734,11 @@ export class NativeChecker {
       if (n.get(AttributeKind.Operator) == "in") {
         const container: string = memoryValue(this.expression(module,rightId,""));
         if (genericBase(container) != "Map") { if (container != "!error") this.report(module,id,"'in' solo se admite sobre un Record<K, V> abierto (Map)"); return "boolean"; }
-        const keyType: string = genericArguments(container)[0]; this.requireType(module,leftId,this.expression(module,leftId,keyType),keyType); return "boolean";
+        const keyType: string = genericArguments(container)[0]; const leftType: string = this.expression(module,leftId,keyType);
+        const wideKey: string = literalType(keyType) ? literalKind(keyType) : keyType;
+        if (wideKey != keyType && this.compatible(memoryValue(leftType),wideKey)) this.result.files[module].conversions[leftId] = keyType;
+        else this.requireType(module,leftId,leftType,keyType);
+        return "boolean";
       }
       if (n.get(AttributeKind.Operator) == "instanceof") {
         this.expression(module,leftId,""); let name: string = this.attributeOf(module,rightId,AttributeKind.Name); let types: string[] = [];
@@ -5753,8 +5813,8 @@ export class NativeChecker {
           const promoted: string = nativeBinaryPromotion(left,right,op);
           this.requireType(module,leftId,left,promoted); this.requireType(module,rightId,right,promoted);
         // x === "a" con x: string | undefined: el valor se compara como T | undefined.
-        } else if (["==","!=","===","!=="].includes(op) && this.presentComparison(left,this.result.files[module].types[rightId])) this.requireType(module,rightId,this.result.files[module].types[rightId],left);
-        else if (["==","!=","===","!=="].includes(op) && this.presentComparison(right,this.result.files[module].types[leftId])) this.requireType(module,leftId,this.result.files[module].types[leftId],right);
+        } else if (["==","!=","===","!=="].includes(op) && this.presentComparison(module,left,rightId,this.result.files[module].types[rightId])) this.requireType(module,rightId,this.result.files[module].types[rightId],left);
+        else if (["==","!=","===","!=="].includes(op) && this.presentComparison(module,right,leftId,this.result.files[module].types[leftId])) this.requireType(module,leftId,this.result.files[module].types[leftId],right);
         else if (!this.compatible(left,right) && !(this.sharing && this.compatible(right,left))) this.report(module,id,"Tipos incompatibles en la comparación");
         return "boolean";
       }
@@ -6372,7 +6432,7 @@ return valueType;
     for (const edge of this.node(module,id).edges) this.unchecked(module,edge.node);
   }
   statement(module: number, id: number, returns: string, loop: number): void {
-    this.sharing = this.graph.modules[module].refObjects;
+    this.sharing = this.graph.modules[module].refObjects; this.nodeVariance = this.graph.modules[module].nodeMode;
     const n: rc<AstNode> = this.node(module,id); const kind: NodeKind = n.kind;
     if (kind == NodeKind.ModuleHeaderDeclaration) return;
     if (kind == NodeKind.Program || kind == NodeKind.BlockStatement) {
@@ -6386,7 +6446,7 @@ return valueType;
       const init: number = bindingChild(n,EdgeRole.Initializer);
       if (init < 0) { if (genericBase(valueType) != "Optional" && !looseType(valueType)) this.report(module,id,"La variable necesita un valor inicial: solo un T | undefined puede empezar sin valor"); this.result.files[module].types[id] = valueType; return; }
       const initial: string = this.expression(module,init,valueType); this.requireType(module,init,initial,valueType); this.result.files[module].types[id] = valueType;
-      this.sharing = this.graph.modules[module].refObjects; if (this.assignedType(valueType,initial) != valueType) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(this.assignedType(valueType,initial)); }
+      this.sharing = this.graph.modules[module].refObjects; this.nodeVariance = this.graph.modules[module].nodeMode; if (this.assignedType(valueType,initial) != valueType) { this.narrowedSymbols.push(sid); this.narrowedTypes.push(this.assignedType(valueType,initial)); }
       return;
     }
     // Deduciendo un retorno: los return de una función o clase de dentro no son los suyos.
@@ -6547,7 +6607,7 @@ return valueType;
       this.narrowCondition(module,condition,true); if (yes >= 0) this.statement(module,yes,returns,loop); const yesSymbols: number[] = this.narrowedSymbols; const yesTypes: string[] = this.narrowedTypes;
       this.narrowedSymbols = symbols; this.narrowedTypes = types; this.narrowCondition(module,condition,false); if (no >= 0) this.statement(module,no,returns,loop); const noSymbols: number[] = this.narrowedSymbols; const noTypes: string[] = this.narrowedTypes;
       this.narrowedSymbols = symbols; this.narrowedTypes = types;
-      this.afterIf(module,condition,yes,no); this.sharing = this.graph.modules[module].refObjects;
+      this.afterIf(module,condition,yes,no); this.sharing = this.graph.modules[module].refObjects; this.nodeVariance = this.graph.modules[module].nodeMode;
       if (this.sharing && !this.leaves(module,yes) && !this.leaves(module,no)) this.joinBranches(yesSymbols,yesTypes,noSymbols,noTypes);
       return;
     }
@@ -7013,7 +7073,7 @@ return valueType;
             meta.kind = "string";
             meta.text = "";
           } else if (checked == "") {
-            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo regular a incrustar '" + meta.moduleName + "'");
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
             meta.kind = "string";
             meta.text = "";
           } else {
@@ -7033,7 +7093,7 @@ return valueType;
             meta.kind = "byteArray";
             meta.byteValues = [];
           } else if (checked == "") {
-            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo regular a incrustar '" + meta.moduleName + "'");
+            this.report(meta.targetModule,meta.targetNode,"META_EMBED_NOT_FOUND: no existe el archivo a incrustar '" + meta.moduleName + "'");
             meta.kind = "byteArray";
             meta.byteValues = [];
           } else {

@@ -175,36 +175,62 @@ export function replaceType(text: string, from: string, to: string): string {
   } return result;
 }
 export function replaceTypesSimultaneous(text: string, fromTokens: string[], toTypes: string[]): string {
-  if (fromTokens.length == 0 || toTypes.length == 0 || text.indexOf("@", 0) < 0) return text;
+  if (fromTokens.length == 0 || toTypes.length == 0) return text;
   if (fromTokens.length == 1 || toTypes.length == 1) return replaceType(text, fromTokens[0], toTypes[0]);
+  let hasNonAt: boolean = false;
+  for (let k: number = 0; k < fromTokens.length && k < toTypes.length; k = k + 1) {
+    if (fromTokens[k].length > 0 && fromTokens[k].charCodeAt(0) != 64) hasNonAt = true;
+  }
+  if (!hasNonAt && text.indexOf("@", 0) < 0) return text;
+  if (hasNonAt && text.indexOf("@", 0) < 0 && text.indexOf("$", 0) < 0) return text;
   let result: string = ""; let at: number = 0;
   while (at < text.length) {
-    const hash: number = text.indexOf("@", at);
-    if (hash < 0) return result + text.slice(at, text.length);
-    if (hash > at) result = result + text.slice(at, hash);
-    let end: number = hash + 1;
-    while (end < text.length) {
-      const c: number = text.charCodeAt(end);
-      if (c >= 48 && c <= 57) end = end + 1; else break;
+    let bestPos: number = text.indexOf("@", at);
+    let bestEnd: number = -1;
+    let bestIdx: number = -1;
+    if (bestPos >= 0) {
+      let end: number = bestPos + 1;
+      while (end < text.length) {
+        const c: number = text.charCodeAt(end);
+        if (c >= 48 && c <= 57) end = end + 1; else break;
+      }
+      bestEnd = end;
+      const token: string = text.slice(bestPos, end);
+      for (let k: number = 0; k < fromTokens.length && k < toTypes.length; k = k + 1) {
+        if (fromTokens[k] == token) { bestIdx = k; break; }
+      }
     }
-    const token: string = text.slice(hash, end);
-    let matchIdx: number = -1;
-    for (let k: number = 0; k < fromTokens.length && k < toTypes.length; k = k + 1) {
-      if (fromTokens[k] == token) { matchIdx = k; break; }
+    if (hasNonAt) {
+      for (let k: number = 0; k < fromTokens.length && k < toTypes.length; k = k + 1) {
+        const tok: string = fromTokens[k];
+        if (tok == "" || tok.charCodeAt(0) == 64) continue;
+        const found: number = text.indexOf(tok, at);
+        if (found >= 0 && (bestPos < 0 || found < bestPos)) {
+          const afterIdx: number = found + tok.length;
+          const nextCode: number = afterIdx < text.length ? text.charCodeAt(afterIdx) : 0;
+          if (!(nextCode >= 48 && nextCode <= 57)) {
+            bestPos = found;
+            bestEnd = afterIdx;
+            bestIdx = k;
+          }
+        }
+      }
     }
-    if (matchIdx >= 0) {
-      const to: string = toTypes[matchIdx];
-      const beforeCode: number = hash > 0 ? text.charCodeAt(hash - 1) : 0;
-      const next: number = end < text.length ? text.charCodeAt(end) : 0;
+    if (bestPos < 0) return result + text.slice(at, text.length);
+    if (bestPos > at) result = result + text.slice(at, bestPos);
+    if (bestIdx >= 0) {
+      const to: string = toTypes[bestIdx];
+      const beforeCode: number = bestPos > 0 ? text.charCodeAt(bestPos - 1) : 0;
+      const next: number = bestEnd < text.length ? text.charCodeAt(bestEnd) : 0;
       let replacement: string = to;
       if (next == 91) replacement = aggregateElement(to);
       else if (functionClose(to) >= 0 && (beforeCode == 124 || beforeCode == 38 || next == 124 || next == 38)) replacement = "(" + to + ")";
       result = result + replacement;
-      at = end;
+      at = bestEnd;
       continue;
     }
-    result = result + token;
-    at = end;
+    result = result + text.slice(bestPos, bestEnd);
+    at = bestEnd;
   }
   return result;
 }
